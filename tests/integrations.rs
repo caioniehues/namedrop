@@ -936,7 +936,7 @@ fn only_package_manifests_name_the_release() {
 
 #[test]
 fn packaged_skill_descriptions_exclude_self_sufficient_delivery_envelopes() {
-    const EXPECTED: &str = "Name and @mention agents or terminals in Herdr; manage groups, inspect handoffs, preview sends, recover deliveries, and share context.";
+    const EXPECTED: &str = "Name and @mention pi, agy, or terminal panes in Rex; manage personas and groups, run tracked handoffs, share pinned git context, schedule reminders, and recover deliveries or diagnose health.";
 
     for runtime in [AgentRuntime::Pi, AgentRuntime::Agy] {
         let descriptions = integration_package(runtime)
@@ -2353,6 +2353,19 @@ fn assert_installed_package(home_directory: &Path, runtime: AgentRuntime) {
             assert!(directory.join("index.ts").is_file());
             assert!(directory.join("ipc-client.ts").is_file());
             assert!(directory.join("tools.ts").is_file());
+            for reference in [
+                "references/tools.md",
+                "references/handoffs-and-context.md",
+                "references/envelopes-and-cli.md",
+                "references/troubleshooting.md",
+                "skills/namedrop-orchestrate/SKILL.md",
+                "skills/namedrop-doctor/SKILL.md",
+            ] {
+                assert!(
+                    directory.join(reference).is_file(),
+                    "pi package missing {reference}"
+                );
+            }
             let script = directory.join("scripts/user-prompt-submit");
             assert!(
                 fs::metadata(&script).unwrap().permissions().mode() & 0o111 != 0,
@@ -2390,6 +2403,19 @@ fn assert_installed_package(home_directory: &Path, runtime: AgentRuntime) {
             assert!(directory.join("mcp_config.json").is_file());
             assert!(directory.join("hooks.json").is_file());
             assert!(directory.join("rules/AGENTS.md").is_file());
+            for reference in [
+                "skills/namedrop/references/tools.md",
+                "skills/namedrop/references/handoffs-and-context.md",
+                "skills/namedrop/references/envelopes-and-cli.md",
+                "skills/namedrop/references/troubleshooting.md",
+                "skills/namedrop-orchestrate/SKILL.md",
+                "skills/namedrop-doctor/SKILL.md",
+            ] {
+                assert!(
+                    directory.join(reference).is_file(),
+                    "agy package missing {reference}"
+                );
+            }
             let _ = package;
         }
     }

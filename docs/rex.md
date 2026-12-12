@@ -2,7 +2,7 @@
 
 This guide installs Namedrop (`v2.0.0-rex.1`) for [Rex](https://www.superlogical.com/rex/docs) and Rex Rune, connects `pi`, `agy` (Antigravity CLI), and terminal panes, and covers the key mode, modals, settings, updates, troubleshooting, and removal.
 
-For exact paths, schemas, IPC/MCP details, and every Doctor diagnostic code, see [Namedrop on Rex Reference](rex-reference.md). For day-to-day collaboration workflows (handoffs, pinned git context, groups, reminders, backups), see [Operations and Recovery](operations.md).
+For a 1-page cheat sheet of keys, addressing, tools, and skills, see [Quick Reference](quick-reference.md). For exact paths, schemas, IPC/MCP details, and every Doctor diagnostic code, see [Namedrop on Rex Reference](rex-reference.md). For day-to-day collaboration workflows (handoffs, pinned git context, groups, reminders, backups), see [Operations and Recovery](operations.md).
 
 ## Install
 
@@ -137,6 +137,13 @@ Inside a `pi` pane, use the slash command `/namedrop` (or `/nd`):
 /namedrop inbox
 /namedrop doctor
 ```
+
+### Installed skills
+
+Namedrop ships three skills for `pi` and `agy`:
+- **`/namedrop`** — core collaboration skill (addressing, tools, settlement, context, and reminders)
+- [**`/namedrop-orchestrate`**](../integrations/skills/namedrop-orchestrate/SKILL.md) — user-invoked workflow for multi-pane tracked handoffs
+- [**`/namedrop-doctor`**](../integrations/skills/namedrop-doctor/SKILL.md) — user-invoked diagnosis and human-confirmed recovery workflow
 
 ## Pause, Resume, or Deactivate
 

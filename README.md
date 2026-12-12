@@ -9,6 +9,7 @@
 `caioniehues/namedrop` is a focused fork of [ericbust/namedrop](https://github.com/ericbust/namedrop) dedicated exclusively to **Rex & Rex Rune** (control API rev 41) for native, zero-friction collaboration between **`pi`** and **`agy` (Antigravity CLI)** alongside named **`@terminal`** panes.
 
 [Install](#install) ·
+[Quick Reference](docs/quick-reference.md) ·
 [Rex Guide](docs/rex.md) ·
 [Rex Reference](docs/rex-reference.md) ·
 [Operations](docs/operations.md) ·
@@ -123,7 +124,9 @@ The idempotent 4-component installer writes:
 3. **`~/.gemini/config/plugins/namedrop/`** — native `agy` plugin (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/namedrop/SKILL.md`).
 4. **`~/.pi/agent/extensions/namedrop/`** — native `pi` extension (`package.json`, `index.ts`, `ipc-client.ts`, `tools.ts`, `SKILL.md`, `tool.json`, and helper scripts).
 
-See [Run Namedrop on Rex](docs/rex.md) for the full walkthrough and [Namedrop on Rex Reference](docs/rex-reference.md) for every path, environment variable, and diagnostic code.
+Installed skills for `pi` and `agy`: **`/namedrop`** (core collaboration), [**`/namedrop-orchestrate`**](integrations/skills/namedrop-orchestrate/SKILL.md) (multi-pane tracked handoffs), and [**`/namedrop-doctor`**](integrations/skills/namedrop-doctor/SKILL.md) (diagnosis and human-confirmed recovery).
+
+See [Quick Reference](docs/quick-reference.md) for the 1-page cheat sheet, [Run Namedrop on Rex](docs/rex.md) for the full walkthrough, and [Namedrop on Rex Reference](docs/rex-reference.md) for every path, environment variable, and diagnostic code.
 
 ## Configuration
 

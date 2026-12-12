@@ -223,6 +223,12 @@ fn four_component_install_is_idempotent_and_remove_preserves_state() {
         "hooks.json",
         "rules/AGENTS.md",
         "skills/namedrop/SKILL.md",
+        "skills/namedrop/references/tools.md",
+        "skills/namedrop/references/handoffs-and-context.md",
+        "skills/namedrop/references/envelopes-and-cli.md",
+        "skills/namedrop/references/troubleshooting.md",
+        "skills/namedrop-orchestrate/SKILL.md",
+        "skills/namedrop-doctor/SKILL.md",
     ] {
         assert!(agy_dir.join(file).is_file(), "missing agy file {file}");
     }
@@ -234,6 +240,12 @@ fn four_component_install_is_idempotent_and_remove_preserves_state() {
         "package.json",
         "index.ts",
         "SKILL.md",
+        "references/tools.md",
+        "references/handoffs-and-context.md",
+        "references/envelopes-and-cli.md",
+        "references/troubleshooting.md",
+        "skills/namedrop-orchestrate/SKILL.md",
+        "skills/namedrop-doctor/SKILL.md",
         "tool.json",
         "scripts/session-start",
         "scripts/user-prompt-submit",

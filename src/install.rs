@@ -37,6 +37,36 @@ const SESSION_START_SCRIPT_FILE: &str = "scripts/session-start";
 const INSTALLED_COMMAND_MARKER: &str = "<!-- namedrop-installed-command -->";
 const SHELL_COMMAND_OWNER_PREFIX: &[u8] = b"#!/bin/sh\n# Managed by Namedrop: shell command.\n";
 
+const SKILL_REFERENCES: [(&str, &str); 4] = [
+    (
+        "tools.md",
+        include_str!("../integrations/references/tools.md"),
+    ),
+    (
+        "handoffs-and-context.md",
+        include_str!("../integrations/references/handoffs-and-context.md"),
+    ),
+    (
+        "envelopes-and-cli.md",
+        include_str!("../integrations/references/envelopes-and-cli.md"),
+    ),
+    (
+        "troubleshooting.md",
+        include_str!("../integrations/references/troubleshooting.md"),
+    ),
+];
+
+const WORKFLOW_SKILLS: [(&str, &str); 2] = [
+    (
+        "skills/namedrop-orchestrate/SKILL.md",
+        include_str!("../integrations/skills/namedrop-orchestrate/SKILL.md"),
+    ),
+    (
+        "skills/namedrop-doctor/SKILL.md",
+        include_str!("../integrations/skills/namedrop-doctor/SKILL.md"),
+    ),
+];
+
 const SUPPORTED_RUNTIMES: [AgentRuntime; 2] = [AgentRuntime::Pi, AgentRuntime::Agy];
 
 /// Runtime configuration resolved at the CLI boundary. Library callers default
@@ -273,7 +303,7 @@ pub fn install_integration_package_with_config(
 struct PreparedPackage {
     directory: PathBuf,
     subdirs: &'static [&'static str],
-    files: Vec<(&'static str, String, Option<u32>)>,
+    files: Vec<(String, String, Option<u32>)>,
 }
 
 /// The same ownership, content and permission contract feeds installation and
@@ -303,19 +333,48 @@ fn prepare_integration_package(
     let package = integration_package(runtime);
     let instructions = installed_instructions(package.instructions, runtime, executable, state)?;
 
-    let mut files = vec![(OWNERSHIP_MARKER_FILE, ownership_marker(runtime), None)];
+    let mut files = vec![(
+        OWNERSHIP_MARKER_FILE.to_owned(),
+        ownership_marker(runtime),
+        None,
+    )];
     let subdirs: &'static [&'static str] = match runtime {
         AgentRuntime::Agy => {
-            files.push((AGY_MANIFEST_FILE, agy_manifest(), None));
+            files.push((AGY_MANIFEST_FILE.to_owned(), agy_manifest(), None));
             files.push((
-                AGY_MCP_CONFIG_FILE,
+                AGY_MCP_CONFIG_FILE.to_owned(),
                 agy_mcp_config(executable, state)?,
                 None,
             ));
-            files.push((AGY_HOOKS_FILE, agy_hooks_manifest(executable, state)?, None));
-            files.push((AGY_RULES_FILE, agy_rules(executable, state)?, None));
-            files.push((AGY_SKILL_FILE, instructions, None));
-            &["rules", "skills", "skills/namedrop"]
+            files.push((
+                AGY_HOOKS_FILE.to_owned(),
+                agy_hooks_manifest(executable, state)?,
+                None,
+            ));
+            files.push((
+                AGY_RULES_FILE.to_owned(),
+                agy_rules(executable, state)?,
+                None,
+            ));
+            files.push((AGY_SKILL_FILE.to_owned(), instructions, None));
+            for (name, content) in SKILL_REFERENCES {
+                files.push((
+                    format!("skills/namedrop/references/{name}"),
+                    content.to_owned(),
+                    None,
+                ));
+            }
+            for (path, content) in WORKFLOW_SKILLS {
+                files.push((path.to_owned(), content.to_owned(), None));
+            }
+            &[
+                "rules",
+                "skills",
+                "skills/namedrop",
+                "skills/namedrop/references",
+                "skills/namedrop-orchestrate",
+                "skills/namedrop-doctor",
+            ]
         }
         AgentRuntime::Pi => {
             let descriptor =
@@ -323,28 +382,50 @@ fn prepare_integration_package(
             let prompt_script = hook_script(runtime, executable, state)?;
             let session_script = session_start_script(runtime, executable, state)?;
             let stop = stop_script(executable, state)?;
-            files.push((INSTRUCTIONS_FILE, instructions, None));
-            files.push((DESCRIPTOR_FILE, descriptor, None));
-            files.push((SESSION_START_SCRIPT_FILE, session_script, Some(0o700)));
-            files.push((HOOK_SCRIPT_FILE, prompt_script, Some(0o700)));
-            files.push((STOP_SCRIPT_FILE, stop, Some(0o700)));
-            files.push((PI_MANIFEST_FILE, pi_manifest(), None));
+            files.push((INSTRUCTIONS_FILE.to_owned(), instructions, None));
+            for (name, content) in SKILL_REFERENCES {
+                files.push((format!("references/{name}"), content.to_owned(), None));
+            }
+            for (path, content) in WORKFLOW_SKILLS {
+                // In the pi package root, core SKILL.md and references/ sit two levels
+                // above skills/<workflow>/SKILL.md rather than under skills/namedrop/.
+                files.push((
+                    path.to_owned(),
+                    content.replace("../namedrop/", "../../"),
+                    None,
+                ));
+            }
+            files.push((DESCRIPTOR_FILE.to_owned(), descriptor, None));
             files.push((
-                PI_ENTRY_FILE,
+                SESSION_START_SCRIPT_FILE.to_owned(),
+                session_script,
+                Some(0o700),
+            ));
+            files.push((HOOK_SCRIPT_FILE.to_owned(), prompt_script, Some(0o700)));
+            files.push((STOP_SCRIPT_FILE.to_owned(), stop, Some(0o700)));
+            files.push((PI_MANIFEST_FILE.to_owned(), pi_manifest(), None));
+            files.push((
+                PI_ENTRY_FILE.to_owned(),
                 include_str!("../integrations/pi-extension/index.ts").to_owned(),
                 None,
             ));
             files.push((
-                PI_IPC_CLIENT_FILE,
+                PI_IPC_CLIENT_FILE.to_owned(),
                 include_str!("../integrations/pi-extension/ipc-client.ts").to_owned(),
                 None,
             ));
             files.push((
-                PI_TOOLS_FILE,
+                PI_TOOLS_FILE.to_owned(),
                 include_str!("../integrations/pi-extension/tools.ts").to_owned(),
                 None,
             ));
-            &["scripts"]
+            &[
+                "scripts",
+                "references",
+                "skills",
+                "skills/namedrop-orchestrate",
+                "skills/namedrop-doctor",
+            ]
         }
     };
     verify_owned_plugin_targets(&directory, subdirs, &files)?;
@@ -825,7 +906,11 @@ fn pi_manifest() -> String {
         "description": "Name and @mention pi, agy, and terminal panes inside Rex and Rex Rune.",
         "pi": {
             "extensions": ["./index.ts"],
-            "skills": ["./SKILL.md"],
+            "skills": [
+                "./SKILL.md",
+                "./skills/namedrop-orchestrate/SKILL.md",
+                "./skills/namedrop-doctor/SKILL.md",
+            ],
         },
         "peerDependencies": {
             "@earendil-works/pi-agent-core": "*",
@@ -999,7 +1084,7 @@ pub fn shell_single_quote(value: &str) -> String {
 fn verify_owned_plugin_targets(
     directory: &Path,
     subdirs: &[&str],
-    files: &[(&str, String, Option<u32>)],
+    files: &[(String, String, Option<u32>)],
 ) -> Result<(), String> {
     for relative in subdirs {
         let path = directory.join(relative);
@@ -1270,6 +1355,26 @@ mod tests {
             match runtime {
                 AgentRuntime::Pi => {
                     assert!(dir.join(INSTRUCTIONS_FILE).is_file());
+                    for (name, _) in SKILL_REFERENCES {
+                        assert!(dir.join("references").join(name).is_file());
+                    }
+                    for (path, _) in WORKFLOW_SKILLS {
+                        let text = fs::read_to_string(dir.join(path)).unwrap();
+                        assert!(text.contains("../../SKILL.md"), "{path}: {text}");
+                        assert!(!text.contains("../namedrop/"), "{path}: {text}");
+                    }
+                    let pkg: Value = serde_json::from_str(
+                        &fs::read_to_string(dir.join(PI_MANIFEST_FILE)).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        pkg["pi"]["skills"],
+                        json!([
+                            "./SKILL.md",
+                            "./skills/namedrop-orchestrate/SKILL.md",
+                            "./skills/namedrop-doctor/SKILL.md"
+                        ])
+                    );
                     assert!(dir.join(DESCRIPTOR_FILE).is_file());
                     assert!(dir.join(SESSION_START_SCRIPT_FILE).is_file());
                     assert!(dir.join(HOOK_SCRIPT_FILE).is_file());
@@ -1283,6 +1388,13 @@ mod tests {
                     assert!(dir.join(AGY_HOOKS_FILE).is_file());
                     assert!(dir.join(AGY_RULES_FILE).is_file());
                     assert!(dir.join(AGY_SKILL_FILE).is_file());
+                    for (name, _) in SKILL_REFERENCES {
+                        assert!(dir.join("skills/namedrop/references").join(name).is_file());
+                    }
+                    for (path, _) in WORKFLOW_SKILLS {
+                        let text = fs::read_to_string(dir.join(path)).unwrap();
+                        assert!(text.contains("../namedrop/SKILL.md"), "{path}: {text}");
+                    }
                     let mcp: Value = serde_json::from_str(
                         &fs::read_to_string(dir.join(AGY_MCP_CONFIG_FILE)).unwrap(),
                     )
