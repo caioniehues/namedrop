@@ -1,18 +1,11 @@
-//! The agent status popup.
+//! The agent status screen.
 //!
-//! The popup paints before any data exists, then fills in facts and, last, one
-//! short description pass. Facts always come from the snapshot; the model only
-//! supplies prose, so nothing it returns can change an identity, a status or a
-//! delivery state. Pane transcripts reach this module as untrusted text and are
+//! The screen paints before any data exists, then fills in observed facts from
+//! the snapshot. Pane transcripts reach this module as untrusted text and are
 //! stripped of terminal control sequences before they are ever printed.
 use super::popup_chrome::{self as chrome, Color, Row, Style};
 use super::popup_input::InputMode;
-use namedrop::{
-    LifecycleRuntime,
-    cli::RuntimeOptions,
-    discover_worktree_for_workspace,
-    mux::{Allowance, Budget, MuxRead, home::Inherited},
-};
+use namedrop::{LifecycleRuntime, cli::RuntimeOptions, mux::home::Inherited};
 use serde_json::Value;
 use std::{
     env,
@@ -28,8 +21,9 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The dimensions `naming_ui::launch` asks Herdr for. Real size is read from
-/// the popup's own terminal so a resized or clamped pane still fits.
+/// The default screen dimensions when the terminal does not report its size.
+/// Real size is read from the screen's own terminal so a resized or clamped
+/// pane still fits.
 const DEFAULT_WIDTH: usize = 72;
 const DEFAULT_HEIGHT: usize = 24;
 /// Above these heights the panel can afford a blank line for breathing room.
@@ -45,16 +39,11 @@ const NARROW_WIDTH: usize = 48;
 /// what a pane is doing, bounded so one noisy pane cannot crowd out the rest.
 const MAX_EXCERPT_CELLS: usize = 160;
 /// Longest a non-interactive run defers reading its scripted input. This does
-/// not apply to the interactive popup, which polls input while the AI runs.
+/// not apply to the interactive screen, which polls input while collecting.
 const BATCH_WAIT: Duration = Duration::from_secs(12);
-/// How often a running popup re-measures its own pane. Slow on purpose: each
+/// How often a running screen re-measures its own pane. Slow on purpose: each
 /// measurement spawns stty, and the loop itself ticks ten times a second.
 const SIZE_INTERVAL: Duration = Duration::from_secs(1);
-/// One short budget shared by every Herdr call the identity recheck makes. It
-/// runs after the description, with a person waiting on the result, and Esc
-/// must not have to wait out a default Herdr timeout.
-const IDENTITY_BUDGET: Duration = Duration::from_millis(1_500);
-const MAX_IDENTITY_OUTPUT_BYTES: usize = 512 * 1_024;
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -117,29 +106,13 @@ fn run_popup(
     inherited: &dyn Inherited,
     observing_pane: Option<&str>,
 ) -> Result<(), String> {
-    let kind = super::popup_input::host();
-    let workspace = env::var("NAMEDROP_TARGET_WORKSPACE").map_err(|_| {
-        kind.text(
-            "This popup is missing its invoking space",
-            "This screen is missing its invoking session",
-            "This screen is missing its invoking space",
-        )
-    })?;
-    let pane = env::var("NAMEDROP_TARGET_PANE").map_err(|_| {
-        kind.text(
-            "This popup is missing its invoking pane",
-            "This screen is missing its invoking pane",
-            "This screen is missing its invoking pane",
-        )
-    })?;
-    let terminal = env::var("NAMEDROP_TARGET_TERMINAL").map_err(|_| {
-        kind.text(
-            "This popup is missing its invoking terminal",
-            "This screen is missing its invoking terminal",
-            "This screen is missing its invoking terminal",
-        )
-    })?;
-    // Empty when the pane held no agent session as the popup opened.
+    let workspace = env::var("NAMEDROP_TARGET_WORKSPACE")
+        .map_err(|_| "This screen is missing its invoking session")?;
+    let pane =
+        env::var("NAMEDROP_TARGET_PANE").map_err(|_| "This screen is missing its invoking pane")?;
+    let terminal = env::var("NAMEDROP_TARGET_TERMINAL")
+        .map_err(|_| "This screen is missing its invoking terminal")?;
+    // Empty when the pane held no agent session as the screen opened.
     let session = env::var("NAMEDROP_TARGET_SESSION")
         .ok()
         .filter(|value| !value.is_empty());
@@ -164,24 +137,7 @@ fn run_popup(
                 cancelled,
             )
         };
-        let summarize = |snapshot: &Value, cancelled: &AtomicBool| {
-            namedrop::summarize_agent_status(runtime.state_directory, snapshot, cancelled)
-        };
-        let recheck = |cancelled: &AtomicBool| {
-            latest_identity(
-                &targeted,
-                &workspace,
-                &pane,
-                &terminal,
-                session.as_deref(),
-                cancelled,
-            )
-        };
-        let sources = Sources {
-            collect: &collect,
-            summarize: &summarize,
-            recheck: &recheck,
-        };
+        let sources = Sources { collect: &collect };
         let mut screen = Screen {
             input: io::stdin(),
             output: io::stdout(),
@@ -199,109 +155,9 @@ fn run_popup(
     })
 }
 
-/// What rereading the invoking pane established.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Identity {
-    /// Same physical terminal, same agent session.
-    Same,
-    /// Confirmed to be a different pane or a different session.
-    Changed(String),
-    /// The check did not complete. This is missing evidence, not proof of a
-    /// replacement, so it must never be reported as one.
-    Unconfirmed(String),
-}
-
-/// Rereads the pane the popup was opened for. A different physical terminal or
-/// a different agent session means the popup is now looking at someone else's
-/// work, so results collected for the original identity must be discarded.
-pub(crate) fn latest_identity<M: MuxRead, C, I>(
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspace: &str,
-    pane: &str,
-    terminal: &str,
-    session: Option<&str>,
-    cancelled: &AtomicBool,
-) -> Identity {
-    // Discovery makes up to two Herdr requests on the default ten-second
-    // timeout. Here they share one short deadline and the pass's cancellation
-    // flag, so closing the popup ends the recheck instead of waiting it out.
-    let deadline = Instant::now() + IDENTITY_BUDGET;
-    let reads = runtime.mux.within(Allowance::each(
-        move || {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("confirming the invoking pane ran out of time".to_owned());
-            }
-            Ok(Budget {
-                timeout: remaining,
-                max_output_bytes: MAX_IDENTITY_OUTPUT_BYTES,
-            })
-        },
-        cancelled,
-    ));
-    let panes = match discover_worktree_for_workspace(&*reads, workspace) {
-        Ok(worktree) => worktree.panes,
-        Err(error) => {
-            return Identity::Unconfirmed(format!("Could not confirm the invoking pane: {error}"));
-        }
-    };
-    let Some(latest) = panes
-        .into_iter()
-        .find(|candidate| candidate.pane_id == pane)
-    else {
-        return Identity::Changed(
-            runtime
-                .mux
-                .endpoint()
-                .kind
-                .text(
-                    "The invoking pane has closed. Open the popup again from your pane.",
-                    "The invoking pane has closed. Open the screen again from your pane.",
-                    "The invoking pane has closed. Open the screen again from your pane.",
-                )
-                .to_owned(),
-        );
-    };
-    if latest.terminal_id != terminal {
-        return Identity::Changed(
-            runtime
-                .mux
-                .endpoint()
-                .kind
-                .text(
-                    "The invoking pane was replaced. Close this popup and open it again.",
-                    "The invoking pane was replaced. Close this screen and open it again.",
-                    "The invoking pane was replaced. Close this screen and open it again.",
-                )
-                .to_owned(),
-        );
-    }
-    // Compared exactly, both ways: a pane that gained an agent since the popup
-    // opened is as much a different subject as one that swapped sessions.
-    let now = latest.agent_session_id().map(|id| id.as_str().to_owned());
-    if now.as_deref() != session {
-        return Identity::Changed(
-            runtime
-                .mux
-                .endpoint()
-                .kind
-                .text(
-                    "This pane started a new agent session. Close this popup and open it again.",
-                    "This pane started a new agent session. Close this screen and open it again.",
-                    "This pane started a new agent session. Close this screen and open it again.",
-                )
-                .to_owned(),
-        );
-    }
-    Identity::Same
-}
-
-/// The data plane, injected so the loop can be exercised without a host CLI,
-/// a Herdr server or a model call.
+/// The data plane, injected so the loop can be exercised without a Rex server.
 pub(crate) struct Sources<'a> {
     pub(crate) collect: &'a (dyn Fn(&AtomicBool) -> Result<Value, String> + Sync),
-    pub(crate) summarize: &'a (dyn Fn(&Value, &AtomicBool) -> Result<Value, String> + Sync),
-    pub(crate) recheck: &'a (dyn Fn(&AtomicBool) -> Identity + Sync),
 }
 
 pub(crate) struct Screen<R, W> {
@@ -317,14 +173,10 @@ pub(crate) struct Screen<R, W> {
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) snapshot: Option<Value>,
-    pub(crate) summary: Option<Value>,
     pub(crate) facts_error: Option<String>,
-    pub(crate) summary_error: Option<String>,
-    /// A collection or description pass is in flight.
+    /// A collection pass is in flight.
     pub(crate) working: bool,
     pub(crate) notice: Option<String>,
-    /// The origin changed underneath the popup; nothing more is collected.
-    pub(crate) frozen: bool,
     pub(crate) scroll: usize,
 }
 
@@ -333,25 +185,18 @@ enum Update {
         pass: u64,
         result: Result<Value, String>,
     },
-    /// The description, delivered with the identity verdict taken right beside
-    /// it so the loop never has to make a Herdr call of its own.
-    Summary {
-        pass: u64,
-        identity: Identity,
-        summary: Result<Value, String>,
-    },
 }
 
 impl Update {
     fn pass(&self) -> u64 {
         match self {
-            Self::Facts { pass, .. } | Self::Summary { pass, .. } => *pass,
+            Self::Facts { pass, .. } => *pass,
         }
     }
 }
 
 /// One cancellation flag per pass. Cancelling a pass can then never revive an
-/// earlier one, and leaving the popup cancels every pass still running, so
+/// earlier one, and leaving the screen cancels every pass still running, so
 /// `thread::scope` does not join a worker doing work nobody will read.
 #[derive(Default)]
 struct Passes(std::cell::RefCell<Vec<Arc<AtomicBool>>>);
@@ -389,40 +234,13 @@ pub(crate) fn popup<R: Read, W: Write>(
         let (sender, receiver) = mpsc::channel::<Update>();
         let begin = |pass: u64, sender: mpsc::Sender<Update>| {
             let cancelled = passes.start();
-            scope.spawn(move || match (sources.collect)(&cancelled) {
-                Ok(snapshot) => {
-                    let _ = sender.send(Update::Facts {
-                        pass,
-                        result: Ok(snapshot.clone()),
-                    });
-                    if cancelled.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let summary = (sources.summarize)(&snapshot, &cancelled);
-                    // Nothing will be displayed, so do not spend a Herdr round
-                    // trip confirming an identity for a pass already abandoned.
-                    if cancelled.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    // Rechecked here rather than in the loop: this is a Herdr
-                    // round trip, and the keyboard must stay free while it runs.
-                    let identity = (sources.recheck)(&cancelled);
-                    let _ = sender.send(Update::Summary {
-                        pass,
-                        identity,
-                        summary,
-                    });
-                }
-                Err(error) => {
-                    let _ = sender.send(Update::Facts {
-                        pass,
-                        result: Err(error),
-                    });
-                }
+            scope.spawn(move || {
+                let result = (sources.collect)(&cancelled);
+                let _ = sender.send(Update::Facts { pass, result });
             });
         };
-        // The first frame is painted before any collection starts, so the popup
-        // is never blank while Herdr and the host CLI are still being asked.
+        // The first frame is painted before any collection starts, so the screen
+        // is never blank while Rex is still being asked.
         let mut shown = String::new();
         render(screen, &state, &mut shown)?;
         let mut running = true;
@@ -446,9 +264,9 @@ pub(crate) fn popup<R: Read, W: Write>(
                     Err(_) => break,
                 }
             }
-            // Keep polling the worker and keyboard. A slow AI request remains
-            // pending; closing the popup cancels it through the pass guard.
-            // Popups can be resized under us. Re-measure on a slow cadence
+            // Keep polling the worker and keyboard. Closing the screen cancels
+            // any in-flight collection through the pass guard.
+            // Screens can be resized under us. Re-measure on a slow cadence
             // rather than spawning stty on every hundred-millisecond tick.
             if screen.interactive && sized.elapsed() >= SIZE_INTERVAL {
                 sized = Instant::now();
@@ -462,13 +280,6 @@ pub(crate) fn popup<R: Read, W: Write>(
             let pressed = key(&mut screen.input, screen.interactive)?;
             match pressed {
                 Key::Close => break,
-                Key::Refresh if state.frozen => {
-                    state.notice = Some(
-                        super::popup_input::host()
-                            .text("This pane changed. Close this popup and open it again from your pane.", "This pane changed. Close this screen and open it again from your pane.", "This pane changed. Close this screen and open it again from your pane.")
-                            .to_owned(),
-                    );
-                }
                 // One pass per origin: a second R during a pass joins the pass
                 // already running instead of paying for another one.
                 Key::Refresh if running => {
@@ -513,46 +324,13 @@ fn apply(update: Update, state: &mut State, running: &mut bool) {
         } => {
             state.snapshot = Some(snapshot);
             state.facts_error = None;
+            *running = false;
         }
         Update::Facts {
             result: Err(error), ..
         } => {
             state.facts_error = Some(error);
             *running = false;
-        }
-        Update::Summary {
-            identity, summary, ..
-        } => {
-            *running = false;
-            match identity {
-                Identity::Same => match summary {
-                    Ok(summary) => {
-                        state.summary = Some(summary);
-                        state.summary_error = None;
-                    }
-                    Err(error) => state.summary_error = Some(error),
-                },
-                // The pane the popup opened for is gone or is running someone
-                // else's session. Every fact in hand described the old one, so
-                // the panel drops all of it rather than misattributing work.
-                Identity::Changed(error) => {
-                    *state = State {
-                        notice: Some(error),
-                        frozen: true,
-                        scroll: state.scroll,
-                        ..State::default()
-                    };
-                }
-                // Not knowing is not the same as knowing it changed. The facts
-                // were collected against a validated identity and stay; only
-                // the description, which nothing has vouched for, is withheld.
-                Identity::Unconfirmed(reason) => {
-                    state.summary = None;
-                    state.summary_error = Some(format!(
-                        "{reason}. The description is withheld until the pane can be confirmed."
-                    ));
-                }
-            }
         }
     }
 }
@@ -840,28 +618,13 @@ fn timing(state: &State, now_ms: u64) -> String {
         .as_ref()
         .and_then(|s| number(s, "observed_at_ms"))
     else {
-        return if state.facts_error.is_some() || state.frozen {
+        return if state.facts_error.is_some() {
             String::new()
         } else {
             "Collecting…".to_owned()
         };
     };
-    let summarized = state
-        .summary
-        .as_ref()
-        .and_then(|s| number(s, "summarized_at_ms"));
-    match summarized {
-        // Separate stamps whenever the description is meaningfully older or
-        // newer than the facts it describes.
-        Some(summarized) if summarized.abs_diff(collected) >= 1_000 => format!(
-            "facts {} · summary {}",
-            ago(now_ms, collected),
-            ago(now_ms, summarized)
-        ),
-        Some(_) => format!("updated {}", ago(now_ms, collected)),
-        None if state.working => format!("facts {} · summarizing", ago(now_ms, collected)),
-        None => format!("facts {}", ago(now_ms, collected)),
-    }
+    format!("updated {}", ago(now_ms, collected))
 }
 
 fn sections(state: &State, width: usize) -> Vec<Row> {
@@ -872,7 +635,6 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
     let origin_pane = origin
         .map(|origin| field(origin, "pane_id"))
         .unwrap_or_default();
-    let descriptions = peer_descriptions(state, &panes);
     let inner = chrome::inner_width(width);
     let mut identity = Vec::new();
     if let Some(origin) = origin {
@@ -892,8 +654,7 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
         },
         wrap(&now_text(state, origin), inner),
     ));
-    if snapshot.is_some() && !state.working && !state.frozen && origin_description(state).is_none()
-    {
+    if snapshot.is_some() && !state.working {
         let pane = panes
             .iter()
             .find(|pane| field(pane, "pane_id") == origin_pane);
@@ -916,7 +677,7 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
         .map(|origin| mention(field(origin, "label")))
         .unwrap_or_else(|| "now".to_owned());
     let mut lines = chrome::card(&title, identity, Color::Cyan, "", width, None);
-    let awaiting = dependency_section(state, &waits, &panes, &descriptions, inner);
+    let awaiting = dependency_section(state, &waits, &panes, inner);
     lines.extend(chrome::card(
         "awaiting replies",
         awaiting,
@@ -925,7 +686,6 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
         width,
         None,
     ));
-    let mut missing = 0usize;
     let mut peers = Vec::new();
     let mut previous = None;
     for pane in &panes {
@@ -933,15 +693,7 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
         if pane_id == origin_pane || waits.iter().any(|wait| field(wait, "pane_id") == pane_id) {
             continue;
         }
-        let mut description = lookup(&descriptions, pane_id);
-        if description.is_empty() {
-            missing += 1;
-            description = if state.working {
-                "Preparing summary…".to_owned()
-            } else {
-                recent_output(Some(pane)).unwrap_or_default()
-            };
-        }
+        let description = recent_output(Some(pane)).unwrap_or_default();
         let entry = row(
             &mention(field(pane, "label")),
             &description,
@@ -956,27 +708,14 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
         .map(|origin| chrome::place(&sanitize(field(origin, "workspace_id"))))
         .unwrap_or_default();
     let elsewhere = if space.is_empty() {
-        super::popup_input::host()
-            .text(
-                "elsewhere in this workspace",
-                "elsewhere in this Rex session",
-                "elsewhere in this Herdr app space",
-            )
-            .to_owned()
+        "elsewhere in this Rex session".to_owned()
     } else {
         format!("elsewhere in {space}")
     };
     if peers.is_empty() {
         peers.extend(styled_lines(
             Tone::Muted,
-            wrap(
-                super::popup_input::host().text(
-                    "No other agents in this workspace.",
-                    "No other agents in this Rex session.",
-                    "No other agents in this Herdr app space.",
-                ),
-                inner,
-            ),
+            wrap("No other agents in this Rex session.", inner),
         ));
     }
     lines.extend(chrome::card(
@@ -987,7 +726,7 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
         width,
         None,
     ));
-    let notes = notes(state, snapshot, missing);
+    let notes = notes(state, snapshot);
     if !notes.is_empty() {
         let rows = notes
             .into_iter()
@@ -1028,53 +767,13 @@ fn recent_output(pane: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then(|| format!("Recent output: {}", keep_newest(&text, MAX_EXCERPT_CELLS)))
 }
 
-/// The interface each host paints below its task output: box rules, the input
-/// prompt, the spinner or status line, and the footer. Those lines are the
-/// newest text in a tail, so without this the panel shows a prompt box instead
-/// of what the agent was doing.
-///
-/// Every rule describes one known host's current interface, and the host gate
-/// comes first: an unrecognized or absent host keeps every line, because a rule
-/// written for one host must not eat another's real output. The signatures are
-/// deliberately narrow, so a sentence that merely mentions a word or carries a
-/// stray glyph survives. Nothing here judges activity.
+/// Box rules and standalone spinner frames painted by recognized agent hosts.
 fn is_host_chrome(host: &str, line: &str) -> bool {
     let line = line.trim();
-    if line.is_empty() || !matches!(host, "claude" | "codex") {
+    if line.is_empty() || !matches!(host, "pi" | "agy") {
         return false;
     }
-    // A border or a spinner frame standing alone. Only a line made entirely of
-    // these is chrome; real output that happens to contain one is not.
-    if line.chars().all(is_rule_or_spinner) {
-        return true;
-    }
-    let inner = line.trim_start_matches(['│', '┃', '║', ' ']).trim();
-    match host {
-        // The prompt caret, the "✻ Crunched for …" status glyph, the "⏵⏵ auto
-        // mode on …" permission footer, the "✔ Update installed …" notice, and
-        // the status line ending in the context percentage.
-        "claude" => {
-            inner.starts_with('❯')
-                || inner.starts_with(['✻', '✽', '✳', '✶', '✢'])
-                || inner.starts_with("⏵⏵")
-                || (inner.starts_with('✔') && inner.contains("Update installed"))
-                || inner.ends_with(" ctx")
-                || (inner.contains(" git:(")
-                    && inner.rsplit_once(" ctx:").is_some_and(|(_, percentage)| {
-                        percentage.strip_suffix('%').is_some_and(|digits| {
-                            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
-                        })
-                    }))
-        }
-        // The prompt caret, the "• Working (…)" status line, and the model and
-        // context footer.
-        "codex" => {
-            inner.starts_with('›')
-                || (inner.starts_with('•') && inner.contains("Working ("))
-                || (inner.starts_with("gpt-") && inner.contains("Context "))
-        }
-        _ => false,
-    }
+    line.chars().all(is_rule_or_spinner)
 }
 
 fn is_rule_or_spinner(character: char) -> bool {
@@ -1121,14 +820,6 @@ fn keep_newest(text: &str, width: usize) -> String {
     out
 }
 
-fn origin_description(state: &State) -> Option<String> {
-    state
-        .summary
-        .as_ref()
-        .map(|summary| sanitize(field(summary, "origin_description")))
-        .filter(|text| !text.is_empty())
-}
-
 /// The origin's persona, always stated. `Generic` is spelled out rather than
 /// left blank: an agent with no specialization still takes ordinary work, and a
 /// reader cannot tell that from an empty line.
@@ -1154,12 +845,6 @@ fn persona_note(pane: &Value) -> Vec<String> {
 }
 
 fn now_text(state: &State, origin: Option<&Value>) -> String {
-    if let Some(described) = origin_description(state) {
-        return described;
-    }
-    if state.frozen {
-        return "This pane changed. Nothing collected here describes it any more.".to_owned();
-    }
     if state.snapshot.is_none() {
         return match state.facts_error.as_deref() {
             Some(error) => format!("Facts unavailable: {}", sanitize(error)),
@@ -1167,30 +852,14 @@ fn now_text(state: &State, origin: Option<&Value>) -> String {
         };
     }
     let status = status_word(origin.map(|o| field(o, "status")).unwrap_or_default());
-    let status = if status.is_empty() {
+    if status.is_empty() {
         "No status reported".to_owned()
     } else {
         status
-    };
-    if state.working {
-        return format!("Preparing summary… ({status})");
-    }
-    // Why there is no description belongs where the reader is already looking.
-    // In Notes it fell below the fold on a 24-row popup, which is how a failed
-    // worker came to look like an empty panel.
-    match state.summary_error.as_deref() {
-        Some(error) => format!("{status}. No description: {}", sanitize(error)),
-        None => format!("{status}. No description available."),
     }
 }
 
-fn dependency_section(
-    state: &State,
-    waits: &[Value],
-    panes: &[Value],
-    descriptions: &[(String, String)],
-    width: usize,
-) -> Vec<Row> {
+fn dependency_section(state: &State, waits: &[Value], panes: &[Value], width: usize) -> Vec<Row> {
     let available = state
         .snapshot
         .as_ref()
@@ -1266,17 +935,10 @@ fn dependency_section(
                 .map(persona_note)
                 .unwrap_or_default(),
         );
-        // The recipient's current work is context for the wait, never a
-        // replacement for it: what it is doing may have nothing to do with
-        // what was asked.
-        let doing = lookup(descriptions, pane_id);
-        if !doing.is_empty() {
-            notes.push(format!("Now: {doing}"));
-        } else if !state.working
-            && let Some(output) = panes
-                .iter()
-                .find(|pane| field(pane, "pane_id") == pane_id)
-                .and_then(|pane| recent_output(Some(pane)))
+        if let Some(output) = panes
+            .iter()
+            .find(|pane| field(pane, "pane_id") == pane_id)
+            .and_then(|pane| recent_output(Some(pane)))
         {
             notes.push(output);
         }
@@ -1308,7 +970,7 @@ fn wait_group(state: &str) -> (u8, &'static str, Tone) {
     }
 }
 
-fn notes(state: &State, snapshot: Option<&Value>, missing: usize) -> Vec<String> {
+fn notes(state: &State, snapshot: Option<&Value>) -> Vec<String> {
     let mut notes = Vec::new();
     if let Some(notice) = &state.notice {
         notes.push(sanitize(notice));
@@ -1331,48 +993,7 @@ fn notes(state: &State, snapshot: Option<&Value>, missing: usize) -> Vec<String>
             }
         ));
     }
-    if missing > 0 && state.summary.is_some() {
-        notes.push(format!(
-            "{missing} {} no description.",
-            if missing == 1 {
-                "agent has"
-            } else {
-                "agents have"
-            }
-        ));
-    }
     notes
-}
-
-/// Descriptions the model returned, kept only for pane IDs the snapshot
-/// already knows. The model never names an agent the facts did not.
-fn peer_descriptions(state: &State, panes: &[Value]) -> Vec<(String, String)> {
-    let Some(summary) = &state.summary else {
-        return Vec::new();
-    };
-    summary
-        .get("peers")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|peer| {
-            let pane_id = field(peer, "pane_id");
-            if pane_id.is_empty() || !panes.iter().any(|pane| field(pane, "pane_id") == pane_id) {
-                return None;
-            }
-            let description = sanitize(field(peer, "description"));
-            (!description.is_empty()).then(|| (pane_id.to_owned(), description))
-        })
-        .collect()
-}
-
-fn lookup(descriptions: &[(String, String)], pane_id: &str) -> String {
-    descriptions
-        .iter()
-        .find(|(id, _)| id == pane_id)
-        .map(|(_, description)| description.clone())
-        .unwrap_or_default()
 }
 
 /// The widest common pill, ` ▲ needs you `, so shorter ones pad to it.
@@ -1432,11 +1053,11 @@ fn indented(text: &str, width: usize) -> Vec<String> {
 // Text
 // ---------------------------------------------------------------------------
 
-/// Pane transcripts and model output are untrusted text. Terminal control
-/// sequences are removed rather than escaped so nothing printed here can move
-/// the cursor, repaint the popup, or hide a fact behind a colour run. Bidi and
-/// zero-width formatting characters go too: they change what a reader sees
-/// without changing the characters.
+/// Pane transcripts are untrusted text. Terminal control sequences are removed
+/// rather than escaped so nothing printed here can move the cursor, repaint the
+/// screen, or hide a fact behind a colour run. Bidi and zero-width formatting
+/// characters go too: they change what a reader sees without changing the
+/// characters.
 pub(crate) fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
@@ -1612,15 +1233,15 @@ fn mention(label: &str) -> String {
 
 fn host_name(host: &str) -> String {
     match host.trim().to_ascii_lowercase().as_str() {
-        "codex" => "Codex".to_owned(),
-        "claude" => "Claude".to_owned(),
+        "pi" => "pi".to_owned(),
+        "agy" | "antigravity" | "antigravity-cli" => "Agy".to_owned(),
         "" => String::new(),
         other => capitalize(other),
     }
 }
 
-/// Herdr's own pane statuses in plain words. `blocked` means the pane needs a
-/// person, which is not the same as waiting on another agent.
+/// Pane statuses in plain words. `blocked` means the pane needs a person, which
+/// is not the same as waiting on another agent.
 fn status_word(status: &str) -> String {
     match status.trim().to_ascii_lowercase().as_str() {
         "" => String::new(),

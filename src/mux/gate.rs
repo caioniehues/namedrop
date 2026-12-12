@@ -243,10 +243,10 @@ mod tests {
         }
     }
 
-    fn claude(session: SessionClaim) -> AgentIdentity {
+    fn pi(session: SessionClaim) -> AgentIdentity {
         AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::ClaudeCode),
-            label: Some("claude".into()),
+            kind: AgentKind::Known(AgentRuntime::Pi),
+            label: Some("pi".into()),
             session,
         }
     }
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_settled_agent_that_starts_working_is_delivered() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         for status in ["idle", "done"] {
             let channel = channel(Some(agent.clone()), Some(status), AfterPaste::StartsWorking);
             assert_eq!(
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn an_agent_that_cannot_take_a_prompt_is_declined_before_any_input() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         for status in [Some("working"), Some("blocked"), Some("busy"), None] {
             let channel = channel(Some(agent.clone()), status, AfterPaste::StartsWorking);
             assert!(
@@ -316,21 +316,21 @@ mod tests {
 
     #[test]
     fn an_identity_mismatch_is_declined_before_any_input() {
-        let expected = claude(SessionClaim::Unreported {
+        let expected = pi(SessionClaim::Unreported {
             incarnation: Incarnation("4242".into()),
         });
-        let codex = AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::Codex),
+        let agy = AgentIdentity {
+            kind: AgentKind::Known(AgentRuntime::Agy),
             ..expected.clone()
         };
         for found in [
             None,
-            Some(codex),
-            Some(claude(SessionClaim::Unreported {
+            Some(agy),
+            Some(pi(SessionClaim::Unreported {
                 incarnation: Incarnation("4243".into()),
             })),
-            Some(claude(SessionClaim::None)),
-            Some(claude(reported("session-1"))),
+            Some(pi(SessionClaim::None)),
+            Some(pi(reported("session-1"))),
         ] {
             let channel = channel(found.clone(), Some("idle"), AfterPaste::StartsWorking);
             assert!(
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_failure_after_the_paste_is_ambiguous() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         let channel = channel(Some(agent.clone()), Some("idle"), AfterPaste::Fails);
         assert!(matches!(
             prompt(&channel, &agent),
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_stale_working_status_cannot_confirm_delivery() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         let channel = channel(
             Some(agent.clone()),
             Some("idle"),
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_failure_before_the_paste_is_declined_for_a_timed_retry() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         let mut facts_fail = channel(Some(agent.clone()), Some("idle"), AfterPaste::StartsWorking);
         facts_fail.facts_fail = true;
         let mut tap_fails = channel(Some(agent.clone()), Some("idle"), AfterPaste::StartsWorking);
@@ -396,7 +396,7 @@ mod tests {
     /// make it when a person starts typing.
     #[test]
     fn a_status_change_after_the_facts_are_read_declines_before_any_input() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         for (start, then) in [
             ("idle", AgentState::Working),
             ("done", AgentState::Idle),
@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_program_change_after_the_facts_are_read_declines_before_any_input() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         let mut channel = channel(Some(agent.clone()), Some("idle"), AfterPaste::StartsWorking);
         channel.changes_after_facts = vec![TapChange::Program];
         assert_eq!(
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_watch_lost_after_the_paste_is_ambiguous_at_once() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         let channel = channel(Some(agent.clone()), Some("idle"), AfterPaste::WatchLost);
         assert_eq!(
             prompt(&channel, &agent),
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_program_change_after_the_paste_is_ambiguous_at_once() {
-        let agent = claude(reported("session-1"));
+        let agent = pi(reported("session-1"));
         let channel = channel(
             Some(agent.clone()),
             Some("idle"),

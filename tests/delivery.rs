@@ -413,12 +413,12 @@ fn a_contended_pane_defers_only_its_mailbox_until_the_next_drain() {
             ..runtime
         };
         let challenge =
-            issue_registration_challenge(&recipient.id, AgentRuntime::Codex, &registration_runtime)
+            issue_registration_challenge(&recipient.id, AgentRuntime::Pi, &registration_runtime)
                 .unwrap();
         execute_integration_operation(
             "register",
             serde_json::json!({
-                "runtime": "codex", "protocol_version": "collab/v1",
+                "runtime": "pi", "protocol_version": "collab/v1",
                 "nonce": challenge.nonce, "capabilities": complete_capability_profile(),
             }),
             &registration_runtime,
@@ -517,7 +517,7 @@ fn a_contended_pane_defers_only_its_mailbox_until_the_next_drain() {
         serde_json::json!(first.submitted[0])
     );
     assert_eq!(
-        submitted[0]["control"]["tool"]["environment"]["HERDR_PANE_ID"],
+        submitted[0]["control"]["tool"]["environment"]["NAMEDROP_PANE_ID"],
         "pane-recipient"
     );
 
@@ -544,7 +544,7 @@ fn a_contended_pane_defers_only_its_mailbox_until_the_next_drain() {
         serde_json::json!(second.submitted[0])
     );
     assert_eq!(
-        submitted[1]["control"]["tool"]["environment"]["HERDR_PANE_ID"],
+        submitted[1]["control"]["tool"]["environment"]["NAMEDROP_PANE_ID"],
         "pane-author"
     );
     assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
@@ -689,11 +689,11 @@ fn assert_expired_unsent_cancellation(fail_before_expiry: bool) {
         ids: &ids,
     };
     let challenge =
-        issue_registration_challenge(&recipient.id, AgentRuntime::Codex, &runtime).unwrap();
+        issue_registration_challenge(&recipient.id, AgentRuntime::Pi, &runtime).unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime":"codex", "protocol_version":"collab/v1", "nonce":challenge.nonce,
+            "runtime":"pi", "protocol_version":"collab/v1", "nonce":challenge.nonce,
             "capabilities":complete_capability_profile(),
         }),
         &runtime,
@@ -896,11 +896,11 @@ fn human_mention_round_trip(hold_report: bool) {
         ..runtime
     };
     let author_challenge =
-        issue_registration_challenge(&author.id, AgentRuntime::Codex, &author_runtime).unwrap();
+        issue_registration_challenge(&author.id, AgentRuntime::Pi, &author_runtime).unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": author_challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -909,11 +909,11 @@ fn human_mention_round_trip(hold_report: bool) {
     )
     .unwrap();
     let challenge =
-        issue_registration_challenge(&recipient.id, AgentRuntime::Codex, &runtime).unwrap();
+        issue_registration_challenge(&recipient.id, AgentRuntime::Pi, &runtime).unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -926,12 +926,12 @@ fn human_mention_round_trip(hold_report: bool) {
         ..runtime
     };
     let invalid_challenge =
-        issue_registration_challenge(&invalid_recipient.id, AgentRuntime::Codex, &invalid_runtime)
+        issue_registration_challenge(&invalid_recipient.id, AgentRuntime::Pi, &invalid_runtime)
             .unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": invalid_challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -943,16 +943,13 @@ fn human_mention_round_trip(hold_report: bool) {
         current_pane_id: Some("pane-failure"),
         ..runtime
     };
-    let failure_challenge = issue_registration_challenge(
-        &failure_recipient.id,
-        AgentRuntime::ClaudeCode,
-        &failure_runtime,
-    )
-    .unwrap();
+    let failure_challenge =
+        issue_registration_challenge(&failure_recipient.id, AgentRuntime::Agy, &failure_runtime)
+            .unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "claude-code",
+            "runtime": "agy",
             "protocol_version": "collab/v1",
             "nonce": failure_challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -1020,19 +1017,19 @@ fn human_mention_round_trip(hold_report: bool) {
     assert!(Path::new(executable).is_file(), "{executable}");
     assert!(!executable.starts_with("/repo"), "{executable}");
     assert_eq!(
-        envelope["control"]["tool"]["environment"]["HERDR_PLUGIN_STATE_DIR"],
+        envelope["control"]["tool"]["environment"]["NAMEDROP_STATE_DIR"],
         directory.path().to_string_lossy().as_ref()
     );
     assert_eq!(
-        envelope["control"]["tool"]["environment"]["HERDR_SOCKET_PATH"],
+        envelope["control"]["tool"]["environment"]["NAMEDROP_ENDPOINT"],
         "socket-a"
     );
     assert_eq!(
-        envelope["control"]["tool"]["environment"]["HERDR_WORKSPACE_ID"],
+        envelope["control"]["tool"]["environment"]["NAMEDROP_SPACE_ID"],
         "workspace-1"
     );
     assert_eq!(
-        envelope["control"]["tool"]["environment"]["HERDR_PANE_ID"],
+        envelope["control"]["tool"]["environment"]["NAMEDROP_PANE_ID"],
         "pane-recipient"
     );
     assert_eq!(envelope["control"]["tool"]["input_flag"], "--input-json");
@@ -1522,11 +1519,11 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
         ids: &ids,
     };
     let challenge =
-        issue_registration_challenge(&recipient.id, AgentRuntime::Codex, &runtime).unwrap();
+        issue_registration_challenge(&recipient.id, AgentRuntime::Pi, &runtime).unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -1602,14 +1599,14 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
         .unwrap();
     let rebound_challenge = issue_registration_challenge(
         &PaneAddressId::new("address-recipient"),
-        AgentRuntime::Codex,
+        AgentRuntime::Pi,
         &runtime,
     )
     .unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": rebound_challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -1648,7 +1645,7 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
         .unwrap();
     let resumed_challenge = issue_registration_challenge(
         &PaneAddressId::new("address-recipient"),
-        AgentRuntime::Codex,
+        AgentRuntime::Pi,
         &runtime,
     )
     .unwrap();
@@ -1656,7 +1653,7 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": resumed_challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -2014,11 +2011,11 @@ fn unsettled_agent_responses_remain_recoverable_in_the_inbox() {
         ..runtime
     };
     let author_challenge =
-        issue_registration_challenge(&author.id, AgentRuntime::Codex, &author_runtime).unwrap();
+        issue_registration_challenge(&author.id, AgentRuntime::Pi, &author_runtime).unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": author_challenge.nonce,
             "capabilities": complete_capability_profile(),
@@ -2027,11 +2024,11 @@ fn unsettled_agent_responses_remain_recoverable_in_the_inbox() {
     )
     .unwrap();
     let challenge =
-        issue_registration_challenge(&recipient.id, AgentRuntime::Codex, &runtime).unwrap();
+        issue_registration_challenge(&recipient.id, AgentRuntime::Pi, &runtime).unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": challenge.nonce,
             "capabilities": complete_capability_profile(),

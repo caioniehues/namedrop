@@ -6,8 +6,6 @@ mod binary;
 
 #[path = "support/cleanup.rs"]
 mod cleanup;
-#[path = "support/executable.rs"]
-mod executable;
 
 #[path = "support/delivered.rs"]
 mod delivered;
@@ -15,8 +13,20 @@ mod delivered;
 mod xws;
 
 use std::{
+    collections::BTreeSet,
     fs,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::OpenOptionsExt,
+            net::{UnixListener, UnixStream},
+        },
+    },
     process::{Child, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -30,21 +40,72 @@ impl Drop for Worker {
     }
 }
 
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid)
+}
+
 #[test]
 fn dropping_a_fixture_stops_its_mailbox_and_status_workers() {
     use sha2::{Digest, Sha256};
     let f = xws::Fixture::new();
-    let host = f.root.join("failing-herdr");
-    executable::write_executable(
-        &host,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$PPID\" >> '{}/worker-pids'\nexit 1\n",
-            f.root.display()
-        ),
-    );
+    let sock = f.root.join("rex.sock");
+    let endpoint = format!("rex:{}", sock.display());
+
+    // Hold the rex-bridge lock so only the status workers reach our Rex socket.
+    let bridge_dir = f.state.join("rex-bridge");
+    fs::create_dir_all(&bridge_dir).unwrap();
+    let bridge_lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(bridge_dir.join(format!(
+            "{}.lock",
+            namedrop::lower_hex(&Sha256::digest(endpoint.as_bytes()))
+        )))
+        .unwrap();
+    bridge_lock.try_lock().unwrap();
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let listener_seen = Arc::clone(&seen);
+    let listener_done = Arc::clone(&done);
+    let server = thread::spawn(move || {
+        while !listener_done.load(Ordering::SeqCst) {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if listener_done.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(pid) = peer_pid(&stream) {
+                listener_seen.lock().unwrap().insert(pid);
+            }
+            // Drop `stream` without replying so the worker treats Rex as
+            // unavailable and keeps retrying until fixture drop kills it.
+        }
+    });
+
     let mut workers = Vec::new();
     for (operation, space) in [("mailbox-wake", "w1"), ("agent-status-worker", "w2")] {
-        let scope = namedrop::lower_hex(&Sha256::digest(format!("socket-a\0{space}")));
+        let scope = namedrop::lower_hex(&Sha256::digest(format!("{endpoint}\0{space}")));
         let queue = f.state.join("agent-status-reconciliation").join(scope);
         fs::create_dir_all(&queue).unwrap();
         fs::write(
@@ -63,11 +124,10 @@ fn dropping_a_fixture_stops_its_mailbox_and_status_workers() {
         workers.push(Worker(
             command
                 .env("TMPDIR", &f.root)
-                .env("HERDR_PLUGIN_STATE_DIR", &f.state)
-                .env("HERDR_SOCKET_PATH", "socket-a")
-                .env("HERDR_WORKSPACE_ID", space)
-                .env("HERDR_BIN_PATH", &host)
-                .env_remove("HERDR_PANE_ID")
+                .env("NAMEDROP_STATE_DIR", &f.state)
+                .env("NAMEDROP_ENDPOINT", &endpoint)
+                .env("NAMEDROP_SPACE_ID", space)
+                .env_remove("NAMEDROP_PANE_ID")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -77,17 +137,18 @@ fn dropping_a_fixture_stops_its_mailbox_and_status_workers() {
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     let status_pids = loop {
-        let pids = fs::read_to_string(f.root.join("worker-pids"))
-            .unwrap_or_default()
-            .lines()
-            .map(|pid| pid.parse::<i32>().unwrap())
-            .collect::<std::collections::BTreeSet<_>>();
+        let pids = seen.lock().unwrap().clone();
         if pids.len() >= 2 {
             break pids;
         }
-        assert!(Instant::now() < deadline, "both workers must reach Herdr");
+        assert!(Instant::now() < deadline, "both workers must reach Rex");
         thread::sleep(Duration::from_millis(10));
     };
+    done.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&sock);
+    let _ = server.join();
+    drop(bridge_lock);
+
     let owned_pids: Vec<_> = status_pids
         .into_iter()
         .chain(workers.iter().map(|worker| worker.0.id() as i32))
@@ -109,14 +170,15 @@ fn dropping_a_fixture_stops_its_mailbox_and_status_workers() {
 fn a_worker_does_not_recreate_a_deleted_state_directory() {
     let f = xws::Fixture::new();
     let state = f.state.clone();
+    let endpoint = format!("rex:{}", f.root.join("missing.sock").display());
     cleanup::remove_fixture(&state).unwrap();
     let output = crate::binary::namedrop()
         .args(["hook", "agent-status-worker"])
         .env("TMPDIR", &f.root)
-        .env("HERDR_PLUGIN_STATE_DIR", &state)
-        .env("HERDR_SOCKET_PATH", "socket-a")
-        .env("HERDR_WORKSPACE_ID", "w1")
-        .env_remove("HERDR_PANE_ID")
+        .env("NAMEDROP_STATE_DIR", &state)
+        .env("NAMEDROP_ENDPOINT", &endpoint)
+        .env("NAMEDROP_SPACE_ID", "w1")
+        .env_remove("NAMEDROP_PANE_ID")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

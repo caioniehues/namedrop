@@ -1,6 +1,5 @@
 use crate::lifecycle::PaneLabel;
 use crate::mux::{AgentState, Badge, Effect, Gone, InputOutcome, MuxError, PaneId, Retry};
-use crate::store::LostSettle;
 use crate::{
     ActorKind, Clock, DeliveryAttemptId, DeliveryState, DiscoveredPane, DispatchCandidate,
     IdGenerator, InflightDeliveryAttempt, IntegrationToolInvocation, LeaseDraft, LifecycleRuntime,
@@ -37,7 +36,7 @@ pub struct DrainReport {
     pub check_in_due_ms: Option<u64>,
     /// Mailboxes whose next message waits on a draft the person hasn't sent in
     /// their agent's prompt box. The mailbox worker reads those boxes again
-    /// until they empty, since Herdr sends no event when a box changes.
+    /// until they empty, since Rex sends no event when a box changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_held: Vec<DraftHold>,
 }
@@ -48,8 +47,7 @@ pub struct DraftHold {
     pub address_id: crate::PaneAddressId,
     pub pane_id: String,
     pub agent: crate::AgentRuntime,
-    /// The agent session in the pane, whose sent mention Claude Code may put
-    /// back into the box. `None` once the clear key left that text there.
+    /// The agent session in the pane, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
@@ -147,7 +145,7 @@ pub fn drain_reports(result: &Value) -> impl Iterator<Item = (Option<&str>, Drai
 }
 
 /// The spaces one mailbox wake should drain: this one first, then every other
-/// space of the Herdr session holding a queued forwarded copy, and every space
+/// space of the Rex server holding a queued forwarded copy, and every space
 /// whose open coordination has an assignee here, so a worker going idle
 /// reaches its lead's nudge. State that cannot be read still wakes this space.
 pub fn spaces_to_wake(
@@ -298,18 +296,6 @@ pub(crate) fn reconcile_delivery_state(
             }
             Observation::Settle => {
                 transaction.settle_observed_attempt(namespace, &attempt.attempt_id, attribution)?;
-                if pane.and_then(crate::integration::pane_agent_runtime)
-                    == Some(crate::AgentRuntime::Codex)
-                    && crate::hook_runs::refused(state_directory, attempt.agent_session_id.as_str())
-                {
-                    transaction.flag_failed_settle(
-                        namespace,
-                        &attempt.attempt_id,
-                        LostSettle::FinalMessage,
-                        crate::hook_runs::REFUSED_REASON,
-                        attribution,
-                    )?;
-                }
                 report.settled.push(attempt.attempt_id);
             }
             Observation::PendingGrace { due_at_ms } => report.pending_grace.push(GraceDeadline {
@@ -400,7 +386,6 @@ where
             ))
         })
         .map_err(|error| error.to_string())?;
-    let served = crate::codex_app_server::served_codex_panes(runtime, &discovered.panes);
     for binding in bindings {
         if let Some(pane) = discovered
             .panes
@@ -411,7 +396,7 @@ where
                 .iter()
                 .find(|address| !address.retired && address.id == binding.address_id)
             {
-                let label = PaneLabel::for_pane(pane, served.as_ref());
+                let label = PaneLabel::for_pane(pane);
                 if label.replaces(&address.alias, pane.idle_state_label.as_deref()) {
                     crate::lifecycle::publish_pane_address_metadata(
                         runtime,
@@ -436,8 +421,8 @@ where
 /// Why a drain failed, in the words of what failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DrainError {
-    /// The multiplexer says the space is gone: a closed Herdr workspace or
-    /// Rex session. Draining it again cannot help.
+    /// The multiplexer says the space is gone: a closed Rex session.
+    /// Draining it again cannot help.
     SpaceGone(String),
     Failed(String),
 }
@@ -484,9 +469,7 @@ where
     C: Clock,
     I: IdGenerator,
 {
-    let drained = drain_mailboxes_here(runtime);
-    crate::relay::capture_after_drain(runtime.state_directory, runtime.session_socket_id);
-    drained
+    drain_mailboxes_here(runtime)
 }
 
 fn drain_mailboxes_here<M, C, I>(
@@ -604,9 +587,7 @@ where
             continue;
         };
         let reach = candidate_reach(runtime, &first, &first_discovery);
-        // A box that holds only a sent mention is cleared under the pane's
-        // lock, once this candidate is confirmed.
-        if !matches!(reach, Reach::Now | Reach::Waits(AgentWait::SentPrompt))
+        if reach != Reach::Now
             || (first.pane_type == crate::PaneType::Terminal
                 && !crate::terminal::shell_is_available(runtime.mux, &first.pane_id))
         {
@@ -642,20 +623,7 @@ where
         if first != second {
             continue;
         }
-        let reach = match (
-            candidate_reach(runtime, &second, &second_discovery),
-            &effects,
-        ) {
-            (Reach::Waits(AgentWait::SentPrompt), Ok(effects)) => clear_sent_prompt(
-                runtime,
-                effects,
-                &second.pane_id,
-                second.agent_session_id.as_str(),
-            ),
-            // The dispatch below reports why the pane's lock failed.
-            (Reach::Waits(AgentWait::SentPrompt), Err(_)) => Reach::Now,
-            (reach, _) => reach,
-        };
+        let reach = candidate_reach(runtime, &second, &second_discovery);
         if reach != Reach::Now
             || (second.pane_type == crate::PaneType::Terminal
                 && (first_discovery
@@ -789,15 +757,26 @@ where
                                 &leased.attempt_id,
                             )
                             .map_err(StoreError::invalid_input)?;
-                            return Ok((leased, Some(command)));
+                            return Ok((leased, Some((command, None))));
                         }
                         transaction
                             .delivery_envelope(&namespace, &leased.attempt_id, tool)
                             .and_then(|envelope| {
                                 let pointer =
                                     transaction.delivery_pointer(&namespace, &leased.attempt_id)?;
+                                let pi_payload = PiDispatchPayload {
+                                    delivery_id: second.delivery_id.as_str().to_owned(),
+                                    message_id: envelope.control.message_id.as_str().to_owned(),
+                                    thread_id: envelope.control.thread_id.as_str().to_owned(),
+                                    sender: envelope.control.sender.alias.clone(),
+                                    body: envelope.untrusted_body.clone(),
+                                    envelope: crate::trusted_delivery_instruction(
+                                        &envelope.control,
+                                    ),
+                                    urgent: false,
+                                };
                                 crate::pointer::typed_prompt(&envelope, pointer.as_ref())
-                                    .map(|prompt| (leased, Some(prompt)))
+                                    .map(|prompt| (leased, Some((prompt, Some(pi_payload)))))
                                     .map_err(|error| {
                                         crate::StoreError::invalid_input(error.to_string())
                                     })
@@ -806,10 +785,10 @@ where
                     .transpose()
             })
             .map_err(|error| error.to_string())?;
-        let Some((leased, prompt)) = leased else {
+        let Some((leased, dispatch_payload)) = leased else {
             continue;
         };
-        let Some(prompt) = prompt else {
+        let Some((prompt, pi_payload)) = dispatch_payload else {
             report.failed.push(leased.attempt_id);
             continue;
         };
@@ -827,15 +806,51 @@ where
                 .iter()
                 .find(|p| p.pane_id == second.pane_id)
                 .expect("live candidate checked");
-            let expect = pane.agent.as_ref().expect("live candidate checked");
-            effects.prompt(
-                runtime.mux,
-                &owner,
-                crate::mux::PromptRequest {
-                    expect,
-                    text: &prompt,
-                },
-            )
+            let ipc_outcome =
+                if crate::integration::pane_agent_runtime(pane) == Some(crate::AgentRuntime::Pi) {
+                    pi_payload.and_then(|payload| {
+                        let urgent = !crate::agy_hook::take_urgent_deliveries(
+                            runtime.state_directory,
+                            leased.agent_session_id.as_str(),
+                        )
+                        .is_empty()
+                            || payload.urgent;
+                        let req = crate::ipc::PiDeliveryRequest {
+                            pane_id: second.pane_id.clone(),
+                            session_id: leased.agent_session_id.as_str().to_owned(),
+                            attempt_id: leased.attempt_id.as_str().to_owned(),
+                            delivery_id: payload.delivery_id,
+                            message_id: payload.message_id,
+                            thread_id: payload.thread_id,
+                            sender: payload.sender,
+                            body: payload.body,
+                            envelope: payload.envelope,
+                            urgent,
+                        };
+                        crate::ipc::try_dispatch_to_pi(runtime.state_directory, &req).map(|res| {
+                            match res {
+                                Ok(_mode) => InputOutcome::Delivered,
+                                Err(why) => InputOutcome::Declined(Retry::AfterDelay, why),
+                            }
+                        })
+                    })
+                } else {
+                    None
+                };
+            match ipc_outcome {
+                Some(outcome) => outcome,
+                None => {
+                    let expect = pane.agent.as_ref().expect("live candidate checked");
+                    effects.prompt(
+                        runtime.mux,
+                        &owner,
+                        crate::mux::PromptRequest {
+                            expect,
+                            text: &prompt,
+                        },
+                    )
+                }
+            }
         };
         let attribution = MutationAttribution::new(
             ActorKind::Plugin,
@@ -1036,80 +1051,6 @@ where
     agent_wait(runtime, pane).map_or(Reach::Now, Reach::Waits)
 }
 
-/// A mention these batches do not delete in full stays in the box.
-const CLEAR_BATCHES: usize = 8;
-/// Claude Code draws the box again a moment after the keys.
-const CLEAR_REDRAW_MS: u64 = 150;
-
-/// Clears a Claude Code prompt box that holds only the prompt Namedrop's hook
-/// sent as a message. The mail goes in only once the box reads empty.
-///
-/// The box is read before each batch of keys. Keys are pressed only while its
-/// first row is on screen and it holds the sent prompt or what the last batch
-/// left of it, so text the person starts typing meanwhile is not deleted.
-/// One press deletes a row of the box or joins a line to the one above, so a
-/// batch of as many presses as the box has rows never presses a key in a box
-/// it has already emptied. A box the keys leave as it was holds the mail: the
-/// session may not take the keys as Claude Code 2.1.322 does, or has not
-/// drawn the box again yet.
-fn clear_sent_prompt<M, C, I>(
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    effects: &crate::pane_effects::PaneEffects,
-    pane_id: &str,
-    session: &str,
-) -> Reach
-where
-    M: crate::mux::Mux,
-    C: Clock,
-{
-    let held = Reach::Waits(AgentWait::SentPrompt);
-    let (state, socket) = (runtime.state_directory, runtime.session_socket_id);
-    let Some(sent) = crate::turn_phase::restored(state, socket, session) else {
-        return held;
-    };
-    // Once a batch changed the box, the kept prompt no longer describes it.
-    let forget = || crate::turn_phase::forget_restored(state, socket, session);
-    let mut left: Option<usize> = None;
-    for batch in 0..=CLEAR_BATCHES {
-        let Ok(screen) = read_screen(runtime, pane_id) else {
-            break;
-        };
-        match prompt_box(&screen, crate::AgentRuntime::ClaudeCode) {
-            PromptBox::Empty => {
-                forget();
-                return Reach::Now;
-            }
-            PromptBox::Draft => {}
-            _ => break,
-        }
-        let Some((typed, rows)) = whole_box(&screen) else {
-            break;
-        };
-        let still_sent = match left {
-            None => typed == sent,
-            Some(left) => typed.len() < left && sent.starts_with(&typed),
-        };
-        if !still_sent {
-            // The keys left the box as it was, or it holds other text now.
-            if left.is_some_and(|left| typed.len() != left) {
-                forget();
-            }
-            return held;
-        }
-        if batch == CLEAR_BATCHES
-            || effects.delete_claude_code_input(runtime.mux, rows) != InputOutcome::Delivered
-        {
-            break;
-        }
-        left = Some(typed.len());
-        runtime.clock.wait_ms(CLEAR_REDRAW_MS);
-    }
-    if left.is_some() {
-        forget();
-    }
-    held
-}
-
 impl DrainReport {
     fn note_draft(
         &mut self,
@@ -1117,81 +1058,43 @@ impl DrainReport {
         address_id: &crate::PaneAddressId,
         candidate: &DispatchCandidate,
     ) {
-        let (agent, session) = match reach {
-            Reach::Waits(AgentWait::Draft(agent)) => {
-                (*agent, Some(candidate.agent_session_id.as_str().to_owned()))
-            }
-            // The clear key left the text. Without the session the recheck
-            // reads the box as a draft, so the key is not sent again until
-            // the box changes.
-            Reach::Waits(AgentWait::SentPrompt) => (crate::AgentRuntime::ClaudeCode, None),
-            // Read again until a read succeeds.
-            Reach::Waits(AgentWait::ScreenUnread(agent, _)) => {
-                (*agent, Some(candidate.agent_session_id.as_str().to_owned()))
-            }
+        let agent = match reach {
+            Reach::Waits(AgentWait::Draft(agent) | AgentWait::ScreenUnread(agent, _)) => *agent,
             _ => return,
         };
-        {
-            self.draft_held.push(DraftHold {
-                address_id: address_id.clone(),
-                pane_id: candidate.pane_id.clone(),
-                agent,
-                session,
-            });
-        }
-    }
-}
-
-/// How an agent pane takes a prompt, from Herdr's status and, for Claude Code,
-/// the turn edges its hooks recorded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Opening {
-    /// Herdr reports the session idle or done.
-    Settled,
-    /// Herdr reports a Claude Code session working, but its last turn ended
-    /// and no prompt came since: background agents it started run on. A prompt
-    /// typed now starts the next turn.
-    BetweenTurns,
-    /// A turn runs, a question waits, or the status is unknown.
-    Closed,
-}
-
-fn opening(
-    pane: &DiscoveredPane,
-    phase: impl FnOnce() -> Option<crate::turn_phase::TurnPhase>,
-) -> Opening {
-    match &pane.agent_status {
-        Some(status) if status.accepts_prompt() => Opening::Settled,
-        Some(AgentState::Working)
-            if crate::integration::pane_agent_runtime(pane)
-                == Some(crate::AgentRuntime::ClaudeCode)
-                && matches!(phase(), Some(crate::turn_phase::TurnPhase::Stopped { .. })) =>
-        {
-            Opening::BetweenTurns
-        }
-        _ => Opening::Closed,
+        self.draft_held.push(DraftHold {
+            address_id: address_id.clone(),
+            pane_id: candidate.pane_id.clone(),
+            agent,
+            session: Some(candidate.agent_session_id.as_str().to_owned()),
+        });
     }
 }
 
 /// Why an agent pane's mail waits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AgentWait {
-    /// Herdr's status for the pane, which is not idle or done.
+    /// Rex's status for the pane, which is not idle or done.
     Status(Option<AgentState>),
-    /// The agent's prompt box holds a draft the person hasn't sent. Herdr
+    /// The agent's prompt box holds a draft the person hasn't sent. Rex
     /// types at the cursor, so a prompt typed now would be sent inside it.
     Draft(crate::AgentRuntime),
-    /// Herdr reports the session working between turns, and Namedrop found no
-    /// prompt box to see that it is empty.
+    #[allow(dead_code)]
     PromptBoxUnseen,
     /// A Rex screen could not be read, or held an escape sequence Namedrop
-    /// does not read, so the box was never seen. Herdr's idle stands in for
-    /// that read, and Rex's does not: the mail waits for a read that works.
+    /// does not read, so the box was never seen: the mail waits for a read
+    /// that works.
     ScreenUnread(crate::AgentRuntime, String),
-    /// Claude Code's prompt box holds only the prompt Namedrop's hook sent as
-    /// a message, which Claude Code put back after the hook blocked it. The
-    /// drain clears it before it types.
-    SentPrompt,
+}
+
+struct PiDispatchPayload {
+    delivery_id: String,
+    message_id: String,
+    thread_id: String,
+    sender: String,
+    body: String,
+    envelope: String,
+    urgent: bool,
 }
 
 /// Why an agent pane's mail waits, or `None` when a prompt may be typed now.
@@ -1203,30 +1106,32 @@ where
     M: crate::mux::Mux,
     C: Clock,
 {
-    let phase = || {
-        pane.agent_session_id().and_then(|session| {
-            crate::turn_phase::read(
-                runtime.state_directory,
-                runtime.session_socket_id,
-                session.as_str(),
-            )
-        })
-    };
-    let opening = opening(pane, phase);
-    if opening == Opening::Closed {
+    let agent = crate::integration::pane_agent_runtime(pane);
+    if agent == Some(crate::AgentRuntime::Pi) {
+        if pane.accepts_prompt() {
+            return None;
+        }
+        let connected = crate::ipc::query_live_sessions(runtime.state_directory)
+            .into_iter()
+            .any(|live| {
+                live.pane_id == pane.pane_id
+                    || pane
+                        .agent_session_id()
+                        .is_some_and(|session| live.session_id == session.as_str())
+            });
+        return if connected {
+            None
+        } else {
+            Some(AgentWait::Status(pane.agent_status.clone()))
+        };
+    }
+    if !pane.accepts_prompt() {
         return Some(AgentWait::Status(pane.agent_status.clone()));
     }
-    let agent = crate::integration::pane_agent_runtime(pane)?;
-    let session = pane.agent_session_id().map(|session| session.as_str());
-    match read_prompt_box(runtime, &pane.pane_id, agent, session) {
-        PromptBox::Empty => None,
+    let agent = agent?;
+    match read_prompt_box(runtime, &pane.pane_id, agent) {
+        PromptBox::Empty | PromptBox::Unseen => None,
         PromptBox::Draft => Some(AgentWait::Draft(agent)),
-        PromptBox::Restored => Some(AgentWait::SentPrompt),
-        // Herdr's idle is the proof a prompt may go in, as it was before
-        // Namedrop read the box, so a screen it doesn't recognize never
-        // strands the mail. Between turns the empty box is the only proof.
-        PromptBox::Unseen if opening == Opening::Settled => None,
-        PromptBox::Unseen => Some(AgentWait::PromptBoxUnseen),
         PromptBox::Unread(why) => Some(AgentWait::ScreenUnread(agent, why)),
     }
 }
@@ -1258,9 +1163,10 @@ where
         .into_iter()
         .filter(|hold| waiting.contains(&hold.address_id))
         .collect();
-    if held.iter().all(|hold| {
-        read_prompt_box(runtime, &hold.pane_id, hold.agent, hold.session.as_deref()).holds()
-    }) {
+    if held
+        .iter()
+        .all(|hold| read_prompt_box(runtime, &hold.pane_id, hold.agent).holds())
+    {
         return Ok(DrainReport {
             draft_held: held,
             ..DrainReport::default()
@@ -1273,13 +1179,8 @@ where
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PromptBox {
     Empty,
-    /// Text the person typed and has not sent, or a box they switched to shell
-    /// mode.
+    /// Text the person typed and has not sent.
     Draft,
-    /// Only the prompt Namedrop's hook sent as a message and blocked, which
-    /// Claude Code put back into the box. The person has sent it, so deleting
-    /// it loses nothing of theirs.
-    Restored,
     /// The screen shows no prompt box Namedrop recognizes.
     Unseen,
     /// A Rex screen fault: the read failed, or the screen holds what the box
@@ -1302,47 +1203,18 @@ fn read_prompt_box<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
     pane_id: &str,
     agent: crate::AgentRuntime,
-    session: Option<&str>,
 ) -> PromptBox
 where
     M: crate::mux::MuxRead,
-    C: Clock,
 {
+    if agent == crate::AgentRuntime::Pi {
+        return PromptBox::Empty;
+    }
     let screen = match read_screen(runtime, pane_id) {
         Ok(screen) => screen,
-        Err(error)
-            if match runtime.mux.endpoint().kind {
-                crate::mux::MuxKind::Herdr => false,
-                crate::mux::MuxKind::Rex => true,
-                crate::mux::MuxKind::Hc => true,
-            } =>
-        {
-            return PromptBox::Unread(error.to_string());
-        }
-        Err(_) => return PromptBox::Unseen,
+        Err(error) => return PromptBox::Unread(error.to_string()),
     };
-    let held = prompt_box(&screen, agent);
-    let (Some(session), crate::AgentRuntime::ClaudeCode) = (session, agent) else {
-        return held;
-    };
-    let (state, socket) = (runtime.state_directory, runtime.session_socket_id);
-    match held {
-        // Whatever the box holds next is new text, also when it reads like
-        // the sent prompt.
-        PromptBox::Empty => {
-            crate::turn_phase::box_seen_empty(state, socket, session, runtime.clock.now_unix_ms());
-            held
-        }
-        PromptBox::Draft
-            if whole_box(&screen).is_some_and(|(typed, _)| {
-                crate::turn_phase::restored(state, socket, session).as_deref()
-                    == Some(typed.as_str())
-            }) =>
-        {
-            PromptBox::Restored
-        }
-        held => held,
-    }
+    prompt_box(&screen, agent)
 }
 
 /// The end of the pane's screen as the multiplexer renders it.
@@ -1364,30 +1236,6 @@ where
         .map(|screen| screen.text)
 }
 
-/// The person's text in a Claude Code box whose first row is on screen,
-/// without whitespace, and the rows the box takes. `None` in shell mode, when
-/// no box is on screen, and when the screen starts inside the box.
-///
-/// A box too tall for Claude Code to show in full scrolls to its last rows
-/// and looks whole, so its text is only the end of what it holds.
-fn whole_box(screen: &str) -> Option<(String, usize)> {
-    let lines = cells(screen);
-    match claude_code_box(&lines)? {
-        Found::Box {
-            held,
-            rows: Some(rows),
-        } => Some((typed(&held).collect(), rows)),
-        _ => None,
-    }
-}
-
-fn find_box(lines: &[Vec<Cell>], agent: crate::AgentRuntime) -> Option<Found<'_>> {
-    match agent {
-        crate::AgentRuntime::ClaudeCode => claude_code_box(lines),
-        crate::AgentRuntime::Codex => codex_box(lines),
-    }
-}
-
 /// The characters of the box that the person typed.
 fn typed<'a>(held: &'a [&'a Cell]) -> impl Iterator<Item = char> + 'a {
     let hinted = held.iter().any(|cell| cell.faint);
@@ -1398,17 +1246,16 @@ fn typed<'a>(held: &'a [&'a Cell]) -> impl Iterator<Item = char> + 'a {
         .map(|cell| cell.character)
 }
 
-/// Both agents draw their placeholder, and Claude Code its suggested next
-/// prompt, faint, so only text drawn at normal intensity is the person's.
-/// Claude Code draws the cursor in reverse video, over the first letter of a
-/// faint suggestion. Earlier prompts in the transcript start with the same
-/// glyph as the box, so the box is the last one.
+/// Antigravity CLI draws its placeholder faint, with the cursor in reverse
+/// video on the first letter, so only text drawn at normal intensity is the
+/// person's. Pi bypasses PTY prompt box scraping altogether.
 fn prompt_box(screen: &str, agent: crate::AgentRuntime) -> PromptBox {
+    if agent == crate::AgentRuntime::Pi {
+        return PromptBox::Empty;
+    }
     let lines = cells(screen);
-    let held = match find_box(&lines, agent) {
-        None => return PromptBox::Unseen,
-        Some(Found::ShellMode) => return PromptBox::Draft,
-        Some(Found::Box { held, .. }) => held,
+    let Some(held) = agy_box(&lines) else {
+        return PromptBox::Unseen;
     };
     if typed(&held).next().is_some() {
         PromptBox::Draft
@@ -1417,89 +1264,52 @@ fn prompt_box(screen: &str, agent: crate::AgentRuntime) -> PromptBox {
     }
 }
 
-/// The prompt box found on screen.
-enum Found<'a> {
-    /// The person typed `!`, so whatever is typed next runs as a shell command.
-    ShellMode,
-    /// The box's cells after its prompt glyph, and for a Claude Code box
-    /// whose first row is on screen, the rows it takes.
-    Box {
-        held: Vec<&'a Cell>,
-        rows: Option<usize>,
-    },
+fn is_rule(line: &[Cell]) -> bool {
+    let Some(start) = line.iter().position(|cell| !cell.character.is_whitespace()) else {
+        return false;
+    };
+    let end = line
+        .iter()
+        .rposition(|cell| !cell.character.is_whitespace())
+        .expect("start found a non-whitespace cell");
+    let span = &line[start..=end];
+    span.len() >= 4 && span.iter().all(|cell| cell.character == '\u{2500}')
 }
 
-fn starts_with(line: &[Cell], character: char) -> bool {
-    line.first().is_some_and(|cell| cell.character == character)
-}
-
-/// Claude Code draws its box as a `❯` line under a rule, with any further
-/// lines of the draft, indented, down to the rule that closes it. In shell
-/// mode the box starts with `!` instead.
-fn claude_code_box(lines: &[Vec<Cell>]) -> Option<Found<'_>> {
-    let rule = |line: &Vec<Cell>| starts_with(line, '\u{2500}');
-    let shell_mode = |line: &[Cell]| {
-        starts_with(line, '!') && line.get(1).is_some_and(|cell| cell.character == '\u{a0}')
-    };
-    let Some(open) = (1..lines.len()).rev().find(|&index| {
-        (starts_with(&lines[index], '\u{276f}') || shell_mode(&lines[index]))
-            && rule(&lines[index - 1])
-    }) else {
-        // A draft taller than the pane pushes the box's top off the screen,
-        // which then starts inside the box: every line above the first rule
-        // is a line of the draft.
-        let close = lines.iter().position(rule)?;
-        let blank = |line: &Vec<Cell>| line.iter().all(|cell| cell.character.is_whitespace());
-        let drafted =
-            |line: &Vec<Cell>| line.len() > 2 && line[..2].iter().all(|cell| cell.character == ' ');
-        let inside = &lines[..close];
-        return (inside.iter().any(drafted)
-            && inside.iter().all(|line| drafted(line) || blank(line)))
-        .then(|| Found::Box {
-            held: inside.iter().flatten().collect(),
-            rows: None,
-        });
-    };
-    if shell_mode(&lines[open]) {
-        return Some(Found::ShellMode);
+fn prompt_content(line: &[Cell]) -> Option<&[Cell]> {
+    let start = line
+        .iter()
+        .position(|cell| !cell.character.is_whitespace())?;
+    if line[start].character != '>' {
+        return None;
     }
-    let close = lines[open + 1..].iter().position(rule)?;
-    Some(Found::Box {
-        held: lines[open..=open + close]
-            .iter()
-            .flatten()
-            .skip(1)
-            .collect(),
-        rows: Some(close + 1),
-    })
+    match line.get(start + 1) {
+        None => Some(&[]),
+        Some(next) if next.character == ' ' || next.character == '\u{a0}' => {
+            Some(&line[start + 2..])
+        }
+        Some(_) => None,
+    }
 }
 
-/// Codex draws its box as a `›` line, with any further lines of the draft
-/// down to a blank line. In shell mode the box is a lone `!`.
-fn codex_box(lines: &[Vec<Cell>]) -> Option<Found<'_>> {
-    let opens = |line: &[Cell], glyph: char| {
-        starts_with(line, glyph) && line.get(1).is_none_or(|cell| cell.character == ' ')
-    };
-    let open = (0..lines.len())
+/// Antigravity CLI draws its prompt box as a `> ` line below a horizontal rule
+/// (`─`, at least 4 characters), with any multi-line draft between it and the
+/// closing horizontal rule below.
+fn agy_box(lines: &[Vec<Cell>]) -> Option<Vec<&Cell>> {
+    let open = (1..lines.len())
         .rev()
-        .find(|&index| opens(&lines[index], '\u{203a}') || opens(&lines[index], '!'))?;
-    if starts_with(&lines[open], '!') {
-        return Some(Found::ShellMode);
+        .find(|&index| prompt_content(&lines[index]).is_some() && is_rule(&lines[index - 1]))?;
+    let close = lines[open + 1..].iter().position(|line| is_rule(line))?;
+    let first = prompt_content(&lines[open])?;
+    let mut held: Vec<&Cell> = first.iter().collect();
+    for line in &lines[open + 1..open + 1 + close] {
+        held.extend(line.iter());
     }
-    let blank = |line: &Vec<Cell>| line.iter().all(|cell| cell.character.is_whitespace());
-    let close = lines[open + 1..].iter().position(blank)?;
-    Some(Found::Box {
-        held: lines[open..=open + close]
-            .iter()
-            .flatten()
-            .skip(1)
-            .collect(),
-        rows: None,
-    })
+    Some(held)
 }
 
 /// One character on screen, with the attributes that tell the person's text
-/// from what Claude Code draws around it.
+/// from what the agent draws around it.
 #[derive(Clone, Copy, Debug)]
 struct Cell {
     character: char,
@@ -1507,8 +1317,8 @@ struct Cell {
     cursor: bool,
 }
 
-/// The screen's lines from Herdr's ANSI rendering. Control sequences other
-/// than the faint and reverse-video attributes are dropped.
+/// The screen's lines from Rex's ANSI rendering. Control sequences other than
+/// the faint and reverse-video attributes are dropped.
 fn cells(screen: &str) -> Vec<Vec<Cell>> {
     let mut lines = vec![Vec::new()];
     let (mut faint, mut cursor) = (false, false);
@@ -1587,232 +1397,163 @@ fn apply_sgr(parameters: &str, faint: &mut bool, cursor: &mut bool) {
 mod prompt_box_tests {
     use super::*;
 
-    const CLAUDE: crate::AgentRuntime = crate::AgentRuntime::ClaudeCode;
+    const AGY: crate::AgentRuntime = crate::AgentRuntime::Agy;
+    const RULE: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}";
 
-    const WAITING_EMPTY: &str =
-        include_str!("../tests/fixtures/between-turns/claude-2.1.322-waiting-empty.ansi");
-    const DRAFT: &str =
-        include_str!("../tests/fixtures/between-turns/claude-2.1.322-waiting-draft.ansi");
-    const SHELL_MODE: &str =
-        include_str!("../tests/fixtures/between-turns/claude-2.1.322-idle-shell-mode.ansi");
-    const MODEL_PICKER: &str =
-        include_str!("../tests/fixtures/between-turns/claude-2.1.322-idle-model-picker.ansi");
-    const CODEX_EMPTY: &str =
-        include_str!("../tests/fixtures/between-turns/codex-0.167.0-idle-empty.ansi");
-    const CODEX_DRAFT: &str =
-        include_str!("../tests/fixtures/between-turns/codex-0.167.0-idle-draft.ansi");
-    /// Claude Code 2.1.322 and Codex 0.167.0 with a long bracketed paste
-    /// folded into a placeholder.
-    const PASTE: &str =
-        include_str!("../tests/fixtures/between-turns/claude-2.1.322-paste-placeholder.ansi");
-    const CODEX_PASTE: &str =
-        include_str!("../tests/fixtures/between-turns/codex-0.167.0-paste-placeholder.ansi");
-    /// Claude Code 2.1.322 with an 80-line draft: the box shows its last
-    /// lines, the first of them on the `❯` line.
-    const TALL_DRAFT: &str =
-        include_str!("../tests/fixtures/between-turns/claude-2.1.322-tall-draft.ansi");
-
-    /// `screen` from the line after its box's `❯` line, as a pane too short for
-    /// the box shows it.
-    fn below_the_box_top(screen: &str) -> String {
-        screen
-            .lines()
-            .skip_while(|line| !line.starts_with('\u{276f}'))
-            .skip(1)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// The box line of `WAITING_EMPTY` swapped for `line`, as Claude Code
-    /// 2.1.322 drew it in the same box.
-    fn with_box_line(line: &str) -> String {
-        WAITING_EMPTY
-            .lines()
-            .map(|drawn| {
-                if drawn.starts_with('\u{276f}') {
-                    line
-                } else {
-                    drawn
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn boxed(inner: &str) -> String {
+        format!("{RULE}\n{inner}\n{RULE}\n")
     }
 
     #[test]
-    fn only_text_the_person_typed_counts_as_a_draft() {
-        assert_eq!(prompt_box(WAITING_EMPTY, CLAUDE), PromptBox::Empty);
-        assert_eq!(prompt_box(DRAFT, CLAUDE), PromptBox::Draft);
-        // The suggested next prompt and the first-run placeholder are faint,
-        // with the cursor on their first letter.
-        for hint in [
-            "\u{276f}\u{a0}\u{1b}[0m\u{1b}[7mm\u{1b}[0m\u{1b}[2my unsent draft\u{1b}[0m\r",
-            "\u{276f}\u{a0}\u{1b}[0m\u{1b}[7mT\u{1b}[0m\u{1b}[2mry \"write a test for <filepath>\"\u{1b}[0m\r",
+    fn agy_empty_and_faint_placeholder_are_not_drafts() {
+        for inner in [
+            "> ",
+            ">",
+            ">   ",
+            " > ",
+            "> \u{1b}[2mAsk Antigravity anything...\u{1b}[0m",
+            // Cursor in reverse video on the first letter of a faint hint.
+            "> \u{1b}[7mA\u{1b}[0m\u{1b}[2msk Antigravity anything...\u{1b}[0m",
+            "> \u{1b}[0m\u{1b}[7mT\u{1b}[0m\u{1b}[2mype a message\u{1b}[0m\r",
         ] {
             assert_eq!(
-                prompt_box(&with_box_line(hint), CLAUDE),
+                prompt_box(&boxed(inner), AGY),
                 PromptBox::Empty,
-                "{hint:?}"
+                "{inner:?}"
             );
         }
-        for typed in [
-            // The cursor moved back into the draft.
-            "\u{276f}\u{a0}my unsent dr\u{1b}[0m\u{1b}[7ma\u{1b}[0mft\r",
-            "\u{276f}\u{a0}\u{1b}[0m\u{1b}[7mx\u{1b}[0m\r",
-            // A gray color's numbers are not the faint attribute.
-            "\u{276f}\u{a0}\u{1b}[38;2;2;2;2mtyped\u{1b}[0m",
+    }
+
+    #[test]
+    fn agy_typed_draft_and_cursor_positions_are_drafts() {
+        for inner in [
+            "> my unsent draft",
+            " > indented draft",
+            // Cursor moved back into the draft.
+            "> my unsent dr\u{1b}[0m\u{1b}[7ma\u{1b}[0mft\r",
+            // Single typed character under reverse-video cursor with no faint hint.
+            "> \u{1b}[0m\u{1b}[7mx\u{1b}[0m\r",
+            // 24-bit color parameters containing `2` are not the faint attribute.
+            "> \u{1b}[38;2;2;2;2mtyped\u{1b}[0m",
         ] {
             assert_eq!(
-                prompt_box(&with_box_line(typed), CLAUDE),
+                prompt_box(&boxed(inner), AGY),
                 PromptBox::Draft,
-                "{typed:?}"
+                "{inner:?}"
             );
         }
-        let second_line =
-            WAITING_EMPTY.replacen("\u{276f}\u{a0}", "\u{276f}\u{a0}\n  and a second line", 1);
-        assert_eq!(prompt_box(&second_line, CLAUDE), PromptBox::Draft);
     }
 
     #[test]
-    fn a_pasted_text_placeholder_is_a_draft() {
-        assert_eq!(prompt_box(PASTE, CLAUDE), PromptBox::Draft);
-        assert_eq!(
-            prompt_box(CODEX_PASTE, crate::AgentRuntime::Codex),
-            PromptBox::Draft
+    fn agy_multiline_draft_between_rules_is_a_draft() {
+        let two_lines = boxed("> first line\n  second line");
+        assert_eq!(prompt_box(&two_lines, AGY), PromptBox::Draft);
+
+        let second_line_only = boxed("> \n  continuation draft");
+        assert_eq!(prompt_box(&second_line_only, AGY), PromptBox::Draft);
+
+        let quoted_inside_draft = boxed("> first line\n> quoted second line");
+        assert_eq!(prompt_box(&quoted_inside_draft, AGY), PromptBox::Draft);
+
+        // An earlier prompt box in the scrollback does not mask an empty bottom box.
+        let earlier_then_empty = format!(
+            "{RULE}\n> earlier prompt\n{RULE}\nassistant answer\n{RULE}\n> \u{1b}[2mAsk anything\u{1b}[0m\n{RULE}\n"
         );
+        assert_eq!(prompt_box(&earlier_then_empty, AGY), PromptBox::Empty);
     }
 
     #[test]
-    fn a_draft_taller_than_the_screen_is_a_draft() {
-        assert_eq!(prompt_box(TALL_DRAFT, CLAUDE), PromptBox::Draft);
-        // In a pane shorter than the box, its top is off the screen.
-        let below_the_top = below_the_box_top(TALL_DRAFT);
-        assert!(
-            below_the_top.starts_with("  tall line 67"),
-            "{below_the_top}"
-        );
-        assert_eq!(prompt_box(&below_the_top, CLAUDE), PromptBox::Draft);
-        // Other screens that start above a rule are not a draft.
-        for screen in [
-            "\u{2500}\u{2500}\n  Select model\n",
-            "\n\u{2500}\u{2500}\n",
-            "\u{25cf} answer\n  more of it\n\u{2500}\u{2500}\n",
-        ] {
-            assert_eq!(prompt_box(screen, CLAUDE), PromptBox::Unseen, "{screen:?}");
-        }
-    }
-
-    #[test]
-    fn a_codex_box_holds_a_draft_only_when_the_person_typed_in_it() {
-        let codex = crate::AgentRuntime::Codex;
-        assert_eq!(prompt_box(CODEX_EMPTY, codex), PromptBox::Empty);
-        assert_eq!(prompt_box(CODEX_DRAFT, codex), PromptBox::Draft);
-        let second_line = CODEX_EMPTY.replacen(
-            "\u{1b}[2mAsk Codex to do anything\u{1b}[0m\r",
-            "first line\r\n  second line\r",
-            1,
-        );
-        assert_eq!(prompt_box(&second_line, codex), PromptBox::Draft);
-        // Codex shows shell mode as a lone `!` where the box was.
-        let shell_mode = CODEX_EMPTY.replacen(
-            "\u{1b}[1m\u{203a} \u{1b}[0m\u{1b}[2mAsk Codex to do anything",
-            "\u{1b}[1m\u{1b}[38;5;9m!",
-            1,
-        );
-        assert_ne!(shell_mode, CODEX_EMPTY);
-        assert_eq!(prompt_box(&shell_mode, codex), PromptBox::Draft);
-        // Each agent's box is found only in its own drawing.
-        assert_eq!(prompt_box(WAITING_EMPTY, codex), PromptBox::Unseen);
-        assert_eq!(prompt_box(CODEX_EMPTY, CLAUDE), PromptBox::Unseen);
-    }
-
-    /// Rex's `vt` format writes a run of blank cells as `ESC[nC`, which
-    /// `cells` drops, so the adapter hands the port `port_ansi`'s shape.
-    #[test]
-    fn rex_screens_show_their_boxes_in_the_ports_shape() {
-        let codex = crate::AgentRuntime::Codex;
-        for (name, vt, agent, held) in [
-            (
-                "claude-empty",
-                include_str!("mux/rex/fixtures/vt/claude-empty.vt"),
-                CLAUDE,
-                PromptBox::Empty,
-            ),
-            (
-                "claude-placeholder",
-                include_str!("mux/rex/fixtures/vt/claude-placeholder.vt"),
-                CLAUDE,
-                PromptBox::Empty,
-            ),
-            (
-                "claude-draft",
-                include_str!("mux/rex/fixtures/vt/claude-draft.vt"),
-                CLAUDE,
-                PromptBox::Draft,
-            ),
-            (
-                "codex-empty",
-                include_str!("mux/rex/fixtures/vt/codex-empty.vt"),
-                codex,
-                PromptBox::Empty,
-            ),
-            (
-                "codex-draft",
-                include_str!("mux/rex/fixtures/vt/codex-draft.vt"),
-                codex,
-                PromptBox::Draft,
-            ),
-            (
-                "codex-draft-fresh",
-                include_str!("mux/rex/fixtures/vt/codex-draft-fresh.vt"),
-                codex,
-                PromptBox::Draft,
-            ),
-            (
-                "codex-empty-ech",
-                include_str!("mux/rex/fixtures/vt/codex-empty-ech.vt"),
-                codex,
-                PromptBox::Empty,
-            ),
-            (
-                "codex-draft-ech",
-                include_str!("mux/rex/fixtures/vt/codex-draft-ech.vt"),
-                codex,
-                PromptBox::Draft,
-            ),
-        ] {
-            let screen = crate::mux::rex::wire::port_ansi(vt).unwrap();
-            assert_eq!(prompt_box(&screen, agent), held, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_box_in_shell_mode_is_the_persons_even_when_empty() {
-        assert_eq!(prompt_box(SHELL_MODE, CLAUDE), PromptBox::Draft);
-        let command = SHELL_MODE.replacen("!\u{a0}", "!\u{a0}git status", 1);
-        assert_eq!(prompt_box(&command, CLAUDE), PromptBox::Draft);
-        // A shell command earlier in the transcript is not the box.
-        let earlier = format!("\u{2500}\u{2500}\n!\u{a0}git status\n{WAITING_EMPTY}");
-        assert_eq!(prompt_box(&earlier, CLAUDE), PromptBox::Empty);
-    }
-
-    #[test]
-    fn a_screen_without_the_box_is_not_read_as_empty() {
+    fn agy_screen_without_box_is_unseen() {
         for screen in [
             "",
             "plain shell output\n$ ",
-            "\u{276f} an earlier prompt\n\nanswer\n",
-            MODEL_PICKER,
+            "> an earlier prompt\n\nanswer\n",
+            // Horizontal rule shorter than 4 characters.
+            "\u{2500}\u{2500}\u{2500}\n> \n\u{2500}\u{2500}\u{2500}\n",
+            // Rule containing text is not a plain horizontal rule.
+            "\u{2500}\u{2500} title \u{2500}\u{2500}\n> \n\u{2500}\u{2500}\u{2500}\u{2500}\n",
+            // Missing space after `>`.
+            &format!("{RULE}\n>no-space\n{RULE}\n"),
+            // Unclosed box with no closing horizontal rule below.
+            &format!("{RULE}\n> \nstatus line\n"),
         ] {
-            assert_eq!(prompt_box(screen, CLAUDE), PromptBox::Unseen, "{screen:?}");
+            assert_eq!(prompt_box(screen, AGY), PromptBox::Unseen, "{screen:?}");
         }
-        let unclosed: String = WAITING_EMPTY
-            .lines()
-            .take_while(|line| !line.starts_with('\u{276f}'))
-            .chain(["\u{276f}\u{a0}"])
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(prompt_box(&unclosed, CLAUDE), PromptBox::Unseen);
+    }
+
+    #[test]
+    fn pi_bypasses_prompt_box_scraping_in_agent_wait() {
+        let mux = crate::mux::fake::FakeMux::world().build();
+        let runtime = LifecycleRuntime {
+            state_directory: std::path::Path::new("/tmp"),
+            home_directory: None,
+            agent_config: crate::AgentConfigDirectories::default(),
+            cwd: std::path::Path::new("/tmp"),
+            workspace_id: Some("workspace-1"),
+            current_pane_id: None,
+            session_socket_id: "rex:/tmp/test.sock",
+            mux: &mux,
+            clock: &crate::SystemClock,
+            ids: &crate::ProcessIds::default(),
+        };
+        let make_pane = |kind: crate::AgentRuntime, status: Option<AgentState>| DiscoveredPane {
+            pane_id: "pane-1".to_owned(),
+            terminal_id: "terminal-1".to_owned(),
+            tab_id: "tab-1".to_owned(),
+            workspace_id: "workspace-1".to_owned(),
+            cwd: None,
+            pane_label: None,
+            agent: Some(crate::mux::AgentIdentity {
+                kind: crate::mux::AgentKind::Known(kind),
+                label: Some(kind.as_str().to_owned()),
+                session: crate::mux::SessionClaim::Reported(crate::AgentSessionId::new(
+                    "session-1",
+                )),
+            }),
+            agent_status: status,
+            idle_state_label: None,
+        };
+
+        // Pi returns None when settled without attempting to read the PTY screen.
+        assert_eq!(
+            agent_wait(
+                &runtime,
+                &make_pane(crate::AgentRuntime::Pi, Some(AgentState::Idle))
+            ),
+            None
+        );
+        assert_eq!(
+            agent_wait(
+                &runtime,
+                &make_pane(crate::AgentRuntime::Pi, Some(AgentState::Done))
+            ),
+            None
+        );
+        assert_eq!(
+            agent_wait(
+                &runtime,
+                &make_pane(crate::AgentRuntime::Pi, Some(AgentState::Working))
+            ),
+            Some(AgentWait::Status(Some(AgentState::Working)))
+        );
+        assert_eq!(
+            agent_wait(&runtime, &make_pane(crate::AgentRuntime::Pi, None)),
+            Some(AgentWait::Status(None))
+        );
+        assert_eq!(
+            prompt_box(&boxed("> unsent draft"), crate::AgentRuntime::Pi),
+            PromptBox::Empty
+        );
+
+        // Agy checks status first, then reads the prompt box when settled.
+        assert_eq!(
+            agent_wait(&runtime, &make_pane(AGY, Some(AgentState::Working))),
+            Some(AgentWait::Status(Some(AgentState::Working)))
+        );
+        assert!(matches!(
+            agent_wait(&runtime, &make_pane(AGY, Some(AgentState::Idle))),
+            Some(AgentWait::ScreenUnread(crate::AgentRuntime::Agy, _))
+        ));
     }
 }
 
@@ -1910,23 +1651,4 @@ mod observation_tests {
             );
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn prompt_cells_for_test(screen: &str) -> Vec<Vec<(char, bool, bool)>> {
-    let mut rows: Vec<Vec<_>> = cells(screen)
-        .into_iter()
-        .map(|mut row| {
-            while row.last().is_some_and(|cell| cell.character == ' ') {
-                row.pop();
-            }
-            row.into_iter()
-                .map(|cell| (cell.character, cell.faint, cell.cursor))
-                .collect()
-        })
-        .collect();
-    while rows.last().is_some_and(Vec::is_empty) {
-        rows.pop();
-    }
-    rows
 }

@@ -368,16 +368,13 @@ fn runtime<'a>(
 }
 
 fn register(address_id: &str, runtime: &LifecycleRuntime<'_, FakeMux, FixedClock, SequenceIds>) {
-    let challenge = issue_registration_challenge(
-        &PaneAddressId::new(address_id),
-        AgentRuntime::Codex,
-        runtime,
-    )
-    .unwrap();
+    let challenge =
+        issue_registration_challenge(&PaneAddressId::new(address_id), AgentRuntime::Pi, runtime)
+            .unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": challenge.nonce,
             "capabilities": complete_capability_profile()
@@ -1027,14 +1024,19 @@ fn a_closed_agents_previous_name_can_become_a_group() {
             .is_err_and(|error| error.contains("@alpha") && error.contains("closed")),
         "{closed_name:?}"
     );
-    let rows = store.dashboard_rows(&namespace).unwrap();
+    let alias: String = rusqlite::Connection::open(directory.state.join("namedrop.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT alias FROM alias_history
+             WHERE session_socket_id = 'socket-a' AND worktree_id = 'workspace-1'
+               AND address_id = 'address-reviewer' AND transition_kind = 'claimed'
+             ORDER BY history_order DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(
-        rows.addresses
-            .iter()
-            .find(|address| address.address_id == "address-reviewer")
-            .unwrap()
-            .alias,
-        "alpha",
+        alias, "alpha",
         "the closed lane and the group guard must use the agent's last name"
     );
 }
@@ -2274,45 +2276,326 @@ fn previewing_an_explicit_checkout_shows_it_without_capturing_or_writing() {
 
 #[test]
 fn cli_exposes_all_features_and_keeps_management_out_of_delivery_permissions() {
+    use namedrop::mux::home::{Inherited, ThisProcess};
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{Read, Write},
+        os::unix::{
+            fs::OpenOptionsExt,
+            net::{UnixListener, UnixStream},
+        },
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+
+    const HOST_ID: &str = "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10";
+    const BLOCKS: [(&str, &str); 3] = [
+        ("source", "00000000-0000-0000-0000-000000000001"),
+        ("reviewer", "00000000-0000-0000-0000-000000000002"),
+        ("researcher", "00000000-0000-0000-0000-000000000003"),
+    ];
+
+    fn read_ws_json(stream: &mut UnixStream) -> std::io::Result<serde_json::Value> {
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header)?;
+        let opcode = header[0] & 0x0f;
+        let masked = (header[1] & 0x80) != 0;
+        let mut len = usize::from(header[1] & 0x7f);
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext)?;
+            len = usize::from(u16::from_be_bytes(ext));
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext)?;
+            len = usize::try_from(u64::from_be_bytes(ext))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            stream.read_exact(&mut m)?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut data = vec![0u8; len];
+        stream.read_exact(&mut data)?;
+        if let Some(mask) = mask {
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+        }
+        if opcode == 8 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        serde_json::from_slice(&data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn write_ws_json(stream: &mut UnixStream, value: &serde_json::Value) -> std::io::Result<()> {
+        let data = serde_json::to_vec(value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut frame = Vec::with_capacity(data.len() + 10);
+        frame.push(0x81);
+        if data.len() < 126 {
+            frame.push(data.len() as u8);
+        } else if data.len() <= usize::from(u16::MAX) {
+            frame.push(126);
+            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&data);
+        stream.write_all(&frame)?;
+        stream.flush()
+    }
+
+    struct MockRex {
+        socket: PathBuf,
+        done: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockRex {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.socket);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     let directory = TestDirectory::new();
-    setup(&directory);
-    let herdr = HandoffSpace::new(&directory);
+    let socket_path = directory.root.join("rex.sock");
+    let endpoint = format!("rex:{}", socket_path.display());
+    let namespace = StateNamespace::for_space(&endpoint, "workspace-1");
+    let attribution = MutationAttribution::new(ActorKind::Human, "test", 1);
+    StateStore::open(&directory.state)
+        .unwrap()
+        .transaction(|transaction| {
+            transaction.activate_worktree(&namespace, &attribution)?;
+            for (agent, uuid) in BLOCKS {
+                let draft = address(&format!("address-{agent}"), agent);
+                transaction.create_pane_address(&namespace, &draft, &attribution)?;
+                transaction.bind_pane(
+                    &namespace,
+                    &PaneBindingId::new(format!("binding-{agent}")),
+                    &draft.id,
+                    &format!("block:{uuid}"),
+                    &attribution,
+                )?;
+                transaction.observe_agent_session(
+                    &namespace,
+                    &format!("observation-session-{agent}"),
+                    &draft.id,
+                    &AgentSessionId::new(format!("session-{agent}")),
+                    "idle",
+                    &attribution,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut world = FakeMux::world()
+        .endpoint(&endpoint)
+        .space("workspace-1")
+        .checkout(&directory.repo)
+        .unstamped();
+    for (agent, uuid) in BLOCKS {
+        world = world
+            .pane(&format!("block:{uuid}"))
+            .terminal(&format!("block:{uuid}"))
+            .tab("tab-1")
+            .pi()
+            .session(&format!("session-{agent}"))
+            .idle();
+    }
+    let fake_mux = world.build();
     let ids = SequenceIds(AtomicU64::new(1));
-    let source = runtime(&directory, &herdr, &ids, "pane-source");
+    let source = LifecycleRuntime {
+        state_directory: &directory.state,
+        home_directory: Some(&directory.home),
+        agent_config: namedrop::AgentConfigDirectories::default(),
+        cwd: &directory.repo,
+        workspace_id: Some("workspace-1"),
+        current_pane_id: Some("block:00000000-0000-0000-0000-000000000001"),
+        session_socket_id: &endpoint,
+        mux: &fake_mux,
+        clock: &FixedClock,
+        ids: &ids,
+    };
     register("address-source", &source);
-    let mock = directory.root.join("herdr");
-    let pane_output = serde_json::json!({"result": {"panes": AGENTS.map(|agent| serde_json::json!({
-        "pane_id": format!("pane-{agent}"),
-        "terminal_id": format!("terminal-{agent}"),
-        "tab_id": "tab-1",
-        "workspace_id": "workspace-1",
-        "agent_session": {"value": format!("session-{agent}")},
-        "agent_status": "idle",
-    }))}});
-    let worktree_output = serde_json::json!({"result":{"worktrees":[{"path":directory.repo,"open_workspace_id":"workspace-1"}]}});
-    executable::write_executable(
-        &mock,
-        format!(
-            "#!/bin/sh\ncase \"$*\" in\n'pane list --workspace workspace-1') cat <<'PANES'\n{pane_output}\nPANES\n;;\n'worktree list --workspace workspace-1 --json') cat <<'WORKTREE'\n{worktree_output}\nWORKTREE\n;;\n*) exit 19;;\nesac\n"
-        ),
-    );
+
+    let pid = std::process::id();
+    let incarnation = ThisProcess
+        .incarnation(pid)
+        .expect("current test process has an incarnation");
+    let sessions_dir = directory.state.join("rex/sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    for (agent, uuid) in BLOCKS {
+        let binding = serde_json::json!({
+            "block": format!("block:{uuid}"),
+            "endpoint": endpoint,
+            "space": "workspace-1",
+            "foreground": incarnation,
+            "agent": incarnation,
+            "runtime": "pi",
+            "session": format!("session-{agent}"),
+            "bound_at_ms": 1,
+        });
+        fs::write(
+            sessions_dir.join(format!("{uuid}.json")),
+            serde_json::to_vec(&binding).unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Hold the bridge lock so CLI calls do not spawn a background rex bridge.
+    let bridge_dir = directory.state.join("rex-bridge");
+    fs::create_dir_all(&bridge_dir).unwrap();
+    let bridge_lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(bridge_dir.join(format!(
+            "{}.lock",
+            namedrop::lower_hex(&Sha256::digest(endpoint.as_bytes()))
+        )))
+        .unwrap();
+    bridge_lock.try_lock().unwrap();
+
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let server_done = Arc::clone(&done);
+    let server_socket = socket_path.display().to_string();
+    let server_repo = directory.repo.display().to_string();
+    let handle = std::thread::spawn(move || {
+        while !server_done.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if server_done.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            if !head.ends_with(b"\r\n\r\n") {
+                continue;
+            }
+            if stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: rex.control.v1\r\n\r\n",
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(hello) = read_ws_json(&mut stream) else {
+                continue;
+            };
+            if hello["type"] != "hello" {
+                continue;
+            }
+            let welcome = serde_json::json!({
+                "type": "welcome",
+                "protocol": "rex.control.v1",
+                "api_revision": 14,
+                "limits": {"max_message_bytes": 4_194_304},
+            });
+            if write_ws_json(&mut stream, &welcome).is_err() {
+                continue;
+            }
+            while let Ok(request) = read_ws_json(&mut stream) {
+                let method = request["method"].as_str().unwrap_or("");
+                let payload = match method {
+                    "server.status" => serde_json::json!({
+                        "pid": pid,
+                        "host_id": HOST_ID,
+                        "listeners": [{
+                            "primary": true,
+                            "transport": "unix",
+                            "addresses": [server_socket],
+                        }],
+                    }),
+                    "session.list" => serde_json::json!({
+                        "sessions": [{"session_id": "workspace-1", "label": "workspace-1"}],
+                    }),
+                    "session.attach" => serde_json::json!({
+                        "view": {"windows": [{"layers": [{"blocks": BLOCKS.map(|(_, uuid)| serde_json::json!({
+                            "block_id": format!("block:{uuid}"),
+                            "host_id": HOST_ID,
+                        }))}]}]},
+                    }),
+                    "session.list_blocks" => serde_json::json!({
+                        "blocks": BLOCKS.map(|(agent, uuid)| serde_json::json!({
+                            "block_id": format!("block:{uuid}"),
+                            "label": agent,
+                            "creator_name": "com.superlogical.terminal",
+                            "host_id": HOST_ID,
+                            "placement": "placed",
+                            "window_id": "tab-1",
+                        })),
+                    }),
+                    "com.superlogical.terminal.program_status" => serde_json::json!({
+                        "records": [{
+                            "state": "idle",
+                            "app": "pi",
+                            "owner": {"pid": pid, "name": "pi"},
+                        }],
+                    }),
+                    "com.superlogical.terminal.process" => serde_json::json!({
+                        "foreground": {
+                            "pid": pid,
+                            "name": "pi",
+                            "cwd": server_repo,
+                        },
+                    }),
+                    _ => break,
+                };
+                let response = serde_json::json!({
+                    "type": "response",
+                    "id": request["id"],
+                    "seq": 1,
+                    "payload": payload,
+                });
+                if write_ws_json(&mut stream, &response).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let _rex = MockRex {
+        socket: socket_path,
+        done,
+        handle: Some(handle),
+    };
+
     let run = |argv: &[&str], input: serde_json::Value| {
         let output = crate::binary::namedrop()
             .current_dir(&directory.repo)
             .env("HOME", &directory.home)
-            .env("CLAUDE_CONFIG_DIR", directory.home.join(".claude"))
-            .env("CODEX_HOME", directory.home.join(".codex"))
             .env_remove("XDG_CONFIG_HOME")
-            .env("HERDR_BIN_PATH", &mock)
             .arg("--plugin-state")
             .arg(&directory.state)
             .args([
-                "--herdr-socket",
-                "socket-a",
-                "--herdr-workspace",
+                "--endpoint",
+                &endpoint,
+                "--space",
                 "workspace-1",
-                "--herdr-pane",
-                "pane-source",
+                "--pane",
+                "block:00000000-0000-0000-0000-000000000001",
             ])
             .args(argv)
             .arg("--input-json")
@@ -2359,7 +2642,7 @@ fn cli_exposes_all_features_and_keeps_management_out_of_delivery_permissions() {
         refused["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("does not exist in this workspace"),
+            .contains("does not exist in this Rex session"),
         "{refused}"
     );
     for token in [
@@ -2387,6 +2670,7 @@ fn cli_exposes_all_features_and_keeps_management_out_of_delivery_permissions() {
             .any(|s| matches!(s.as_str(), "group.set" | "group.remove"))
     );
     call(&["group", "remove"], serde_json::json!({"alias":"team"}));
+    drop(bridge_lock);
 }
 
 /// The durable records maintenance must carry across a replacement
@@ -2568,11 +2852,11 @@ fn a_replacement_installation_preserves_every_durable_record_and_resends_nothing
     )
     .unwrap();
 
-    // The old fake refused `server reload-config`, so activation saved the
-    // shortcuts and said it could not reload them.
+    // Without a Rex module installed in this scratch home, activation reports
+    // `no_module` while preserving every durable record untouched.
     assert_eq!(
-        activated["shortcuts"]["reloaded"],
-        serde_json::json!(false),
+        activated["shortcuts"]["status"],
+        serde_json::json!("no_module"),
         "{activated}"
     );
     // Activation alone gates dispatch behind a fresh reconciliation, so the

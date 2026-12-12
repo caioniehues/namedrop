@@ -5,10 +5,10 @@
 
 use super::wire::{Proc, StatusRecord};
 use crate::{
-    AgentRuntime, AgentSessionId, SpaceId,
+    AgentRuntime, AgentSessionId,
     mux::{
-        Endpoint, Incarnation, PaneId,
-        home::{BindRefused, Deferral, Place},
+        Incarnation,
+        home::{BindRefused, Place},
         processes::{LocalProc, LocalProcesses, LocalRead, is_shell},
     },
 };
@@ -290,7 +290,6 @@ impl Place {
         state: &Path,
         session: &AgentSessionId,
         runtime: AgentRuntime,
-        entrypoint: Option<&OsStr>,
         local: &dyn LocalProcesses,
         now_ms: u64,
     ) -> Result<(), BindRefused> {
@@ -304,8 +303,8 @@ impl Place {
             .lock(block)
             .map_err(|error| BindRefused::Io(error.to_string()))?;
         let bound = bindings.read(block);
-        let decided = decide(caller, runtime, entrypoint, local, bound.as_ref()).and_then(
-            |(foreground, agent)| {
+        let decided =
+            decide(caller, runtime, local, bound.as_ref()).and_then(|(foreground, agent)| {
                 let binding = Binding {
                     block: block.to_owned(),
                     endpoint: self.endpoint.key.clone(),
@@ -319,8 +318,7 @@ impl Place {
                 bindings
                     .write(&binding)
                     .map_err(|error| BindRefused::Io(error.to_string()))
-            },
-        );
+            });
         let Err(condition) = &decided else {
             return decided;
         };
@@ -332,8 +330,6 @@ impl Place {
                     LocalRead::Alive(foreground) => Some(foreground.incarnation.0),
                     _ => None,
                 });
-        // A block whose binding names its foreground is served, so a nested
-        // hook's refusal there is no news.
         let served = bound
             .as_ref()
             .zip(foreground.as_ref())
@@ -352,12 +348,10 @@ impl Place {
     }
 }
 
-/// The foreground's and the hook agent's live reads, when the six
-/// conditions hold.
+/// The foreground's and the hook agent's live reads, when the binding conditions hold.
 fn decide(
     caller: &Caller,
     runtime: AgentRuntime,
-    entrypoint: Option<&OsStr>,
     local: &dyn LocalProcesses,
     bound: Option<&Binding>,
 ) -> Result<(LocalProc, LocalProc), BindRefused> {
@@ -381,18 +375,16 @@ fn decide(
             .owner
             .as_ref()
             .is_some_and(|owner| owner.pid == foreground.pid && owner.name == foreground.name)
-        && record.app.as_deref() != Some(runtime.as_str())
+        && record
+            .app
+            .as_deref()
+            .and_then(|app| AgentRuntime::parse(app).ok())
+            != Some(runtime)
     {
         return Err(BindRefused::Runtime);
     }
     if behind && bound.is_some_and(|binding| binding.agent == f.incarnation.0) {
         return Err(BindRefused::AlreadyBound);
-    }
-    if behind
-        && runtime == AgentRuntime::ClaudeCode
-        && entrypoint.is_some_and(|entrypoint| entrypoint == "sdk-cli")
-    {
-        return Err(BindRefused::NestedPrintMode);
     }
     Ok((f, h))
 }
@@ -424,21 +416,6 @@ fn launches(
         })
 }
 
-/// The place `block`'s binding under `state` names, for a sandboxed
-/// command's deferral, with the bound agent's incarnation that must prove
-/// the caller.
-pub(crate) fn bound(state: &Path, block: &str) -> Option<(Deferral, String)> {
-    let binding = Bindings::new(state).read(block)?;
-    Some((
-        Deferral {
-            endpoint: Endpoint::parse(&binding.endpoint),
-            space: SpaceId::new(binding.space),
-            pane: PaneId::new(binding.block),
-        },
-        binding.agent,
-    ))
-}
-
 /// The latest refused bind of `block` under `state`, for Doctor, when it was
 /// refused under `foreground`, the block's live foreground. A refusal under
 /// an earlier foreground is about a program that no longer runs there.
@@ -447,6 +424,3 @@ pub(crate) fn refusal(state: &Path, block: &str, foreground: &Incarnation) -> Op
         .refusal(block)
         .filter(|refusal| refusal.foreground.as_ref() == Some(&foreground.0))
 }
-
-#[cfg(test)]
-mod tests;

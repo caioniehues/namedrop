@@ -65,16 +65,17 @@ fn refused_config_start_and_unknown_action_write_nothing_and_call_no_host() {
 
 /// The U6 review's F6: a palette action starts the reminder clock before it
 /// runs, as every other command does. The state holds one pending reminder,
-/// and its selected runtime only records that it was started.
+/// so running the palette action spawns the clock and takes `reminder-clock.lock`.
 #[test]
 fn a_palette_action_starts_the_reminder_clock_as_every_command_does() {
     let root = std::env::temp_dir().join(format!("nd-u6-clock-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let state = root.join("state");
-    fs::create_dir_all(state.join("runtime/current")).unwrap();
+    fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(root.join("home")).unwrap();
     let endpoint = "rex:/tmp/u6-clock-never-listens.sock";
-    rusqlite::Connection::open(state.join("namedrop.sqlite3"))
+    let db_path = state.join("namedrop.sqlite3");
+    rusqlite::Connection::open(&db_path)
         .unwrap()
         .execute_batch(&format!(
             "CREATE TABLE reminders (session_socket_id TEXT NOT NULL, worktree_id TEXT NOT NULL, state TEXT NOT NULL, due_at_ms INTEGER);\
@@ -82,8 +83,6 @@ fn a_palette_action_starts_the_reminder_clock_as_every_command_does() {
              INSERT INTO reminders VALUES ('{endpoint}', 'w1', 'scheduled', 99999999999999);"
         ))
         .unwrap();
-    let clock = state.join("runtime/current/namedrop");
-    executable::write_executable(&clock, "#!/bin/sh\necho \"$*\" >> \"$0.record\"\n");
     let out = binary::namedrop()
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -93,19 +92,25 @@ fn a_palette_action_starts_the_reminder_clock_as_every_command_does() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let record = state.join("runtime/current/namedrop.record");
-    let started = format!("reminder-clock {} {endpoint}\n", state.display());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while fs::read_to_string(&record).ok().as_deref() != Some(started.as_str()) {
+    while !namedrop::reminder::clock_running(&state) {
         assert!(
             std::time::Instant::now() < until,
-            "no reminder clock started: {:?}",
-            fs::read_to_string(&record)
+            "no reminder clock started for {}",
+            state.display()
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // The clock the action started may still be writing into the state when
-    // the record appears, so a removal can race it. The folder is scratch.
+    // Clear the pending reminder and wake the clock so it exits cleanly before cleanup.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("DELETE FROM reminders", [])
+        .unwrap();
+    let _ = fs::write(state.join("reminder-clock.wake"), []);
+    let stop_until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while namedrop::reminder::clock_running(&state) && std::time::Instant::now() < stop_until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     for _ in 0..50 {
         if fs::remove_dir_all(&root).is_ok() || !root.exists() {
             break;

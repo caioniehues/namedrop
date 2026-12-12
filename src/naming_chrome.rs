@@ -1,12 +1,9 @@
-//! Pure views for naming and the guided tour.
+//! Pure views for naming screens.
 use crate::{
     agent_status_ui::{sanitize, wrap},
-    popup_chrome::{self as chrome, Color, Row, Span, Style},
+    popup_chrome::{self as chrome, Color, Row, Style},
 };
-use namedrop::{
-    PaneAddressRecord, PaneType,
-    tour::{PageAction, Presentation},
-};
+use namedrop::{PaneAddressRecord, PaneType};
 
 fn prose(value: &str, width: usize) -> Vec<Row> {
     value
@@ -164,7 +161,7 @@ fn manage_rows(view: &ManageView<'_>, width: usize, show_persona: bool) -> Vec<R
         }
         row.push(chrome::dim(&format!("  {:9} ", address.pane_type.as_str())));
         row.extend(chrome::pill(&sanitize(status(address))));
-        // Herdr labels a named pane with its own mention, which the name
+        // Rex labels a named pane with its own mention, which the name
         // column already shows, so the pane id says more there.
         let mention = format!("@{}", address.alias);
         let location = address
@@ -240,10 +237,6 @@ fn manage_rows(view: &ManageView<'_>, width: usize, show_persona: bool) -> Vec<R
             None,
         ));
     }
-    let offer_tour = addresses.is_empty() && error.is_none();
-    if offer_tour {
-        rows.push(vec![chrome::dim("Press T for the tour.")]);
-    }
     let mut pairs = Vec::new();
     if !addresses.is_empty() {
         pairs.push(("↑↓", "select"));
@@ -254,11 +247,7 @@ fn manage_rows(view: &ManageView<'_>, width: usize, show_persona: bool) -> Vec<R
     if !addresses.is_empty() {
         pairs.push(("↵", "manage"));
     }
-    pairs.extend([("n", "name this pane"), ("r", "refresh")]);
-    if offer_tour {
-        pairs.push(("t", "tour"));
-    }
-    pairs.push(("esc", "close"));
+    pairs.extend([("n", "name this pane"), ("r", "refresh"), ("esc", "close")]);
     let indicator = if addresses.len() > page_size {
         format!("{} / {}", page + 1, addresses.len().div_ceil(page_size))
     } else {
@@ -466,9 +455,6 @@ pub(crate) struct PersonaView<'a> {
     pub(crate) alias: &'a str,
     pub(crate) draft: &'a str,
     pub(crate) editing: bool,
-    pub(crate) suggestion: Option<&'a Result<String, String>>,
-    pub(crate) working: bool,
-    pub(crate) elapsed: u64,
     pub(crate) notice: &'a str,
 }
 
@@ -501,27 +487,6 @@ pub(crate) fn persona(view: &PersonaView<'_>, width: usize) -> Vec<Row> {
         width,
         None,
     ));
-    let title = if view.working {
-        "suggestion"
-    } else if matches!(view.suggestion, Some(Err(_))) {
-        "no suggestion"
-    } else {
-        "suggestion"
-    };
-    let mut body = if view.working {
-        vec![vec![chrome::dim(&format!("Suggesting… {}s", view.elapsed))]]
-    } else {
-        match view.suggestion {
-            Some(Ok(text)) | Some(Err(text)) => prose(text, width),
-            None => vec![vec![chrome::dim("No suggestion asked for")]],
-        }
-    };
-    if body.len() > 4 {
-        body.truncate(4);
-        body[3] = chrome::clip(&body[3], chrome::inner_width(width).saturating_sub(1));
-        body[3].push(chrome::text("…"));
-    }
-    rows.extend(chrome::card(title, body, Color::Blue, "", width, None));
     if !view.notice.is_empty() {
         rows.extend(chrome::card(
             "note",
@@ -539,96 +504,10 @@ pub(crate) fn persona(view: &PersonaView<'_>, width: usize) -> Vec<Row> {
             ("↵", "save"),
             ("e", "edit"),
             ("g", "generic"),
-            ("a", "use suggestion"),
-            ("s", "suggest again"),
             ("esc", "cancel"),
         ]
     };
     finish(rows, &pairs, "", width)
-}
-
-fn tour_line(line: &str) -> Row {
-    if line.starts_with("  ") {
-        return vec![chrome::styled(
-            line,
-            Style {
-                fg: Some(Color::Cyan),
-                ..Default::default()
-            },
-        )];
-    }
-    let mut row = Vec::new();
-    let mut rest = line;
-    while let Some(index) = rest.find('@') {
-        row.push(chrome::text(&rest[..index]));
-        rest = &rest[index..];
-        let end = rest
-            .char_indices()
-            .skip(1)
-            .find(|(_, ch)| !ch.is_ascii_alphanumeric() && *ch != '-')
-            .map_or(rest.len(), |(index, _)| index);
-        row.push(chrome::bold(&rest[..end], Color::Cyan));
-        rest = &rest[end..];
-    }
-    row.push(chrome::text(rest));
-    row
-}
-
-pub(crate) fn tour(
-    presentation: &Presentation,
-    index: usize,
-    notice: Option<&str>,
-    width: usize,
-) -> Vec<Row> {
-    let mut dots = Vec::new();
-    for i in 0..presentation.pages.len() {
-        if i > 0 {
-            dots.push(chrome::text(" "));
-        }
-        dots.push(if i == index {
-            chrome::bold("●", Color::Magenta)
-        } else {
-            chrome::dim("○")
-        });
-    }
-    let mut rows = vec![chrome::header(&["Tour"], dots, width), vec![]];
-    let page = &presentation.pages[index];
-    if let Some(notice) = notice {
-        rows.extend(chrome::card(
-            "note",
-            prose(notice, width),
-            Color::Yellow,
-            "",
-            width,
-            None,
-        ));
-    }
-    let body = namedrop::tour::wrapped_body(
-        page,
-        chrome::inner_width(width).min(namedrop::tour::BODY_WIDTH),
-    )
-    .into_iter()
-    .map(|line| tour_line(&line))
-    .collect();
-    rows.extend(chrome::card(
-        &page.title,
-        body,
-        Color::Magenta,
-        "",
-        width,
-        None,
-    ));
-    let mut pairs = vec![("←→", "page")];
-    if page.action == Some(PageAction::Name) {
-        pairs.push(("n", "name this pane"));
-    }
-    pairs.push(("esc", "close"));
-    finish(
-        rows,
-        &pairs,
-        &format!("{} / {}", index + 1, presentation.pages.len()),
-        width,
-    )
 }
 
 pub(crate) fn message(
@@ -649,152 +528,6 @@ pub(crate) fn message(
         None,
     ));
     finish(rows, pairs, "", width)
-}
-
-pub(crate) fn advice_pages(
-    advice: &serde_json::Value,
-    named: &str,
-    width: usize,
-    height: usize,
-) -> Vec<Vec<Row>> {
-    let limit = chrome::inner_width(width).max(1);
-    let mut body: Vec<Row> = Vec::new();
-    // Each paragraph is wrapped losslessly, since its commands are copied from
-    // here, and set apart from the next by a blank row.
-    let paragraph = |body: &mut Vec<Row>, text: &str, look: fn(&str) -> Span| {
-        if !body.is_empty() {
-            body.push(Vec::new());
-        }
-        for line in text.lines() {
-            body.extend(
-                chrome::exact_wrap(&chrome::safe_text(line), limit)
-                    .into_iter()
-                    .map(|line| vec![look(&line)]),
-            );
-        }
-    };
-    for (key, look) in [
-        (
-            "summary",
-            (|line: &str| {
-                chrome::styled(
-                    line,
-                    Style {
-                        bold: true,
-                        ..Default::default()
-                    },
-                )
-            }) as fn(&str) -> Span,
-        ),
-        ("explanation", chrome::text as fn(&str) -> Span),
-        ("fix", chrome::text as fn(&str) -> Span),
-    ] {
-        if let Some(value) = advice[key].as_str() {
-            paragraph(&mut body, value, look);
-        }
-    }
-    let steps: Vec<&str> = advice["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value.as_str())
-        .collect();
-    if !steps.is_empty() {
-        body.push(Vec::new());
-    }
-    for step in steps {
-        let command = step.trim_start().starts_with("codex ");
-        for (index, line) in
-            chrome::exact_wrap(&chrome::safe_text(step), limit.saturating_sub(2).max(1))
-                .into_iter()
-                .enumerate()
-        {
-            body.push(if command {
-                vec![
-                    chrome::dim(if index == 0 { "$ " } else { "  " }),
-                    chrome::styled(
-                        &line,
-                        Style {
-                            fg: Some(Color::Cyan),
-                            ..Default::default()
-                        },
-                    ),
-                ]
-            } else {
-                vec![chrome::text(&line)]
-            });
-        }
-    }
-    let confirmation = chrome::card("named", prose(named, width), Color::Green, "", width, None);
-    let reserved = 2
-        + confirmation.len()
-        + if width < 40 { 1 } else { 2 }
-        + 1
-        + chrome::footer_rows(&[("←→", "page"), ("esc", "close")], "1 / 2", width).len();
-    if height <= reserved {
-        let mut compact = prose(named, width);
-        compact.extend(body);
-        let header = usize::from(height >= 4);
-        let footer = usize::from(height >= 2);
-        let capacity = height.saturating_sub(header + footer).max(1);
-        let count = compact.len().div_ceil(capacity).max(1);
-        return (0..count)
-            .map(|index| {
-                let mut rows = if header > 0 {
-                    vec![chrome::header(
-                        &["Name this pane", "App server"],
-                        vec![],
-                        width,
-                    )]
-                } else {
-                    Vec::new()
-                };
-                rows.extend(
-                    compact
-                        .iter()
-                        .skip(index * capacity)
-                        .take(capacity)
-                        .cloned(),
-                );
-                if footer > 0 {
-                    rows.push(chrome::footer(
-                        &[("←→", "page"), ("esc", "close")],
-                        &format!("{} / {count}", index + 1),
-                        width,
-                    ));
-                }
-                rows
-            })
-            .collect();
-    }
-    let capacity = height.saturating_sub(reserved).max(1);
-    let count = body.len().div_ceil(capacity).max(1);
-    (0..count)
-        .map(|index| {
-            let mut rows = start(&["Name this pane", "App server"], "", width);
-            rows.extend(confirmation.clone());
-            let body = body
-                .iter()
-                .skip(index * capacity)
-                .take(capacity)
-                .cloned()
-                .collect();
-            rows.extend(chrome::card(
-                "needs attention",
-                body,
-                Color::Yellow,
-                "",
-                width,
-                None,
-            ));
-            let mut pairs = Vec::new();
-            if count > 1 {
-                pairs.push(("←→", "page"));
-            }
-            pairs.push(("esc", "close"));
-            finish(rows, &pairs, &format!("{} / {count}", index + 1), width)
-        })
-        .collect()
 }
 
 /// A typed answer. A label ending in `@` asks for a name, which reads like the
@@ -840,7 +573,7 @@ mod tests {
         serde_json::from_value(json!({
             "id": "address-1", "role_id": "role-1", "role_name": "agent", "role_description": "",
             "alias": alias, "pane_type": pane_type, "lifecycle": "occupied", "pane_id": "w1:p2",
-            "pane_label": "w1:p2", "agent_session_id": "session-1", "occupant_label": "Claude",
+            "pane_label": "w1:p2", "agent_session_id": "session-1", "occupant_label": "pi",
             "agent_status": "idle", "retired": false, "collaboration_disabled": false
         }))
         .unwrap()
@@ -849,8 +582,8 @@ mod tests {
     fn fixtures(width: usize) -> Vec<(&'static str, Vec<Row>)> {
         let mut addresses = vec![
             address("shell", PaneType::Terminal),
-            address("claude", PaneType::Agent),
-            address("codex", PaneType::Agent),
+            address("pi", PaneType::Agent),
+            address("agy", PaneType::Agent),
         ];
         for (index, address) in addresses.iter_mut().enumerate() {
             let pane = format!("w1:p{}", index + 1);
@@ -858,7 +591,6 @@ mod tests {
             address.pane_label = Some(pane);
         }
         addresses[0].agent_status = None;
-        let suggestion = Ok("Reviews changes and checks behavior before release.".into());
         vec![
             ("input", input("New name: @", "reviewer", width)),
             (
@@ -868,17 +600,6 @@ mod tests {
                     "y",
                     width,
                 ),
-            ),
-            (
-                "app-server",
-                advice_pages(
-                    &serde_json::from_str(include_str!("../tests/fixtures/tui-app-server.json"))
-                        .unwrap(),
-                    "Named @codex as agent.",
-                    width,
-                    24,
-                )
-                .remove(0),
             ),
             (
                 "manage",
@@ -911,20 +632,13 @@ mod tests {
                 "persona",
                 persona(
                     &PersonaView {
-                        alias: "claude",
+                        alias: "pi",
                         draft: "Generic. No specialization.",
                         editing: false,
-                        suggestion: Some(&suggestion),
-                        working: false,
-                        elapsed: 0,
                         notice: "",
                     },
                     width,
                 ),
-            ),
-            (
-                "tour",
-                tour(&namedrop::tour::current().unwrap(), 0, None, width),
             ),
             (
                 "activation",
@@ -942,7 +656,7 @@ mod tests {
                 message(
                     &["Doctor"],
                     "asked an agent",
-                    "Asked @claude to help.",
+                    "Asked @pi to help.",
                     Color::Green,
                     &[("esc", "close")],
                     width,
@@ -1047,7 +761,7 @@ mod tests {
             plain.contains("Could not list names: disk unavailable"),
             "{plain}"
         );
-        for misleading in ["0 named", "No named panes", "tour"] {
+        for misleading in ["0 named", "No named panes"] {
             assert!(!plain.contains(misleading), "{plain}");
         }
         assert!(
@@ -1113,7 +827,7 @@ mod tests {
 
     #[test]
     fn a_long_persona_never_pushes_the_actions_off_a_short_screen() {
-        let mut agent = address("claude", PaneType::Agent);
+        let mut agent = address("pi", PaneType::Agent);
         agent.persona = Some("Reviews changes carefully. ".repeat(30));
         agent.collaboration_disabled = true;
         for (width, height) in [(60, 14), (74, 24), (50, 18), (40, 20), (42, 16), (30, 22)] {
@@ -1163,115 +877,6 @@ mod tests {
         assert!(choosing.contains("Choice: terminal"));
         for pair in ["↑↓ choose", "↵ save", "a agent", "t terminal", "esc cancel"] {
             assert!(choosing.contains(pair));
-        }
-    }
-
-    #[test]
-    fn advice_keeps_every_command_character_including_quoted_spaces() {
-        let command = "  codex --profile 'team  blue'  ";
-        let advice = json!({"steps":[command]});
-        let pages = advice_pages(&advice, "Named @codex as agent.", 40, 24);
-        let restored: String = pages
-            .iter()
-            .flatten()
-            .filter_map(|row| {
-                if row.first().is_some_and(|span| span.text == "│") {
-                    Some(
-                        row[2..row.len() - 1]
-                            .iter()
-                            .filter(|span| span.style.fg == Some(Color::Cyan))
-                            .map(|span| span.text.as_str())
-                            .collect::<String>(),
-                    )
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(restored, command);
-    }
-
-    #[test]
-    fn shipped_advice_pages_keep_every_step_and_the_footer_visible() {
-        let advice: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/tui-app-server.json")).unwrap();
-        let pages = advice_pages(&advice, "Named @codex as agent.", 72, 24);
-        assert!(pages.len() > 1);
-        let mut text = String::new();
-        for rows in pages {
-            assert!(rows.len() <= 24);
-            let plain = chrome::render(&rows, false);
-            assert_eq!(strip(&chrome::render(&rows, true)), plain);
-            assert!(
-                plain
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .starts_with("◆ Namedrop › Name this pane")
-            );
-            assert!(plain.lines().last().unwrap().contains("esc close"));
-            assert!(plain.contains("Named @codex as agent."));
-            for line in plain.lines() {
-                if let Some(body) = line
-                    .strip_prefix("│ ")
-                    .and_then(|line| line.strip_suffix('│'))
-                {
-                    text.push_str(body.trim_end());
-                }
-            }
-        }
-        for command in advice["steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|value| value.as_str())
-            .filter(|line| line.starts_with("codex "))
-        {
-            assert!(text.contains(command), "{command}: {text}");
-        }
-    }
-
-    #[test]
-    fn short_advice_pages_keep_the_confirmation_and_every_body_line() {
-        let advice =
-            json!({"summary": "alpha\nbravo\ncharlie", "steps": ["codex --one", "codex --two"]});
-        for height in [1, 2, 3, 4, 9, 24] {
-            let pages = advice_pages(&advice, "Named @codex as agent.", 72, height);
-            assert!(pages.iter().all(|page| page.len() <= height));
-            let text = pages
-                .iter()
-                .map(|page| chrome::render(page, false))
-                .collect::<Vec<_>>()
-                .join("\n");
-            for fact in [
-                "Named @codex as agent.",
-                "alpha",
-                "bravo",
-                "charlie",
-                "codex --one",
-                "codex --two",
-            ] {
-                assert!(text.contains(fact), "{height}: {text}");
-            }
-        }
-    }
-
-    #[test]
-    fn tour_chrome_fits_every_shipped_page_in_twenty_four_rows() {
-        for kind in [namedrop::mux::MuxKind::Herdr, namedrop::mux::MuxKind::Rex] {
-            let presentation = namedrop::tour::current_for(kind).unwrap();
-            for index in 0..presentation.pages.len() {
-                for width in [72, 84, 100] {
-                    let rows = tour(&presentation, index, None, width);
-                    assert!(
-                        rows.len() <= 24,
-                        "{} page {}: {} rows",
-                        presentation.id,
-                        index + 1,
-                        rows.len()
-                    );
-                }
-            }
         }
     }
 

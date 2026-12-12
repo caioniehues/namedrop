@@ -3,11 +3,11 @@ use crate::{RecipientRun, RoutingAddressSnapshot, SpaceId, StateNamespace};
 use serde::Serialize;
 use std::{collections::BTreeSet, fmt};
 
-/// How long a workspace label may be once folded. Herdr labels are free text, and
-/// a label reaches prompts and errors, so it is bounded on the way in.
+/// How long a workspace label may be once folded. Rex session labels are free text,
+/// and a label reaches prompts and errors, so it is bounded on the way in.
 const MAX_LABEL_CHARS: usize = 64;
 
-/// A Herdr workspace label in the form people type and match it. Folding
+/// A Rex session label in the form people type and match it. Folding
 /// lowercases ASCII and turns each run of characters a `#` token cannot hold
 /// into one `-`, so "My Space" and `#my-space` compare equal, and the folded
 /// form is always safe to show inside a prompt.
@@ -69,14 +69,14 @@ fn is_label_token_byte(byte: u8) -> bool {
 }
 
 pub(crate) struct HerdrWorkspaces<'a, E> {
-    herdr: &'a E,
+    mux: &'a E,
     listed: std::cell::OnceCell<Vec<crate::lifecycle::ListedWorkspace>>,
 }
 
 impl<'a, E: crate::mux::MuxRead> HerdrWorkspaces<'a, E> {
-    pub(crate) fn new(herdr: &'a E) -> Self {
+    pub(crate) fn new(mux: &'a E) -> Self {
         Self {
-            herdr,
+            mux,
             listed: std::cell::OnceCell::new(),
         }
     }
@@ -85,7 +85,7 @@ impl<'a, E: crate::mux::MuxRead> HerdrWorkspaces<'a, E> {
         if let Some(listed) = self.listed.get() {
             return Ok(listed);
         }
-        let listed = crate::lifecycle::workspace_labels(self.herdr)?;
+        let listed = crate::lifecycle::workspace_labels(self.mux)?;
         Ok(self.listed.get_or_init(|| listed))
     }
 
@@ -172,7 +172,7 @@ impl SpaceDirectory {
             });
         if !looks_elsewhere {
             return Ok(Self::new(
-                workspaces.herdr.endpoint().kind,
+                workspaces.mux.endpoint().kind,
                 here_entry(None, None),
                 Vec::new(),
             ));
@@ -202,7 +202,7 @@ impl SpaceDirectory {
             .map(entry)
             .collect();
         Ok(Self::new(
-            workspaces.herdr.endpoint().kind,
+            workspaces.mux.endpoint().kind,
             here_entry(
                 here_listed.map(|workspace| workspace.label.as_str()),
                 here_listed.and_then(|workspace| workspace.repo.as_deref()),
@@ -320,7 +320,7 @@ impl<'a> LabelScope<'a> {
 }
 
 /// Live panes of the workspaces one decision reads, discovered before its
-/// transaction. A workspace Herdr could not read is unknown, never empty.
+/// transaction. A space Rex could not read is unknown, never empty.
 #[derive(Clone, Debug)]
 pub(crate) struct LiveSpaces {
     here: crate::DiscoveredWorktree,
@@ -335,10 +335,10 @@ impl LiveSpaces {
         }
     }
 
-    /// Reads each listed workspace once. An empty list issues no Herdr
-    /// command, so work that stays in one workspace reads exactly what it did.
+    /// Reads each listed space once. An empty list issues no Rex
+    /// command, so work that stays in one space reads exactly what it did.
     pub(crate) fn load<E: crate::mux::MuxRead>(
-        herdr: &E,
+        mux: &E,
         here: crate::DiscoveredWorktree,
         spaces: &[SpaceId],
     ) -> Self {
@@ -346,7 +346,7 @@ impl LiveSpaces {
             .iter()
             .filter(|space| space.as_str() != here.workspace_id)
             .map(|space| {
-                let discovered = crate::discover_worktree_for_workspace(herdr, space.as_str()).ok();
+                let discovered = crate::discover_worktree_for_workspace(mux, space.as_str()).ok();
                 (space.clone(), discovered)
             })
             .collect();
@@ -699,11 +699,6 @@ fn local_participant(
     participant: &RoutingAddressSnapshot,
 ) -> Result<RoutingAddressSnapshot, crate::StoreError> {
     let alias = &participant.alias;
-    if transaction.is_operator_address(namespace, &participant.address_id)?
-        || transaction.is_relay_author(namespace, &participant.address_id)?
-    {
-        return transaction.routing_address_by_id(namespace, &participant.address_id);
-    }
     if transaction.alias_holder(namespace, alias)?.as_ref() == Some(&participant.address_id) {
         return transaction.resolve_routing_alias(namespace, alias);
     }
@@ -1075,44 +1070,24 @@ impl fmt::Display for RouteRefusal {
                 )
             }
             Self::UnknownWorkspace { kind, label, known } if known.is_empty() => {
+                let crate::mux::MuxKind::Rex = kind;
+                write!(formatter, "no Rex session is labelled {label}")
+            }
+            Self::UnknownWorkspace { kind, label, known } => {
+                let crate::mux::MuxKind::Rex = kind;
                 write!(
                     formatter,
-                    "{} {label}",
-                    kind.text(
-                        "no workspace is labelled",
-                        "no Rex session is labelled",
-                        "no Herdr app space is labelled"
-                    )
+                    "no Rex session is labelled {label}; activated Rex sessions: {}",
+                    joined(known, ", ")
                 )
             }
-            Self::UnknownWorkspace { kind, label, known } => write!(
-                formatter,
-                "{} {label}; {} {}",
-                kind.text(
-                    "no workspace is labelled",
-                    "no Rex session is labelled",
-                    "no Herdr app space is labelled"
-                ),
-                kind.text(
-                    "activated workspaces:",
-                    "activated Rex sessions:",
-                    "activated Herdr app spaces:"
-                ),
-                joined(known, ", ")
-            ),
             Self::DuplicateLabel {
                 kind,
                 label,
                 workspaces,
             } => write!(
                 formatter,
-                "{label} {} ({}); use the token shown, or rename one in \
-                 {}",
-                kind.text(
-                    "matches more than one workspace",
-                    "matches more than one Rex session",
-                    "matches more than one Herdr app space"
-                ),
+                "{label} matches more than one Rex session ({}); use the token shown, or rename one in {}",
                 workspaces
                     .iter()
                     .map(|(display, id)| format!(
@@ -1380,43 +1355,43 @@ mod tests {
     use super::*;
 
     /// Fails the test on any read, as the old fake panicked on any command.
-    fn no_herdr() -> crate::mux::fake::StrictSpace {
+    fn no_mux() -> crate::mux::fake::StrictSpace {
         let mux = crate::mux::fake::FakeMux::world().build();
-        mux.on_read(|_, read| panic!("no Herdr command was expected: {read:?}"));
+        mux.on_read(|_, read| panic!("no Rex command was expected: {read:?}"));
         crate::mux::fake::StrictSpace::new(mux, &[], crate::mux::fake::Takes::nothing())
     }
 
     #[test]
-    fn live_spaces_for_one_workspace_read_nothing_from_herdr() {
+    fn live_spaces_for_one_workspace_read_nothing_from_mux() {
         let here = crate::DiscoveredWorktree {
-            worktree_id: crate::WorktreeId::new("herdr-space:w1"),
+            worktree_id: crate::WorktreeId::new("rex-space:w1"),
             workspace_id: "w1".to_owned(),
             worktree_attached: false,
             label: None,
             branch: None,
             panes: Vec::new(),
         };
-        let no_herdr = no_herdr();
-        let live = LiveSpaces::load(&*no_herdr, here.clone(), &[SpaceId::new("w1")]);
+        let no_mux = no_mux();
+        let live = LiveSpaces::load(&*no_mux, here.clone(), &[SpaceId::new("w1")]);
         assert_eq!(live.of(&SpaceId::new("w1")), Some(&here));
         assert_eq!(
             live.of(&SpaceId::new("w2")),
             None,
             "an unread workspace is unknown"
         );
-        LiveSpaces::load(&*no_herdr, here, &[]);
+        LiveSpaces::load(&*no_mux, here, &[]);
     }
 
     fn label(token: &str) -> WorkspaceLabel {
         WorkspaceLabel::from_token(token).unwrap()
     }
 
-    fn entry(id: &str, herdr_label: &str, names: &[&str]) -> SpaceEntry {
+    fn entry(id: &str, rex_label: &str, names: &[&str]) -> SpaceEntry {
         SpaceEntry {
             space: SpaceId::new(id),
-            label: Some(WorkspaceLabel::from_herdr(herdr_label)),
+            label: Some(WorkspaceLabel::from_herdr(rex_label)),
             repo: None,
-            display: herdr_label.to_owned(),
+            display: rex_label.to_owned(),
             activated: true,
             names: names.iter().map(|name| (*name).to_owned()).collect(),
             retired: BTreeSet::new(),
@@ -1425,7 +1400,7 @@ mod tests {
 
     fn directory() -> SpaceDirectory {
         SpaceDirectory::new(
-            crate::mux::MuxKind::Herdr,
+            crate::mux::MuxKind::Rex,
             SpaceEntry {
                 retired: BTreeSet::from(["old".to_owned()]),
                 ..entry("w1", "ws1", &["lead"])
@@ -1580,10 +1555,10 @@ mod tests {
         );
     }
 
-    fn worktree(id: &str, herdr_label: &str, repo: &str, names: &[&str]) -> SpaceEntry {
+    fn worktree(id: &str, rex_label: &str, repo: &str, names: &[&str]) -> SpaceEntry {
         SpaceEntry {
             repo: Some(WorkspaceLabel::from_herdr(repo)),
-            ..entry(id, herdr_label, names)
+            ..entry(id, rex_label, names)
         }
     }
 
@@ -1592,15 +1567,15 @@ mod tests {
     /// `tools` is a repository whose main checkout is activated.
     fn repositories() -> SpaceDirectory {
         SpaceDirectory::new(
-            crate::mux::MuxKind::Herdr,
+            crate::mux::MuxKind::Rex,
             entry("w1", "ws1", &["lead"]),
             vec![
                 SpaceEntry {
                     activated: false,
-                    ..worktree("w2", "namestack", "namestack", &["claude"])
+                    ..worktree("w2", "namestack", "namestack", &["agy"])
                 },
-                worktree("w3", "catchup-again", "namestack", &["claude", "codex"]),
-                worktree("w4", "other", "namestack", &["codex", "pi"]),
+                worktree("w3", "catchup-again", "namestack", &["agy", "reviewer"]),
+                worktree("w4", "other", "namestack", &["reviewer", "pi"]),
                 SpaceEntry {
                     activated: false,
                     ..worktree("w5", "parked", "namestack", &["pi", "ghost"])
@@ -1625,8 +1600,8 @@ mod tests {
             )
         };
         assert_eq!(
-            legs(plan(&["namestack"], &["claude"])),
-            [leg("w3", &["claude"])],
+            legs(plan(&["namestack"], &["agy"])),
+            [leg("w3", &["agy"])],
             "an inactive main checkout hands the name to its one worktree that has it"
         );
         assert_eq!(
@@ -1640,12 +1615,12 @@ mod tests {
             "an activated exact match without the name still looks in its repository"
         );
         assert_eq!(
-            plan(&["namestack"], &["codex", "claude", "pi"]),
+            plan(&["namestack"], &["reviewer", "agy", "pi"]),
             Err(RouteRefusal::Ambiguous {
                 settled: vec![
                     ScopedName {
                         workspace: label("catchup-again"),
-                        alias: "claude".to_owned(),
+                        alias: "agy".to_owned(),
                     },
                     ScopedName {
                         workspace: label("other"),
@@ -1653,7 +1628,7 @@ mod tests {
                     },
                 ],
                 choices: vec![UnplacedName {
-                    alias: "codex".to_owned(),
+                    alias: "reviewer".to_owned(),
                     labels: vec![label("catchup-again"), label("other")],
                     within: Some(label("namestack")),
                 }],
@@ -1669,7 +1644,7 @@ mod tests {
             "an inactive exact match with no home in its repository is still not activated"
         );
         assert_eq!(
-            plan(&["namestack"], &["claude", "nobody"]),
+            plan(&["namestack"], &["agy", "nobody"]),
             Err(RouteRefusal::NotActivated {
                 label: label("namestack")
             }),
@@ -1677,7 +1652,7 @@ mod tests {
         );
         assert!(
             matches!(
-                plan(&["nowhere"], &["claude"]),
+                plan(&["nowhere"], &["agy"]),
                 Err(RouteRefusal::UnknownWorkspace { .. })
             ),
             "a token naming neither a workspace nor a repository is unknown"
@@ -1691,8 +1666,8 @@ mod tests {
             "a repository-only token is valid even when no worktree has the name"
         );
         assert_eq!(
-            legs(plan(&["namestack", "catchup-again"], &["claude"])),
-            [leg("w3", &["claude"])],
+            legs(plan(&["namestack", "catchup-again"], &["agy"])),
+            [leg("w3", &["agy"])],
             "a workspace reached twice gets the name once"
         );
         assert_eq!(
@@ -1706,36 +1681,36 @@ mod tests {
     #[test]
     fn a_repository_name_alone_reaches_its_one_worktree() {
         let directory = SpaceDirectory::new(
-            crate::mux::MuxKind::Herdr,
+            crate::mux::MuxKind::Rex,
             entry("w1", "ws1", &["lead"]),
             vec![
-                worktree("w2", "catchup-again", "namestack", &["claude"]),
-                worktree("w3", "other", "namestack", &["codex"]),
+                worktree("w2", "catchup-again", "namestack", &["agy"]),
+                worktree("w3", "other", "namestack", &["pi"]),
             ],
         );
         assert_eq!(
             legs(plan_route(
-                &run(SpaceScope::Named(vec![label("namestack")]), &["claude"]),
+                &run(SpaceScope::Named(vec![label("namestack")]), &["agy"]),
                 &directory
             )),
-            [leg("w2", &["claude"])]
+            [leg("w2", &["agy"])]
         );
     }
 
     #[test]
     fn a_duplicate_label_refuses_before_its_repository_is_consulted() {
         let directory = SpaceDirectory::new(
-            crate::mux::MuxKind::Herdr,
+            crate::mux::MuxKind::Rex,
             entry("w1", "ws1", &[]),
             vec![
                 worktree("w2", "namestack", "namestack", &[]),
                 worktree("w3", "Namestack", "namestack", &[]),
-                worktree("w4", "catchup-again", "namestack", &["claude"]),
+                worktree("w4", "catchup-again", "namestack", &["agy"]),
             ],
         );
         assert!(matches!(
             plan_route(
-                &run(SpaceScope::Named(vec![label("namestack")]), &["claude"]),
+                &run(SpaceScope::Named(vec![label("namestack")]), &["agy"]),
                 &directory
             ),
             Err(RouteRefusal::DuplicateLabel { .. })
@@ -1747,15 +1722,15 @@ mod tests {
         let refusal = plan_route(
             &run(
                 SpaceScope::Named(vec![label("namestack")]),
-                &["codex", "claude"],
+                &["reviewer", "agy"],
             ),
             &repositories(),
         )
         .unwrap_err();
         assert_eq!(
             refusal.to_string(),
-            "@codex is named in more than one namestack worktree: #catchup-again, #other; already \
-             resolved: #catchup-again @claude; ask which workspace is meant, then send once per \
+            "@reviewer is named in more than one namestack worktree: #catchup-again, #other; already \
+             resolved: #catchup-again @agy; ask which workspace is meant, then send once per \
              workspace, never with #all, each source being that workspace's #label, every @name \
              bound there (the resolved names that are there and the names chosen there), a \
              space, and the message text"
@@ -1790,10 +1765,10 @@ mod tests {
         assert_eq!(
             named(&repositories, &["namestack"]),
             Ok(scoped(&[
-                ("catchup-again", "claude"),
-                ("catchup-again", "codex"),
-                ("other", "codex"),
+                ("catchup-again", "agy"),
+                ("catchup-again", "reviewer"),
                 ("other", "pi"),
+                ("other", "reviewer"),
             ])),
             "a repository offers each activated worktree's names under that worktree's token"
         );
@@ -1836,7 +1811,7 @@ mod tests {
     #[test]
     fn duplicate_folded_labels_name_both_workspaces() {
         let directory = SpaceDirectory::new(
-            crate::mux::MuxKind::Herdr,
+            crate::mux::MuxKind::Rex,
             entry("w1", "ws1", &[]),
             vec![
                 entry("w2", "Dash Board", &["lead"]),
@@ -1850,15 +1825,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             refusal.to_string(),
-            "#dash-board matches more than one workspace (\"Dash Board\" as #w2 and \"dash-board\" \
-             as #w3); use the token shown, or rename one in Herdr"
+            "#dash-board matches more than one Rex session (\"Dash Board\" as #w2 and \"dash-board\" \
+             as #w3); use the token shown, or rename one in Rex"
         );
     }
 
     #[test]
     fn a_workspace_is_always_reachable_by_its_id() {
         let directory = SpaceDirectory::new(
-            crate::mux::MuxKind::Herdr,
+            crate::mux::MuxKind::Rex,
             entry("w1", "ws1", &[]),
             vec![entry("w2", "All", &["lead"]), entry("w3", "", &["lead"])],
         );

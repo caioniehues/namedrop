@@ -1,73 +1,46 @@
 mod agent_status;
-mod agent_status_model;
+pub mod agy_hook;
 pub mod cli;
 pub use agent_status::collect_agent_status;
-pub use agent_status_model::{
-    AGENT_SESSION_MARKERS, runs_in_agent_session, suggest_agent_persona, summarize_agent_status,
-};
-mod codex_app_server;
 mod context;
 mod controls;
 mod coordination;
 pub mod daemon;
-pub mod dashboard;
-#[doc(hidden)]
-pub mod deferred_commands;
 mod delivery;
 mod domain;
 #[doc(hidden)]
 pub mod final_reply;
 mod groups;
 mod handoff;
-mod hc_assistance;
-pub mod hc_ui;
 mod health;
 mod hook;
 mod hook_runs;
 mod install;
-mod installed_runtime;
 mod integration;
+pub mod ipc;
 mod lifecycle;
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub mod linux_sandbox;
 pub mod locator;
+pub mod mcp;
 mod message;
 #[doc(hidden)]
 pub mod mux;
 mod pane_effects;
+mod persona;
 mod pointer;
-mod relay;
-pub use relay::{accept as relay_accept, run_worker as relay_worker};
-pub mod hc_bridge;
+mod ports;
 #[doc(hidden)]
 pub mod reminder;
 pub mod rex_bridge;
 pub mod rex_ui;
-pub mod ui_action;
-pub use reminder::execute_reminder_operation;
-mod persona;
-mod ports;
 mod runtime;
-mod shortcuts;
+pub mod settings;
 mod shown_roster;
 mod spaces;
 pub mod status_queue;
 mod store;
-pub mod subagent;
-pub use hook_runs::record_hook_run;
-#[doc(hidden)]
-pub use shortcuts::install_shortcuts;
-pub use shown_roster::forget_shown_roster;
 mod terminal;
-pub mod tour;
 mod transcript_usage;
-pub mod turn_phase;
-#[doc(hidden)]
-pub mod update_check;
-pub use terminal::{default_pane_type, detect_pane_type, execute_terminal, verify_inherited_pane};
-
-pub(crate) const INTEGRATION_PACKAGE_ATTENTION_SOURCE_PREFIX: &str = "integration-package-";
+pub mod ui_action;
 
 pub use context::{execute_context_operation, execute_human_context_operation};
 pub use controls::execute_control_operation;
@@ -81,13 +54,10 @@ pub use groups::execute_group_operation;
 pub use handoff::execute_handoff_operation;
 pub use health::{
     HealthIssue, HealthRepair, HealthRepairKind, HealthReport, HealthSeverity, HealthStatus,
-    diagnose_collaboration, diagnose_hc_installation, diagnose_unavailable_hc,
-    render_health_report_to_text, request_doctor_assistance,
+    diagnose_collaboration, render_health_report_to_text, request_doctor_assistance,
 };
-pub use hook::{
-    MESSAGE_SENT, execute_codex_app_server_hook, execute_session_start_hook,
-    execute_user_prompt_submit_hook,
-};
+pub use hook::{MESSAGE_SENT, execute_session_start_hook, execute_user_prompt_submit_hook};
+pub use hook_runs::record_hook_run;
 pub use install::{
     AgentConfigDirectories, InheritedDirectories, install_integration_package, package_directory,
 };
@@ -96,24 +66,8 @@ pub(crate) use install::{
     integration_package_attention_source, refresh_user_integration_packages,
     user_hook_activation_guidance,
 };
-pub use installed_runtime::command_guard as runtime_command_guard;
-#[doc(hidden)]
-pub use installed_runtime::package_refusal;
-pub use installed_runtime::reexec_if_replaced as runtime_reexec_if_replaced;
-#[doc(hidden)]
-pub use installed_runtime::validate_update_manifest;
-#[doc(hidden)]
-pub use installed_runtime::{
-    REEXEC_ATTEMPT as RUNTIME_REEXEC_ATTEMPT, executable as runtime_executable,
-    remember_reexec_attempt as runtime_remember_reexec_attempt,
-    running_executable_matches as runtime_running_executable_matches,
-};
-pub use installed_runtime::{
-    Removal as RuntimeRemoval, RemovedHost, Retirement, begin_removal as runtime_begin_removal,
-    command_guard_allow_removed as runtime_removal_guard, own_state as runtime_own_state,
-    retirement, standalone as runtime_standalone,
-    stop_removed_helpers as runtime_stop_removed_helpers,
-};
+pub use integration::collaboration_executable;
+pub(crate) use integration::tool_environment;
 pub use integration::{
     AgentRuntime, AttachedContext, CONTEXT_DELIVERY_OPERATIONS, CatalogExample, CatalogOperation,
     ContextRequest, DELIVERY_PERMITTED_OPERATIONS, DeliveryAddress, DeliveryControl,
@@ -124,7 +78,6 @@ pub use integration::{
     execute_integration_operation, integration_package, issue_registration_challenge,
     operation_catalog, trusted_delivery_instruction,
 };
-pub(crate) use integration::{collaboration_executable, tool_environment};
 pub use lifecycle::{
     DiscoveredPane, DiscoveredWorktree, EventError, LifecycleRuntime, activate_from_naming_screen,
     discover_worktree, discover_worktree_for_workspace, execute_lifecycle_operation,
@@ -132,26 +85,31 @@ pub use lifecycle::{
     reconcile_discovered_panes,
 };
 pub use message::{
-    BodyMention, OperatorSendError, OperatorSendErrorKind, ParsedMessage, RecipientOutlook,
-    RecipientRun, carries_leading_mentions, execute_message_operation, expand_attempt_reply,
-    names_remote_host, parse_mentions, parse_prompt_mentions, recipient_outlooks,
-    send_operator_direct_message, send_operator_message, validate_message_input,
+    BodyMention, ParsedMessage, RecipientOutlook, RecipientRun, carries_leading_mentions,
+    execute_message_operation, expand_attempt_reply, parse_mentions, parse_prompt_mentions,
+    recipient_outlooks, validate_message_input,
 };
-pub use ports::{Clock, IdGenerator};
-pub use runtime::{ProcessIds, SystemClock};
-use serde::Serialize;
-pub use spaces::{SpaceScope, WorkspaceLabel};
-mod output;
-mod qr;
 pub use output::{
     agent_result_view, render_command_result_to_text, render_command_result_to_text_for,
     render_command_result_to_text_within,
 };
-pub use store::coordination_review::{OperatorSession, REVIEW_GRANT_TTL_MS};
+pub use ports::{Clock, IdGenerator};
+pub use reminder::execute_reminder_operation;
+pub use runtime::{ProcessIds, SystemClock};
+pub use settings::{AGENT_SESSION_MARKERS, Settings, runs_in_agent_session};
+pub use shown_roster::forget_shown_roster;
+pub use spaces::{SpaceScope, WorkspaceLabel};
 pub use store::{
     StateStore, StateTransaction, StoreError, StoreErrorKind, WorktreePurgeResult,
     WorktreePurgeSummary,
 };
+pub use terminal::{default_pane_type, detect_pane_type, execute_terminal, verify_inherited_pane};
+
+mod output;
+
+use serde::Serialize;
+
+pub(crate) const INTEGRATION_PACKAGE_ATTENTION_SOURCE_PREFIX: &str = "integration-package-";
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct CommandResult {
@@ -326,9 +284,6 @@ pub fn test_process_incarnation(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use hook::codex_app_server_hook_output as test_codex_app_server_hook_output;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use integration::registration_prompt as test_registration_prompt;

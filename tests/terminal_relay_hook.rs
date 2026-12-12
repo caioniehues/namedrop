@@ -3,8 +3,6 @@ mod binary;
 
 #[path = "support/cleanup.rs"]
 mod cleanup;
-#[path = "support/executable.rs"]
-mod executable;
 
 use namedrop::{
     ActorKind, AgentRuntime, AgentSessionId, Clock, DeliveryAttemptId, DeliveryId, DeliveryState,
@@ -19,11 +17,18 @@ use std::{
     io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{
+            fs::OpenOptionsExt,
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
     },
     path::PathBuf,
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -60,7 +65,8 @@ impl Drop for Fixture {
 
 /// A claim as the prompt hook arms it, for a Stop of `turn` to settle.
 fn arm_claim(fixture: &Fixture, turn: &HostTurn) {
-    let key = serde_json::to_vec(&("test-socket", "session")).unwrap();
+    let endpoint = fixture.endpoint();
+    let key = serde_json::to_vec(&(&endpoint, "session")).unwrap();
     let session: String = Sha256::digest(key)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -70,7 +76,7 @@ fn arm_claim(fixture: &Fixture, turn: &HostTurn) {
     let claim = json!([{
         "attempt_id": "first",
         "namespace": fixture.namespace(),
-        "location": {"state": fixture.state(), "socket": "test-socket",
+        "location": {"state": fixture.state(), "socket": endpoint,
                      "workspace": "workspace", "pane": "pane"},
         "turn": turn.as_str(),
         "plan": {"no_reply": "answers_own"},
@@ -81,42 +87,109 @@ fn arm_claim(fixture: &Fixture, turn: &HostTurn) {
     fs::write(directory.join("claims.json"), claim.to_string()).unwrap();
 }
 
+/// Holds the rex-bridge lock for `fixture`'s endpoint so only the hook/worker
+/// under test connects to its scripted Rex socket.
+fn lock_bridge(fixture: &Fixture) -> fs::File {
+    let dir = fixture.state().join("rex-bridge");
+    fs::create_dir_all(&dir).unwrap();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(format!(
+            "{}.lock",
+            namedrop::lower_hex(&Sha256::digest(fixture.endpoint().as_bytes()))
+        )))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+struct StallingRex {
+    socket: PathBuf,
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StallingRex {
+    fn start(root: &std::path::Path) -> Self {
+        let socket = root.join("rex.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let dir = root.to_path_buf();
+        let handle = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok((_stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = fs::write(dir.join("ready"), "");
+                for _ in 0..200 {
+                    if dir.join("release").exists() || stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let _ = fs::write(dir.join("finished"), "");
+                // Drop `_stream` to close the connection without answering.
+            }
+        });
+        Self {
+            socket,
+            done,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StallingRex {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.socket);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[test]
 fn both_installed_stop_hooks_return_before_the_worker_settles_a_claim() {
-    for runtime in [AgentRuntime::ClaudeCode, AgentRuntime::Codex] {
+    // Pi installs `scripts/stop`, which delegates to `namedrop hook stop` and
+    // returns before the detached stop-worker finishes talking to Rex.
+    {
         let fixture = Fixture::new();
         fixture.initialize_relay();
-        let herdr = fixture.0.join("herdr");
-        executable::write_executable(
-            &herdr,
-            "#!/bin/sh\ntouch ready\ni=0\nwhile [ ! -e release ] && [ \"$i\" -lt 200 ]; do sleep 0.01; i=$((i+1)); done\ntouch finished\nexit 1\n",
-        );
-        let package = install_integration_package(
+        let _bridge = lock_bridge(&fixture);
+        let _rex = StallingRex::start(&fixture.0);
+        let installed = install_integration_package(
             &fixture.0.join("home"),
-            runtime,
+            AgentRuntime::Pi,
             std::path::Path::new(crate::binary::namedrop_path()),
             &fixture.state(),
         )
         .unwrap();
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(package.join("hooks/hooks.json")).unwrap()).unwrap();
-        assert!(manifest["hooks"]["SessionStart"].is_array());
-        assert!(manifest["hooks"]["UserPromptSubmit"].is_array());
-        let launch = manifest["hooks"]["Stop"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        let (identity, turn) = match runtime {
-            AgentRuntime::ClaudeCode => ("prompt_id", HostTurn::from_ids(Some("first-turn"), None)),
-            AgentRuntime::Codex => ("turn_id", HostTurn::from_ids(None, Some("first-turn"))),
-        };
-        arm_claim(&fixture, &turn.unwrap());
-        let mut payload = json!({"hook_event_name":"Stop", "session_id":"session", "last_assistant_message":"Thanks, noted."});
-        payload[identity] = json!("first-turn");
+        let package = PathBuf::from(installed["path"].as_str().unwrap());
+        let stop = package.join("scripts/stop");
+        assert!(stop.is_file());
+        let launch = format!("'{}'", stop.to_str().unwrap().replace('\'', "'\\''"));
+        let turn = HostTurn::from_ids(None, Some("first-turn")).unwrap();
+        arm_claim(&fixture, &turn);
+        let payload = json!({
+            "hook_event_name": "Stop",
+            "session_id": "session",
+            "turn_id": "first-turn",
+            "last_assistant_message": "Thanks, noted."
+        });
         let mut child = fixture
             .command("/bin/sh")
-            .env("HERDR_SOCKET_PATH", "test-socket")
-            .env("HERDR_BIN_PATH", &herdr)
-            .args(["-c", launch])
+            .env("NAMEDROP_ENDPOINT", fixture.endpoint())
+            .args(["-c", &launch])
             .current_dir(&fixture.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -133,10 +206,7 @@ fn both_installed_stop_hooks_return_before_the_worker_settles_a_claim() {
         assert!(output.status.success());
         assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
-        assert!(
-            !fixture.0.join("finished").exists(),
-            "Stop waited for Herdr"
-        );
+        assert!(!fixture.0.join("finished").exists(), "Stop waited for Rex");
         for _ in 0..200 {
             if fixture.0.join("ready").exists() {
                 break;
@@ -152,6 +222,64 @@ fn both_installed_stop_hooks_return_before_the_worker_settles_a_claim() {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(fixture.0.join("finished").exists());
+    }
+
+    // Agy installs `hooks.json` with `hook agy stop` bounded by
+    // `NAMEDROP_REX_TIMEOUT_MS=250`, failing open to `{}` rather than stalling.
+    {
+        let fixture = Fixture::new();
+        fixture.initialize_relay();
+        let _bridge = lock_bridge(&fixture);
+        let _rex = StallingRex::start(&fixture.0);
+        let installed = install_integration_package(
+            &fixture.0.join("home"),
+            AgentRuntime::Agy,
+            std::path::Path::new(crate::binary::namedrop_path()),
+            &fixture.state(),
+        )
+        .unwrap();
+        let package = PathBuf::from(installed["path"].as_str().unwrap());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(package.join("hooks.json")).unwrap()).unwrap();
+        assert!(manifest["hooks"]["SessionStart"].is_array());
+        assert!(manifest["hooks"]["PreInvocation"].is_array());
+        let launch = manifest["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(launch.contains("NAMEDROP_REX_TIMEOUT_MS=250"), "{launch}");
+        assert!(launch.contains("hook agy stop"), "{launch}");
+        let payload = json!({
+            "conversationId": "session",
+            "fullyIdle": true,
+        });
+        let mut child = fixture
+            .command("/bin/sh")
+            .env("NAMEDROP_ENDPOINT", fixture.endpoint())
+            .env("NAMEDROP_SPACE_ID", "workspace")
+            .env("NAMEDROP_PANE_ID", "pane")
+            .args(["-c", &launch])
+            .current_dir(&fixture.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
+        assert!(output.stderr.is_empty());
+        assert!(
+            !fixture.0.join("finished").exists(),
+            "Agy Stop did not honor its 250ms timeout"
+        );
+        fs::write(fixture.0.join("release"), "").unwrap();
     }
 }
 
@@ -192,21 +320,15 @@ impl Fixture {
         self.0.join("state")
     }
 
-    fn namespace(&self) -> StateNamespace {
-        StateNamespace::for_space("test-socket", "workspace")
+    fn endpoint(&self) -> String {
+        format!("rex:{}", self.0.join("rex.sock").display())
     }
 
-    fn set_herdr(&self, available: bool) {
-        let script = if available {
-            "#!/bin/sh\nprintf '%s' \"$PPID\" > \"$STOP_TEST_WORKER_PID\"\nprintf '%s\\n' '{\"result\":{\"panes\":[{\"pane_id\":\"pane\",\"terminal_id\":\"terminal\",\"tab_id\":\"tab\",\"workspace_id\":\"workspace\",\"agent_session\":{\"value\":\"session\"}}]}}'\n"
-        } else {
-            "#!/bin/sh\nprintf '%s' \"$PPID\" > \"$STOP_TEST_WORKER_PID\"\nexit 1\n"
-        };
-        executable::write_executable(self.0.join("herdr"), script);
+    fn namespace(&self) -> StateNamespace {
+        StateNamespace::for_space(self.endpoint(), "workspace")
     }
 
     fn initialize_relay(&self) {
-        self.set_herdr(true);
         let ns = self.namespace();
         let at = MutationAttribution::new(ActorKind::Plugin, "fixture", SystemClock.now_unix_ms());
         StateStore::open(self.state())
@@ -244,7 +366,21 @@ impl Fixture {
             })
             .unwrap();
         let connection = rusqlite::Connection::open(self.state().join("namedrop.sqlite3")).unwrap();
-        connection.execute_batch("INSERT INTO pane_roles (session_socket_id, worktree_id, role_id, name, description) VALUES ('test-socket','workspace','role-operator','operator','Paneless local operator.'); INSERT INTO pane_addresses (session_socket_id, worktree_id, address_id, role_id, retired, collaboration_disabled, created_at_ms) VALUES ('test-socket','workspace','operator:local','role-operator',0,0,1);").unwrap();
+        let endpoint = self.endpoint();
+        connection
+            .execute(
+                "INSERT INTO pane_roles (session_socket_id, worktree_id, role_id, name, description)
+                 VALUES (?1, 'workspace', 'role-operator', 'operator', 'Paneless local operator.')",
+                [&endpoint],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO pane_addresses (session_socket_id, worktree_id, address_id, role_id, retired, collaboration_disabled, created_at_ms)
+                 VALUES (?1, 'workspace', 'operator:local', 'role-operator', 0, 0, 1)",
+                [&endpoint],
+            )
+            .unwrap();
         self.submit("first");
     }
 
@@ -301,8 +437,9 @@ impl Fixture {
     }
 
     fn stop(&self, identity_key: &str, identity: &str, text: &str) {
-        let worker_pid_file = self.0.join("worker-pid");
-        let _ = fs::remove_file(&worker_pid_file);
+        let _ = fs::remove_file(self.0.join("ready"));
+        let _ = fs::remove_file(self.0.join("finished"));
+        let _rex = StallingRex::start(&self.0);
         let (mut worker_done, worker_lifetime) = UnixStream::pair().unwrap();
         let worker_fd = worker_lifetime.as_raw_fd();
         let payload = format!(
@@ -324,9 +461,7 @@ impl Fixture {
             });
         }
         let mut child = command
-            .env("HERDR_SOCKET_PATH", "test-socket")
-            .env("STOP_TEST_WORKER_PID", &worker_pid_file)
-            .env("HERDR_BIN_PATH", self.0.join("herdr"))
+            .env("NAMEDROP_ENDPOINT", self.endpoint())
             .args(["hook", "stop", "--state-directory"])
             .arg(self.state())
             .stdin(Stdio::piped())
@@ -374,8 +509,8 @@ impl Fixture {
             "unexpected Stop completion bytes"
         );
         assert!(
-            !worker_pid_file.exists(),
-            "a Stop with no claim reached Herdr"
+            !self.0.join("ready").exists(),
+            "a Stop with no claim reached Rex"
         );
     }
 

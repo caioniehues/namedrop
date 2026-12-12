@@ -287,7 +287,7 @@ mod platform {
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "test-support", target_os = "macos"))]
 pub(crate) fn opens(pid: u32, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     #[repr(C)]
@@ -350,7 +350,7 @@ pub(crate) fn opens(pid: u32, path: &Path) -> bool {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "test-support", not(target_os = "macos")))]
 pub(crate) fn opens(pid: u32, path: &Path) -> bool {
     std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
         fds.flatten()

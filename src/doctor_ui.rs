@@ -13,7 +13,6 @@ struct Card {
 pub(crate) fn pages(
     report: &HealthReport,
     notice: &str,
-    offer_tour: bool,
     width: usize,
     height: usize,
 ) -> Vec<Vec<Row>> {
@@ -162,13 +161,10 @@ pub(crate) fn pages(
             keys.push(("a", "ask an agent to help"));
         }
         keys.push(("r", "refresh"));
-        if offer_tour {
-            keys.push(("t", "tour"));
-        }
         keys.push(("esc", "close"));
         keys
     };
-    let reserved = usize::from(height >= 5) * (2 + usize::from(offer_tour));
+    let reserved = usize::from(height >= 5) * 2;
     let mut per_page = height
         .saturating_sub(reserved + chrome::footer_rows(&keys(false), "", width).len())
         .max(1);
@@ -195,14 +191,8 @@ pub(crate) fn pages(
             String::new()
         };
         let footer = chrome::footer_rows(&keys(count > 1), &page, width);
-        while rows.len() + footer.len() + usize::from(offer_tour && height >= 5) < height {
+        while rows.len() + footer.len() < height {
             rows.push(Vec::new());
-        }
-        if offer_tour && height >= 5 {
-            rows.push(chrome::clip(
-                &vec![chrome::dim("Press T for the tour.")],
-                width,
-            ));
         }
         rows.extend(footer);
         rows.truncate(height);
@@ -266,7 +256,7 @@ fn issue_card(issue: &HealthIssue, width: usize) -> Card {
     }
     if let Some(steps) = issue.diagnostic["steps"].as_array() {
         for step in steps.iter().filter_map(serde_json::Value::as_str) {
-            if step.starts_with("codex ") || step.starts_with("namedrop ") {
+            if step.starts_with("namedrop ") {
                 body.extend(command_rows(step, width));
             } else {
                 body.extend(exact_rows(step, width, Style::default()));
@@ -326,7 +316,26 @@ mod tests {
     }
 
     fn issue() -> HealthIssue {
-        serde_json::from_str(include_str!("../tests/fixtures/tui-doctor-issue.json")).unwrap()
+        serde_json::from_value(json!({
+            "code": "ND-SESSION-003",
+            "severity": "blocked",
+            "summary": "Agent integration needs attention.",
+            "explanation": "Mentions to @pi cannot deliver until integration is repaired.",
+            "repair": {
+                "kind": "human_decision",
+                "prompt": "Run Namedrop doctor to inspect the repair.",
+                "operation": null,
+                "input": null,
+                "command": null
+            },
+            "diagnostic": {
+                "steps": [
+                    "namedrop doctor",
+                    "namedrop doctor --json"
+                ]
+            }
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -349,7 +358,7 @@ mod tests {
         issue.explanation = "Repeated  spaces and 日本語 at the exact path. ".repeat(24);
         issue.diagnostic["path"] = json!("/tmp/some exact path");
         report.issues.push(issue.clone());
-        let pages = pages(&report, "", false, 74, 24);
+        let pages = pages(&report, "", 74, 24);
         assert!(pages.len() > 1);
         let text = pages
             .iter()
@@ -391,7 +400,7 @@ mod tests {
             if status != HealthStatus::Healthy {
                 report.issues.push(issue());
             }
-            for rows in pages(&report, "", false, 74, 24) {
+            for rows in pages(&report, "", 74, 24) {
                 assert_eq!(
                     strip_sgr(&chrome::render(&rows, true)),
                     chrome::render(&rows, false)
@@ -406,7 +415,7 @@ mod tests {
         report.issues.push(issue());
         report.issues[0].explanation = "bad\u{1b}[31m\u{202e}  data".to_owned();
         for width in [1, 2, 9, 28, 39, 40, 74] {
-            let pages = pages(&report, "", true, width, 24);
+            let pages = pages(&report, "", width, 24);
             for rows in pages {
                 let plain = chrome::render(&rows, false);
                 assert!(!plain.contains('\u{1b}'));
@@ -426,7 +435,7 @@ mod tests {
         issue.summary = "⚠️ repeated ⚠️ diagnostic".into();
         report.issues.push(issue);
         for width in [40, 50, 60, 72, 100] {
-            let pages = pages(&report, "", false, width, 24);
+            let pages = pages(&report, "", width, 24);
             let text: String = pages
                 .iter()
                 .map(|page| chrome::render(page, false))
@@ -445,7 +454,7 @@ mod tests {
         let mut report = healthy();
         report.issues.push(issue());
         for width in [50, 60, 72, 84, 100] {
-            for rows in pages(&report, "", true, width, 24) {
+            for rows in pages(&report, "", width, 24) {
                 let plain = chrome::render(&rows, false);
                 assert!(plain.contains("a ask an agent to help"), "{plain}");
                 assert!(
@@ -465,7 +474,7 @@ mod tests {
         let mut issue = issue();
         issue.explanation = "copyable diagnostic detail ".repeat(800);
         report.issues.push(issue);
-        let pages = pages(&report, "", true, 68, 24);
+        let pages = pages(&report, "", 68, 24);
         assert!(pages.len() >= 10);
         for (index, rows) in pages.iter().enumerate() {
             let plain = chrome::render(rows, false);
@@ -486,7 +495,7 @@ mod tests {
         issue.severity = HealthSeverity::Info;
         issue.explanation = "abcdefghijklmnopqrst\n".repeat(21_000);
         report.issues.push(issue);
-        let pages = pages(&report, "", false, 20, 24);
+        let pages = pages(&report, "", 20, 24);
         assert!(pages.len() >= 1_000);
         for (index, rows) in pages.iter().enumerate() {
             let plain = chrome::render(rows, false);
@@ -518,7 +527,7 @@ mod tests {
             issue.repair.prompt = value.clone();
             issue.diagnostic["path"] = json!(value);
             report.issues.push(issue);
-            for rows in pages(&report, &value, false, 74, 24) {
+            for rows in pages(&report, &value, 74, 24) {
                 let plain = chrome::render(&rows, false);
                 assert!(!plain.contains(character), "{character:?} reached Doctor");
             }
@@ -552,7 +561,7 @@ mod tests {
         let mut healthy = healthy();
         let mut note = issue();
         note.severity = HealthSeverity::Info;
-        note.summary = "Namedrop's own Claude Code calls run the configured program.".to_owned();
+        note.summary = "Namedrop integration packages are installed.".to_owned();
         note.explanation.clear();
         note.repair.prompt.clear();
         note.diagnostic = json!({});
@@ -563,7 +572,7 @@ mod tests {
         attention.waiting_messages = 3;
         for width in [60, 74, 100] {
             for (name, report) in [("doctor", &healthy), ("doctor-issue", &attention)] {
-                let pages = pages(report, "", false, width, 24);
+                let pages = pages(report, "", width, 24);
                 let suffix = if width == 74 {
                     String::new()
                 } else {

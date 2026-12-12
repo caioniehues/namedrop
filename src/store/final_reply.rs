@@ -26,28 +26,6 @@ impl StateTransaction<'_> {
         }))
     }
 
-    pub(crate) fn attempt_belongs_to(
-        &self,
-        namespace: &StateNamespace,
-        attempt_id: &crate::DeliveryAttemptId,
-        session: &crate::AgentSessionId,
-    ) -> Result<bool, StoreError> {
-        Ok(self
-            .transaction
-            .query_row(
-                "SELECT agent_session_id FROM delivery_attempts
-                 WHERE session_socket_id = ?1 AND worktree_id = ?2 AND attempt_id = ?3",
-                params![
-                    namespace.session_socket_id,
-                    namespace.space_id.as_str(),
-                    attempt_id.as_str()
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .is_some_and(|owner| owner == session.as_str()))
-    }
-
     /// Whether the attempt is still in its own session's delivery inbox.
     pub(crate) fn attempt_outstanding(
         &self,
@@ -222,9 +200,7 @@ impl StateTransaction<'_> {
                 )?
                 .filter_map(|row| match row {
                     Ok((message, address, grammar, is_reply)) => {
-                        crate::dashboard::snapshot::MessageKind::of(&grammar, is_reply)
-                            .opens_request()
-                            .then_some(Ok((message, address)))
+                        opens_request(&grammar, is_reply).then_some(Ok((message, address)))
                     }
                     Err(error) => Some(Err(error)),
                 })
@@ -233,14 +209,27 @@ impl StateTransaction<'_> {
         if unanswered.is_empty() {
             return Ok(Vec::new());
         }
-        let person = self.operator_projection_addresses(namespace)?;
         let mut requests: Vec<crate::MessageId> = Vec::new();
         for (message, address) in unanswered {
             let message = crate::MessageId::new(message);
-            if !person.contains(&address) && !requests.contains(&message) {
+            if address != "operator:local" && !requests.contains(&message) {
                 requests.push(message);
             }
         }
         Ok(requests)
+    }
+}
+
+fn opens_request(grammar_version: &str, is_reply: bool) -> bool {
+    match grammar_version {
+        "delegated/v1" | "mention-hook/v1" => true,
+        "result-set/v1"
+        | "coordination-report/v1"
+        | "coordination-nudge/v1"
+        | "terminal-result/v1"
+        | "final-message/v1"
+        | "terminal-relay/v1"
+        | "reminder/v1" => false,
+        _ => !is_reply,
     }
 }

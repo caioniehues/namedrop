@@ -41,7 +41,7 @@ pub struct DiscoveredPane {
     /// `None` exactly when the pane is a free terminal.
     pub agent: Option<AgentIdentity>,
     pub agent_status: Option<AgentState>,
-    /// The label Herdr currently shows for this pane while it is idle.
+    /// The label Rex currently shows for this pane while it is idle.
     pub idle_state_label: Option<String>,
 }
 
@@ -52,9 +52,8 @@ impl DiscoveredPane {
             .and_then(|agent| resolve_session(&agent.session))
     }
 
-    /// Whether the multiplexer names the agent running here, as Herdr's
-    /// agent word did. A pane that reports only a session is still an agent
-    /// pane, but it names no agent.
+    /// Whether the multiplexer names the agent running here. A pane that
+    /// reports only a session is still an agent pane, but it names no agent.
     pub fn reports_kind(&self) -> bool {
         self.agent
             .as_ref()
@@ -199,11 +198,11 @@ where
     C: Clock,
     I: IdGenerator,
 {
-    execute_with_tour(operation, input, runtime, ActivationTour::Automatic)
+    execute_operation(operation, input, runtime)
         .map_err(|error| runtime.mux.endpoint().kind.authored_error(error))
 }
 
-/// The naming layer is already open, so its confirmed activation opens no tour.
+/// Activates Namedrop from the naming screen.
 pub fn activate_from_naming_screen<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
 ) -> Result<Value, String>
@@ -212,38 +211,19 @@ where
     C: Clock,
     I: IdGenerator,
 {
-    match runtime.mux.endpoint().kind {
-        crate::mux::MuxKind::Herdr => {
-            return Err("Activation from the naming screen requires Rex".into());
-        }
-        crate::mux::MuxKind::Rex => {}
-        crate::mux::MuxKind::Hc => {}
-    }
-    execute_with_tour(
-        "activate",
-        json!({"confirmed": true}),
-        runtime,
-        ActivationTour::NamingScreen,
-    )
+    execute_operation("activate", json!({"confirmed": true}), runtime)
 }
 
-enum ActivationTour {
-    Automatic,
-    NamingScreen,
-}
-
-fn execute_with_tour<M, C, I>(
+fn execute_operation<M, C, I>(
     operation: &str,
     input: Value,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    activation_tour: ActivationTour,
 ) -> Result<Value, String>
 where
     M: crate::mux::Mux,
     C: Clock,
     I: IdGenerator,
 {
-    let writer = crate::installed_runtime::Writer::for_operation(operation);
     let discovered = match runtime.workspace_id {
         Some(workspace_id) => discover_reminder_workspace(
             runtime.state_directory,
@@ -252,12 +232,6 @@ where
         )?,
         None => discover_worktree(runtime.mux, runtime.cwd)?,
     };
-    if discovered.worktree_attached && matches!(operation, "activate" | "name") {
-        crate::install::codex_sandbox::check_worktree(
-            runtime.state_directory,
-            Path::new(discovered.worktree_id.as_str()),
-        )?;
-    }
     let namespace = discovered.namespace(runtime.session_socket_id);
     let (actor_kind, actor_id) = if operation.starts_with("event.") || operation == "reconcile" {
         (ActorKind::Plugin, multiplexer_word(runtime))
@@ -278,18 +252,9 @@ where
                 .to_owned();
             validate_alias(&alias)?;
             let persona = input.persona.as_deref().map(normalize_persona);
-            let pane_id = runtime.current_pane_id.ok_or_else(|| {
-                runtime
-                    .mux
-                    .endpoint()
-                    .kind
-                    .text(
-                        "name must run from the Herdr pane being named",
-                        "name must run from the Rex pane being named",
-                        "name must run from the Herdr app pane being named",
-                    )
-                    .to_owned()
-            })?;
+            let pane_id = runtime
+                .current_pane_id
+                .ok_or_else(|| "name must run from the Rex pane being named".to_owned())?;
             let pane = discovered
                 .panes
                 .iter()
@@ -314,7 +279,7 @@ where
             if pane_type == crate::PaneType::Agent && pane.reports_kind() && agent_runtime.is_none()
             {
                 return Err(
-                    "the current pane must contain a recognized Codex or Claude session".to_owned(),
+                    "the current pane must contain a recognized pi or agy session".to_owned(),
                 );
             }
             let registration_required = pane_type == crate::PaneType::Agent;
@@ -323,27 +288,8 @@ where
                 .transaction(|transaction| transaction.worktree_state(&namespace))
                 .map_err(|error| error.to_string())?
                 .is_some_and(|state| state.activated && !state.deactivated);
-            let lease = crate::installed_runtime::package_guard(
-                runtime.home_directory,
-                runtime.state_directory,
-                writer,
-            )?;
-            let sandbox_current = lease.writable()?;
             let address_id = store
                 .transaction(|transaction| {
-                    if sandbox_current
-                        && let Some(home) = runtime.home_directory
-                        && !transaction
-                            .worktree_state(&namespace)?
-                            .is_some_and(|state| state.activated && !state.deactivated)
-                    {
-                        crate::install::codex_sandbox::activate(
-                            &lease,
-                            &runtime.agent_config.codex(home),
-                            runtime.state_directory,
-                        )
-                        .map_err(StoreError::invalid_input)?;
-                    }
                     transaction.activate_worktree(&namespace, &attribution)?;
                     if let Some(binding) = transaction
                         .active_pane_bindings(&namespace)?
@@ -431,7 +377,6 @@ where
                     Ok(address_id)
                 })
                 .map_err(|error| error.to_string())?;
-            drop(lease);
             let reconciliation = reconcile_worktree(
                 &mut store,
                 &namespace,
@@ -439,16 +384,8 @@ where
                 runtime,
                 &attribution,
                 false,
-                writer,
             )?;
-            let served =
-                crate::codex_app_server::served_codex_panes(runtime, std::slice::from_ref(pane));
-            publish_pane_address_metadata(
-                runtime,
-                pane_id,
-                &alias,
-                PaneLabel::for_pane(pane, served.as_ref()),
-            )?;
+            publish_pane_address_metadata(runtime, pane_id, &alias, PaneLabel::for_pane(pane))?;
             let addresses = store
                 .transaction(|transaction| transaction.list_pane_addresses(&namespace))
                 .map_err(|error| error.to_string())?;
@@ -491,8 +428,7 @@ where
                 "type_override": "name <alias> --type terminal|agent",
                 "pane_id": pane_id,
                 "agent_session_id": agent_session_id,
-                "native_session_setup": agent_runtime.filter(|_| agent_session_id.is_none() && served.is_none()).map(|agent| crate::install::native_session_setup(agent, runtime.mux.endpoint().kind)),
-                "codex_app_server": served.as_ref().map(|served| served.advice(runtime.mux.endpoint().kind)),
+                "native_session_setup": agent_runtime.filter(|_| agent_session_id.is_none()).map(crate::install::native_session_setup),
                 "runtime": agent_runtime,
                 "activated": true,
                 "activation_was_needed": !was_activated,
@@ -518,47 +454,17 @@ where
                     runtime.mux.endpoint().kind,
                 );
                 return Err(format!(
-                    "activation requires confirmation: {}={}, state_directory={}, shared_agent_integration_packages={{{}}} created or refreshed on activation and shared by every {} on this machine, agent_integration_hook_activation={}, safe_defaults={{settled_delay_ms:500, ordinary_panes_auto_registered:false, routing_scope:space}}",
-                    runtime
-                        .mux
-                        .endpoint()
-                        .kind
-                        .text("Space", "Rex session", "Herdr app space"),
+                    "activation requires confirmation: Rex session={}, state_directory={}, shared_agent_integration_packages={{{}}} created or refreshed on activation and shared by every Rex session on this machine, agent_integration_hook_activation={}, safe_defaults={{settled_delay_ms:500, ordinary_panes_auto_registered:false, routing_scope:space}}",
                     discovered.workspace_id,
                     runtime.state_directory.display(),
                     crate::disclosed_user_package_targets(
                         runtime.home_directory,
                         runtime.agent_config
                     ),
-                    runtime
-                        .mux
-                        .endpoint()
-                        .kind
-                        .text("space", "Rex session", "Herdr app space"),
                     hook_activation
                 ));
             }
-            let handoff = if match runtime.mux.endpoint().kind {
-                crate::mux::MuxKind::Herdr => true,
-                crate::mux::MuxKind::Rex => false,
-                crate::mux::MuxKind::Hc => false,
-            } {
-                crate::rex_ui::handoff(
-                    runtime.home_directory,
-                    runtime.state_directory,
-                    runtime.agent_config,
-                )?
-            } else {
-                Vec::new()
-            };
-            let lease = crate::installed_runtime::package_guard(
-                runtime.home_directory,
-                runtime.state_directory,
-                writer,
-            )?;
-            let sandbox_current = lease.writable()?;
             let shell_command = crate::install::install_shell_command(
-                &lease,
                 runtime
                     .home_directory
                     .ok_or("no HOME is available for shell command installation")?,
@@ -567,23 +473,10 @@ where
             )?;
             store
                 .transaction(|transaction| {
-                    if sandbox_current {
-                        crate::install::codex_sandbox::activate(
-                            &lease,
-                            &runtime
-                                .agent_config
-                                .codex(runtime.home_directory.ok_or_else(|| {
-                                    StoreError::invalid_input("no HOME is available")
-                                })?),
-                            runtime.state_directory,
-                        )
-                        .map_err(StoreError::invalid_input)?;
-                    }
                     transaction.activate_worktree(&namespace, &attribution)?;
                     Ok(())
                 })
                 .map_err(|error| error.to_string())?;
-            drop(lease);
             let reconciliation = reconcile_worktree(
                 &mut store,
                 &namespace,
@@ -591,18 +484,9 @@ where
                 runtime,
                 &attribution,
                 false,
-                writer,
             )?;
             let shortcuts =
-                crate::shortcuts::activate_shortcuts(runtime.home_directory, runtime.mux);
-            // After the shortcuts, so the tour's reopen shortcut already works
-            // when the popup mentions it. It reports instead of failing.
-            let tour = match activation_tour {
-                ActivationTour::Automatic => {
-                    crate::tour::show_for_first_agent(runtime, &discovered, None)
-                }
-                ActivationTour::NamingScreen => json!({"shown": false, "reason": "naming_screen"}),
-            };
+                crate::rex_ui::shortcuts(runtime.home_directory, runtime.mux.endpoint());
             let mut report = json!({
                 "space_id": discovered.workspace_id,
                 "worktree_id": discovered.worktree_attached.then_some(discovered.worktree_id),
@@ -610,23 +494,14 @@ where
                 "shortcuts": shortcuts,
                 "activated": true,
                 "shell_command": shell_command,
-                "codex_sandbox": {"writable_root": crate::install::codex_sandbox::root(runtime.state_directory)?, "guidance": "Start a new Codex session to load the deferred-commands spool writable root. Explicit permission profiles require their own spool-directory grant."},
                 "integration_packages": reconciliation.installation.report(runtime.home_directory, runtime.state_directory, runtime.agent_config),
                 "settled_delay_ms": 500,
                 "agent_integration_hook_activation":
                     reconciliation.installation.hook_activation(runtime.home_directory, runtime.agent_config, runtime.mux.endpoint().kind),
                 "reconciliation_epoch": reconciliation.epoch,
                 "drain": reconciliation.drain,
-                "tour": tour
+                "host": "rex",
             });
-            match runtime.mux.endpoint().kind {
-                crate::mux::MuxKind::Herdr => {}
-                crate::mux::MuxKind::Rex => report["host"] = json!("rex"),
-                crate::mux::MuxKind::Hc => report["host"] = json!("hc"),
-            }
-            if !handoff.is_empty() {
-                report["handoff"] = json!(handoff);
-            }
             if let Some(error) = reconciliation.installation.module_error() {
                 report["rex_module"] = json!({"written": false, "error": error, "repair": "Fix what the error names, then run Activate Namedrop again."});
             }
@@ -640,35 +515,9 @@ where
                 })
                 .map_err(|error| error.to_string())?;
             let _ = reconcile_managed_tab_labels(&mut store, &namespace, &discovered, runtime);
-            // A lease that cannot be taken fails each removal, which the
-            // report names, and the space stays deactivated.
-            let lease = crate::installed_runtime::package_guard(
-                runtime.home_directory,
-                runtime.state_directory,
-                writer,
-            );
-            let (permission_removal, sandbox_removal, subagent_removal) = match &lease {
-                Ok(lease) => (
-                    crate::install::remove_claude_permissions(
-                        lease,
-                        runtime.home_directory,
-                        runtime.state_directory,
-                    ),
-                    crate::install::codex_sandbox::remove(lease, runtime.state_directory),
-                    crate::install::remove_subagent_hooks(
-                        lease,
-                        runtime.state_directory,
-                        runtime.home_directory,
-                    ),
-                ),
-                Err(error) => (Err(error.clone()), Err(error.clone()), Err(error.clone())),
-            };
             Ok(json!({
                 "space_id": discovered.workspace_id,
                 "worktree_id": discovered.worktree_attached.then_some(discovered.worktree_id),
-                "codex_sandbox": {"removed_entries": sandbox_removal.as_ref().ok(), "error": sandbox_removal.err()},
-                "subagent_hooks": {"removed_entries": subagent_removal.as_ref().ok(), "error": subagent_removal.err()},
-                "claude_permissions": {"removed": permission_removal.as_ref().is_ok_and(|count| *count > 0), "removed_entries": permission_removal.as_ref().ok(), "error": permission_removal.err()},
                 "deactivated": true,
                 "state_preserved": true
             }))
@@ -711,18 +560,7 @@ where
                 .pane_id
                 .clone()
                 .or_else(|| runtime.current_pane_id.map(str::to_owned))
-                .ok_or_else(|| {
-                    runtime
-                        .mux
-                        .endpoint()
-                        .kind
-                        .text(
-                            "pane_id is required outside a Herdr pane action",
-                            "pane_id is required outside a Rex pane action",
-                            "pane_id is required outside a Herdr app pane action",
-                        )
-                        .to_owned()
-                })?;
+                .ok_or_else(|| "pane_id is required outside a Rex pane action".to_owned())?;
             let pane = discovered
                 .panes
                 .iter()
@@ -769,7 +607,7 @@ where
                     Ok(enrich_record(record, &discovered.panes))
                 })
                 .map_err(|error| error.to_string())?;
-            onboard_settled_integrations(runtime, &discovered, writer)?;
+            onboard_settled_integrations(runtime, &discovered)?;
             serde_json::to_value(record).map_err(|error| error.to_string())
         }
         "address.list" => {
@@ -822,7 +660,7 @@ where
                     )
                 },
             )?;
-            onboard_settled_integrations(runtime, &discovered, writer)?;
+            onboard_settled_integrations(runtime, &discovered)?;
             let _ = reconcile_managed_tab_labels(&mut store, &namespace, &discovered, runtime);
             Ok(record)
         }
@@ -927,7 +765,6 @@ where
                 runtime,
                 &attribution,
                 true,
-                writer,
             )?;
             Ok(json!({
                 "space_id": discovered.workspace_id,
@@ -937,7 +774,7 @@ where
             }))
         }
         "event.pane-lifecycle" | "event.agent-status-changed" => {
-            let event = crate::mux::herdr::decode_operation_input(operation, input)?;
+            let event = decode_event_input(operation, input)?;
             handle_event(&mut store, &attribution, runtime, &event).map_err(String::from)
         }
         _ => Err(format!("{operation} is not a lifecycle operation")),
@@ -945,7 +782,7 @@ where
 }
 
 /// The word Namedrop records as the actor of the changes a multiplexer's
-/// events make: "herdr" or "rex", by the runtime's endpoint.
+/// events make ("rex").
 fn multiplexer_word<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> &'static str {
     crate::mux::Endpoint::parse(runtime.session_socket_id)
         .kind
@@ -1032,11 +869,8 @@ where
         MuxEvent::PaneClosed(pane) => pane_closed(store, attribution, runtime, pane),
         MuxEvent::TabClosed { space, tab } => tab_closed(store, attribution, runtime, space, tab),
         MuxEvent::PaneMoved { from, to } => pane_moved(store, attribution, runtime, from, to),
-        MuxEvent::AgentDetected(pane) => {
-            agent_status_changed(store, attribution, runtime, pane, true)
-        }
-        MuxEvent::AgentStatusChanged(pane) => {
-            agent_status_changed(store, attribution, runtime, pane, false)
+        MuxEvent::AgentDetected(pane) | MuxEvent::AgentStatusChanged(pane) => {
+            agent_status_changed(store, attribution, runtime, pane)
         }
         MuxEvent::Resync(space) => resync(store, attribution, runtime, space),
         MuxEvent::SpaceClosed(space) => space_closed(store, attribution, runtime, space),
@@ -1077,7 +911,6 @@ where
         &event_runtime,
         attribution,
         false,
-        crate::installed_runtime::Writer::Refresh,
     )
     .map_err(EventError::Retry)?;
     Ok(json!({
@@ -1391,7 +1224,6 @@ fn agent_status_changed<M, C, I>(
     attribution: &MutationAttribution,
     runtime: &LifecycleRuntime<'_, M, C, I>,
     pane: &PaneSlot,
-    detected: bool,
 ) -> Result<Value, EventError>
 where
     M: crate::mux::Mux,
@@ -1444,22 +1276,12 @@ where
         workspace_id: Some(workspace_id),
         ..*runtime
     };
-    onboard_settled_integrations(
-        &event_runtime,
-        &event_worktree,
-        crate::installed_runtime::Writer::Refresh,
-    )
-    .map_err(EventError::Retry)?;
-    // Only a detection means an agent newly appeared; status changes
-    // arrive constantly and must never open a popup.
-    let tour = detected
-        .then(|| crate::tour::show_for_first_agent(&event_runtime, &event_worktree, Some(pane_id)));
+    onboard_settled_integrations(&event_runtime, &event_worktree).map_err(EventError::Retry)?;
     let drain = crate::drain_mailboxes(&event_runtime).map_err(EventError::Retry)?;
     Ok(json!({
         "type": "pane_agent_status_changed",
         "handled": true,
-        "drain": drain,
-        "tour": tour
+        "drain": drain
     }))
 }
 
@@ -1467,25 +1289,16 @@ where
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PaneLabel {
     Ready,
-    /// Herdr sees a native agent but has not reported its session. A fresh
-    /// Codex can show its composer before running SessionStart, so the human
+    /// Rex sees a native agent but has not bound its session yet, so the human
     /// must submit a first prompt before the pane can register.
     AwaitingSession,
-    /// Codex's shared app-server serves this pane, so a prompt cannot connect
-    /// it; Doctor explains the fix.
-    SharedAppServer,
 }
 
 impl PaneLabel {
-    pub(crate) const HINTS: [Self; 2] = [Self::AwaitingSession, Self::SharedAppServer];
+    pub(crate) const HINTS: [Self; 1] = [Self::AwaitingSession];
 
-    pub(crate) fn for_pane(
-        pane: &DiscoveredPane,
-        served: Option<&crate::codex_app_server::ServedPanes>,
-    ) -> Self {
-        if served.is_some_and(|served| served.serves(&pane.pane_id)) {
-            Self::SharedAppServer
-        } else if pane.agent.is_some() && pane.agent_session_id().is_none() {
+    pub(crate) fn for_pane(pane: &DiscoveredPane) -> Self {
+        if pane.agent.is_some() && pane.agent_session_id().is_none() {
             Self::AwaitingSession
         } else {
             Self::Ready
@@ -1496,7 +1309,6 @@ impl PaneLabel {
         match self {
             Self::Ready => None,
             Self::AwaitingSession => Some(format!("@{alias}: send a prompt to connect")),
-            Self::SharedAppServer => Some(format!("@{alias}: see namedrop doctor")),
         }
     }
 
@@ -1592,7 +1404,6 @@ fn reconcile_worktree<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
     attribution: &MutationAttribution,
     after_restart: bool,
-    writer: crate::installed_runtime::Writer,
 ) -> Result<WorktreeReconciliation, String>
 where
     M: crate::mux::Mux,
@@ -1633,7 +1444,7 @@ where
     let epoch = store
         .transaction(|transaction| transaction.complete_reconciliation(namespace))
         .map_err(|error| error.to_string())?;
-    let installation = onboard_settled_integrations(runtime, discovered, writer)?;
+    let installation = onboard_settled_integrations(runtime, discovered)?;
     let drain = crate::drain_mailboxes(runtime)?;
     Ok(WorktreeReconciliation {
         epoch,
@@ -1648,7 +1459,7 @@ fn apply_managed_tab_label(
     tab_id: &str,
     address_id: &PaneAddressId,
     desired_label: &str,
-    herdr: &impl MuxAct,
+    mux: &impl MuxAct,
 ) -> Value {
     let warning = || {
         json!({
@@ -1656,7 +1467,7 @@ fn apply_managed_tab_label(
             "message": "Pane named, but its tab label could not be updated.",
         })
     };
-    let Some(current_label) = current_tab_label(herdr, tab_id) else {
+    let Some(current_label) = current_tab_label(mux, tab_id) else {
         return warning();
     };
     let intent = store.transaction(|transaction| {
@@ -1689,7 +1500,7 @@ fn apply_managed_tab_label(
         Ok(false) => json!({"status": "applied"}),
         Err(_) => warning(),
         Ok(true) => {
-            if rename_tab(herdr, tab_id, desired_label).is_err() {
+            if rename_tab(mux, tab_id, desired_label).is_err() {
                 return warning();
             }
             let finalized = store.transaction(|transaction| {
@@ -2106,7 +1917,7 @@ pub fn discover_worktree(
 pub(crate) struct ListedWorkspace {
     pub id: String,
     pub label: String,
-    /// The repository a workspace's checkout belongs to, when Herdr stamped one.
+    /// The repository a workspace's checkout belongs to, when stamped.
     pub repo: Option<String>,
 }
 
@@ -2187,8 +1998,8 @@ fn survey_space(
 }
 
 /// Asks the multiplexer which pane runs `agent_session_id` and returns its
-/// (space ID, pane ID). For agents whose command environment lost the Herdr
-/// pane variables. Only an exact, unique match counts, so it never guesses.
+/// (space ID, pane ID). For agents whose command environment lost the pane
+/// variables. Only an exact, unique match counts, so it never guesses.
 pub fn locate_agent_session_pane(
     mux: &impl MuxRead,
     agent_session_id: &str,
@@ -2220,20 +2031,8 @@ pub fn pane_workspace(mux: &impl MuxRead, pane_id: &str) -> Result<String, Strin
         .find(|pane| pane.id.as_str() == pane_id)
         .map(|pane| pane.space.as_str().to_owned())
         .ok_or_else(|| {
-            format!(
-                "Herdr has no pane {pane_id}, so its space is unknown. Pass \
-                 --herdr-workspace <space-id>."
-            )
+            format!("Rex has no pane {pane_id}, so its space is unknown. Pass --space <space-id>.")
         })
-}
-
-pub(crate) fn herdr_error_code(error: &str) -> Option<String> {
-    serde_json::from_str::<Value>(error).ok().and_then(|value| {
-        value
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    })
 }
 
 /// The one space a `Depth::Panes` survey of one space or checkout returns.
@@ -2349,22 +2148,13 @@ pub(crate) fn terminal_safe_text(value: &str) -> String {
 /// nothing: it can leave out a live block, and a block bound after the
 /// survey was taken is missing from it too. So a block whose lookup gives
 /// any other answer, a timeout included, is not named, and its binding
-/// waits for the next survey. A block of another host must not answer
-/// `not_found` while that host is away, which the relay's step must keep
-/// true. Herdr reuses pane IDs, so none of its panes is named.
+/// waits for the next survey.
 fn closed_rex_blocks(
     store: &mut StateStore,
     namespace: &StateNamespace,
     panes: &[DiscoveredPane],
     mux: &(impl MuxRead + ?Sized),
 ) -> Result<Vec<String>, StoreError> {
-    if match crate::mux::Endpoint::parse(&namespace.session_socket_id).kind {
-        crate::mux::MuxKind::Herdr => true,
-        crate::mux::MuxKind::Rex => false,
-        crate::mux::MuxKind::Hc => true,
-    } {
-        return Ok(Vec::new());
-    }
     let bindings = store.transaction(|transaction| transaction.active_pane_bindings(namespace))?;
     Ok(bindings
         .into_iter()
@@ -2380,8 +2170,7 @@ fn closed_rex_blocks(
 }
 
 /// Refreshes each binding of `namespace` from `panes`, a survey of it. A
-/// bound pane the survey leaves out is unbound, except in a Rex space,
-/// where its name is retired, as its close would retire it, once `closed`
+/// bound pane the survey leaves out has its name retired once `closed`
 /// names its block, and is otherwise left for the next survey.
 pub fn reconcile_discovered_panes(
     transaction: &mut StateTransaction<'_>,
@@ -2391,15 +2180,10 @@ pub fn reconcile_discovered_panes(
     ids: &impl IdGenerator,
     attribution: &MutationAttribution,
 ) -> Result<(), StoreError> {
-    let rex = match crate::mux::Endpoint::parse(&namespace.session_socket_id).kind {
-        crate::mux::MuxKind::Herdr => false,
-        crate::mux::MuxKind::Rex => true,
-        crate::mux::MuxKind::Hc => false,
-    };
     for binding in transaction.active_pane_bindings(namespace)? {
         let mut matches = panes.iter().filter(|pane| pane.pane_id == binding.pane_id);
         let first = matches.next();
-        if first.is_none() && rex {
+        if first.is_none() {
             if closed.contains(&binding.pane_id) {
                 transaction.cancel_and_remove_pane_address(
                     namespace,
@@ -2407,10 +2191,6 @@ pub fn reconcile_discovered_panes(
                     attribution,
                 )?;
             }
-            continue;
-        }
-        if first.is_none() {
-            transaction.unbind_pane(namespace, &binding.address_id, attribution)?;
             continue;
         }
         if matches.next().is_some() {
@@ -2594,6 +2374,115 @@ fn reconcile_compacted_pane_bindings(
         claimed_panes.insert(replacement.pane_id.clone());
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct EventPaneInfo {
+    pane_id: String,
+    workspace_id: String,
+    tab_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum PaneLifecycleEventInput {
+    #[serde(rename = "pane_created")]
+    Created { pane: EventPaneInfo },
+    #[serde(rename = "pane_closed")]
+    Closed {
+        pane_id: String,
+        workspace_id: String,
+    },
+    #[serde(rename = "pane_exited")]
+    Exited {
+        pane_id: String,
+        workspace_id: String,
+    },
+    #[serde(rename = "tab_closed")]
+    TabClosed {
+        tab_id: String,
+        workspace_id: String,
+    },
+    #[serde(rename = "pane_moved")]
+    Moved {
+        previous_pane_id: String,
+        previous_workspace_id: String,
+        previous_tab_id: String,
+        pane: EventPaneInfo,
+    },
+}
+
+#[derive(Deserialize)]
+enum AgentStatusEventKind {
+    #[serde(rename = "pane_agent_status_changed")]
+    Changed,
+    #[serde(rename = "pane_agent_detected")]
+    Detected,
+}
+
+#[derive(Deserialize)]
+struct AgentStatusEventInput {
+    #[serde(rename = "type")]
+    event_type: AgentStatusEventKind,
+    pane_id: String,
+    workspace_id: String,
+}
+
+fn decode_event_input(operation: &str, input: Value) -> Result<MuxEvent, String> {
+    let slot = |space: String, pane: String, tab: Option<String>| PaneSlot {
+        space: crate::SpaceId::new(space),
+        pane: PaneId::new(pane),
+        tab: tab.map(TabId::new),
+    };
+    match operation {
+        "event.pane-lifecycle" => Ok(
+            match serde_json::from_value::<PaneLifecycleEventInput>(input)
+                .map_err(crate::input_schema_error)?
+            {
+                PaneLifecycleEventInput::Created { pane } => {
+                    MuxEvent::PaneAppeared(slot(pane.workspace_id, pane.pane_id, Some(pane.tab_id)))
+                }
+                PaneLifecycleEventInput::Closed {
+                    pane_id,
+                    workspace_id,
+                }
+                | PaneLifecycleEventInput::Exited {
+                    pane_id,
+                    workspace_id,
+                } => MuxEvent::PaneClosed(slot(workspace_id, pane_id, None)),
+                PaneLifecycleEventInput::TabClosed {
+                    tab_id,
+                    workspace_id,
+                } => MuxEvent::TabClosed {
+                    space: crate::SpaceId::new(workspace_id),
+                    tab: TabId::new(tab_id),
+                },
+                PaneLifecycleEventInput::Moved {
+                    previous_pane_id,
+                    previous_workspace_id,
+                    previous_tab_id,
+                    pane,
+                } => MuxEvent::PaneMoved {
+                    from: slot(
+                        previous_workspace_id,
+                        previous_pane_id,
+                        Some(previous_tab_id),
+                    ),
+                    to: slot(pane.workspace_id, pane.pane_id, Some(pane.tab_id)),
+                },
+            },
+        ),
+        "event.agent-status-changed" => {
+            let event: AgentStatusEventInput =
+                serde_json::from_value(input).map_err(crate::input_schema_error)?;
+            let pane = slot(event.workspace_id, event.pane_id, None);
+            Ok(match event.event_type {
+                AgentStatusEventKind::Changed => MuxEvent::AgentStatusChanged(pane),
+                AgentStatusEventKind::Detected => MuxEvent::AgentDetected(pane),
+            })
+        }
+        other => Err(format!("{other} is not a lifecycle event operation")),
+    }
 }
 
 #[cfg(test)]

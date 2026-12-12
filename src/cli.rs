@@ -44,28 +44,17 @@ pub enum ResultFormat {
     Full,
 }
 
-/// Explicit transport context for permission-matchable direct invocations.
-/// Each flag has a neutral spelling and its Herdr one, and an omitted value
-/// comes from the environment (`crate::locator`).
+/// Explicit transport context for direct invocations. An omitted value comes
+/// from the environment (`crate::locator`).
 #[derive(Clone, Debug, Default, Args)]
 pub struct RuntimeOptions {
     #[arg(long, value_name = "PATH")]
     pub plugin_state: Option<PathBuf>,
-    #[arg(
-        long,
-        visible_alias = "herdr-socket",
-        global = true,
-        value_name = "ENDPOINT"
-    )]
+    #[arg(long, global = true, value_name = "ENDPOINT")]
     pub endpoint: Option<String>,
-    #[arg(
-        long,
-        visible_alias = "herdr-workspace",
-        global = true,
-        value_name = "SPACE"
-    )]
+    #[arg(long, global = true, value_name = "SPACE")]
     pub space: Option<String>,
-    #[arg(long, visible_alias = "herdr-pane", global = true, value_name = "PANE")]
+    #[arg(long, global = true, value_name = "PANE")]
     pub pane: Option<String>,
 }
 
@@ -81,188 +70,13 @@ impl RuntimeOptions {
     }
 }
 
-/// Host wording for help that names Herdr, its popups or plugin. Clap drops
-/// a doc comment's final period, so none of the three columns has one.
-const HOST_HELP: [(&str, &str, &str); 14] = [
-    (
-        "Name and @mention AI agents and terminal panes to collaborate inside Herdr",
-        "Name and @mention AI agents and terminal panes to collaborate inside Rex",
-        "Name and @mention AI agents and terminal panes to collaborate inside Herdr app",
-    ),
-    (
-        "Activate Namedrop for this Herdr space after confirmation",
-        "Activate Namedrop for this Rex session after confirmation",
-        "Activate Namedrop for this Herdr app space after confirmation",
-    ),
-    (
-        "Deactivate Namedrop for this Herdr space while preserving its data",
-        "Deactivate Namedrop for this Rex session while preserving its data",
-        "Deactivate Namedrop for this Herdr app space while preserving its data",
-    ),
-    (
-        "Create and manage agent names in this Herdr space",
-        "Create and manage agent names in this Rex session",
-        "Create and manage agent names in this Herdr app space",
-    ),
-    (
-        "Pause or resume all collaboration in this Herdr space",
-        "Pause or resume all collaboration in this Rex session",
-        "Pause or resume all collaboration in this Herdr app space",
-    ),
-    (
-        "Bind a name to a live Herdr pane",
-        "Bind a name to a live Rex pane",
-        "Bind a name to a live Herdr app pane",
-    ),
-    (
-        "Open a naming, name-management, Doctor, agent status, or tour popup",
-        "Open a naming, name-management, Doctor, agent status, or tour screen",
-        "Open a naming, name-management, Doctor, agent status, or tour screen",
-    ),
-    (
-        "Recover after a plugin restart; ambiguous in-flight delivery attempts are held",
-        "Recover after a restart; ambiguous in-flight delivery attempts are held",
-        "Recover after a restart; ambiguous in-flight delivery attempts are held",
-    ),
-    (
-        "Plugin-owned state directory for this installed hook",
-        "Namedrop's state directory for this installed hook",
-        "Namedrop's state directory for this installed hook",
-    ),
-    (
-        "Permanently purge this space's Namedrop data after confirmation",
-        "Permanently purge this Rex session's Namedrop data after confirmation",
-        "Permanently purge this Herdr app space's Namedrop data after confirmation",
-    ),
-    (
-        "Open Channels for this workspace in your browser",
-        "Open Channels for this Rex session in your browser",
-        "Open Channels for this Herdr app space in your browser",
-    ),
-    (
-        "List this space's names and live agents",
-        "List this Rex session's names and live agents",
-        "List this Herdr app space's names and live agents",
-    ),
-    (
-        "Let agents in other workspaces run commands in a named terminal",
-        "Let agents in other Rex sessions run commands in a named terminal",
-        "Let agents in other Herdr app spaces run commands in a named terminal",
-    ),
-    (
-        "Take back commands from other workspaces for a named terminal",
-        "Take back commands from other Rex sessions for a named terminal",
-        "Take back commands from other Herdr app spaces for a named terminal",
-    ),
-];
-
-/// Plugin-only commands hidden outside Herdr, with help for each host.
-const HOST_HIDDEN: [(&str, &str, &str); 2] = [
-    (
-        "Handle one Herdr lifecycle event",
-        "Handle one lifecycle event; Rex sends none",
-        "Handle one lifecycle event; Herdr app sends none",
-    ),
-    (
-        "Add Namedrop's popup shortcuts without replacing any existing binding",
-        "Unused on Rex, whose shortcuts come from namedrop.lua",
-        "Herdr app shortcuts come from namedrop hc install",
-    ),
-];
-
 impl Cli {
-    pub fn command_for(kind: crate::mux::MuxKind) -> clap::Command {
-        fn host_words(command: clap::Command, kind: crate::mux::MuxKind) -> clap::Command {
-            let about = command.get_about().map(|text| text.to_string());
-            let command = match HOST_HELP
-                .iter()
-                .find(|(herdr, _, _)| about.as_deref() == Some(*herdr))
-            {
-                Some((herdr, rex, hc)) => command.about(kind.text(herdr, rex, hc)),
-                None => command,
-            };
-            let command = match HOST_HIDDEN
-                .iter()
-                .find(|(herdr, _, _)| about.as_deref() == Some(*herdr))
-            {
-                Some((herdr, rex, hc)) => command.about(kind.text(herdr, rex, hc)).hide(true),
-                None => command,
-            };
-            command
-                .mut_args(|arg| {
-                    let help = arg.get_help().map(|text| text.to_string());
-                    let arg = match HOST_HELP
-                        .iter()
-                        .find(|(herdr, _, _)| help.as_deref() == Some(*herdr))
-                    {
-                        Some((herdr, rex, hc)) => arg.help(kind.text(herdr, rex, hc)),
-                        None => arg,
-                    };
-                    match arg.get_id().as_str() {
-                        "endpoint" => arg.visible_alias(None).alias("herdr-socket"),
-                        "space" => arg.visible_alias(None).alias("herdr-workspace"),
-                        "pane" => arg.visible_alias(None).alias("herdr-pane"),
-                        _ => arg,
-                    }
-                })
-                .mut_subcommands(|command| host_words(command, kind))
-        }
-        let command = Self::command();
-        match kind {
-            crate::mux::MuxKind::Herdr => command,
-            crate::mux::MuxKind::Rex | crate::mux::MuxKind::Hc => host_words(command, kind),
-        }
+    pub fn command_for(_kind: crate::mux::MuxKind) -> clap::Command {
+        Self::command()
     }
 
-    pub fn try_parse_at(inherited: &dyn crate::mux::home::Inherited) -> Result<Self, clap::Error> {
-        let parsed = Self::try_parse();
-        if parsed.is_ok() {
-            return parsed;
-        }
-        let args: Vec<_> = std::env::args_os().collect();
-        let endpoint = args.iter().enumerate().find_map(|(i, arg)| {
-            let text = arg.to_str()?;
-            text.strip_prefix("--endpoint=")
-                .or_else(|| text.strip_prefix("--herdr-socket="))
-                .map(str::to_owned)
-                .or_else(|| {
-                    matches!(text, "--endpoint" | "--herdr-socket")
-                        .then(|| args.get(i + 1)?.to_str().map(str::to_owned))
-                        .flatten()
-                })
-        });
-        let flags = crate::mux::home::Flags {
-            endpoint: endpoint.as_deref(),
-            ..Default::default()
-        };
-        let kind = flags
-            .endpoint
-            .map(|endpoint| crate::mux::Endpoint::parse(endpoint).kind)
-            .or_else(|| {
-                crate::mux::home::resolve(&flags, inherited)
-                    .ok()
-                    .map(|home| home.kind())
-            })
-            .or_else(|| {
-                crate::locator::Locator::Endpoint
-                    .resolve(|name| inherited.var(name))
-                    .and_then(|(_, endpoint)| {
-                        match crate::mux::Endpoint::parse(&endpoint.to_string_lossy()).kind {
-                            crate::mux::MuxKind::Hc => Some(crate::mux::MuxKind::Hc),
-                            crate::mux::MuxKind::Herdr | crate::mux::MuxKind::Rex => None,
-                        }
-                    })
-            })
-            .unwrap_or(crate::mux::MuxKind::Herdr);
-        match kind {
-            crate::mux::MuxKind::Herdr => parsed,
-            crate::mux::MuxKind::Rex | crate::mux::MuxKind::Hc => {
-                use clap::FromArgMatches;
-                Self::command_for(kind)
-                    .try_get_matches_from(args)
-                    .and_then(|matches| Self::from_arg_matches(&matches))
-            }
-        }
+    pub fn try_parse_at(_inherited: &dyn crate::mux::home::Inherited) -> Result<Self, clap::Error> {
+        Self::try_parse()
     }
 
     pub fn install_options(&self) -> Option<(bool, bool)> {
@@ -274,49 +88,38 @@ impl Cli {
             _ => None,
         }
     }
-    pub fn hc_install_options(&self) -> Option<bool> {
-        match self.command {
-            Command::Hc {
-                command: HcCommand::Install { remove },
-            } => Some(remove),
-            _ => None,
-        }
-    }
+
     pub fn explicit_state(&self) -> Option<&Path> {
-        self.subagent_hook()
-            .map(|(s, _)| s)
-            .or_else(|| self.stop_hook_state_directory())
+        self.stop_hook_state_directory()
             .or_else(|| self.stop_worker_state_directory())
             .or_else(|| self.user_prompt_submit_hook_state_directory())
             .or_else(|| self.mailbox_wake_hook_state_directory())
             .or_else(|| self.session_start_hook_state_directory())
+            .or_else(|| self.agy_hook().and_then(|(_, state)| state))
             .or(self.runtime.plugin_state.as_deref())
     }
-    pub fn quiet_retirement(&self) -> bool {
-        matches!(
-            self.command,
-            Command::Hook { .. }
-                | Command::Rex {
-                    command: RexCommand::Bridge | RexCommand::Ensure { .. }
-                }
-                | Command::Hc {
-                    command: HcCommand::Bridge | HcCommand::Ensure
-                }
-                | Command::Relay {
-                    command: RelayCommand::Worker { .. }
-                }
-                | Command::DashboardServer { .. }
-                | Command::DashboardObserverGuard { .. }
-        )
+
+    pub fn is_mcp(&self) -> bool {
+        matches!(self.command, Command::Mcp)
     }
-    pub fn subagent_hook(&self) -> Option<(&Path, crate::AgentRuntime)> {
+
+    pub fn agy_hook(&self) -> Option<(AgyHookEvent, Option<&Path>)> {
         match &self.command {
             Command::Hook {
-                command: HookCommand::Subagent(args),
-            } => Some((&args.hook.state_directory, args.runtime.into())),
+                command: HookCommand::Agy { command },
+            } => Some(match command {
+                AgyHookCommand::SessionStart(args) => {
+                    (AgyHookEvent::SessionStart, args.state_directory.as_deref())
+                }
+                AgyHookCommand::PreInvocation(args) => {
+                    (AgyHookEvent::PreInvocation, args.state_directory.as_deref())
+                }
+                AgyHookCommand::Stop(args) => (AgyHookEvent::Stop, args.state_directory.as_deref()),
+            }),
             _ => None,
         }
     }
+
     pub fn result_format(&self, terminal: bool) -> ResultFormat {
         if self.json {
             ResultFormat::Full
@@ -426,15 +229,6 @@ impl Cli {
         }
     }
 
-    pub fn is_agent_status_changed_hook(&self) -> bool {
-        matches!(
-            self.command,
-            Command::Hook {
-                command: HookCommand::AgentStatusChanged
-            }
-        )
-    }
-
     pub fn is_rex_bridge(&self) -> bool {
         matches!(
             self.command,
@@ -462,27 +256,6 @@ impl Cli {
         }
     }
 
-    pub fn hc_action(&self) -> Option<(&str, Option<&str>)> {
-        match &self.command {
-            Command::Hc {
-                command: HcCommand::Action { name, terminal },
-            } => Some((name, terminal.as_deref())),
-            _ => None,
-        }
-    }
-
-    pub fn hc_bridge(&self) -> Option<bool> {
-        match self.command {
-            Command::Hc {
-                command: HcCommand::Bridge,
-            } => Some(false),
-            Command::Hc {
-                command: HcCommand::Ensure,
-            } => Some(true),
-            _ => None,
-        }
-    }
-
     pub fn rex_ensure_from_server(&self) -> bool {
         matches!(
             self.command,
@@ -490,31 +263,6 @@ impl Cli {
                 command: RexCommand::Ensure { from_server: true }
             }
         )
-    }
-
-    /// The `host_id` of `namedrop relay accept`, and the caller's host as
-    /// its principal names it.
-    pub fn relay_accept_host_id(&self) -> Option<(&str, Option<&str>)> {
-        match &self.command {
-            Command::Relay {
-                command:
-                    RelayCommand::Accept {
-                        host_id,
-                        caller_host,
-                    },
-            } => Some((host_id, caller_host.as_deref())),
-            _ => None,
-        }
-    }
-
-    /// The label of `namedrop relay worker`.
-    pub fn relay_worker_host(&self) -> Option<&str> {
-        match &self.command {
-            Command::Relay {
-                command: RelayCommand::Worker { host },
-            } => Some(host),
-            _ => None,
-        }
     }
 
     pub fn is_agent_status_worker_hook(&self) -> bool {
@@ -551,6 +299,7 @@ impl Cli {
             _ => None,
         }
     }
+
     pub fn terminal_attempt(&self) -> Option<&str> {
         match &self.command {
             Command::TerminalExecute { attempt_id } => Some(attempt_id),
@@ -569,83 +318,11 @@ impl Cli {
             _ => None,
         }
     }
-
-    pub fn shortcuts_config(&self) -> Option<Option<&Path>> {
-        match &self.command {
-            Command::Ui {
-                command: UiCommand::InstallShortcuts { config },
-            } => Some(config.as_deref()),
-            _ => None,
-        }
-    }
-
-    pub fn dashboard_open_browser(&self) -> Option<bool> {
-        match &self.command {
-            Command::Dashboard(args) => Some(!args.no_open),
-            _ => None,
-        }
-    }
-
-    pub fn dashboard_tailscale(&self) -> Option<bool> {
-        match &self.command {
-            Command::Dashboard(args) => args.tailscale.as_deref().map(|mode| mode != "off"),
-            _ => None,
-        }
-    }
-
-    pub fn dashboard_idle(&self) -> Option<crate::dashboard::idle::Stop> {
-        match &self.command {
-            Command::Dashboard(args) => args.idle,
-            _ => None,
-        }
-    }
-
-    pub fn dashboard_ui(&self) -> Option<&Path> {
-        match &self.command {
-            Command::Dashboard(args) => args.ui.as_deref(),
-            Command::DashboardServer { ui, .. } => ui.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub fn dashboard_inherit_claim(&self) -> bool {
-        matches!(
-            self.command,
-            Command::DashboardServer {
-                inherit_claim: true,
-                ..
-            }
-        )
-    }
-
-    pub fn is_dashboard_server(&self) -> bool {
-        matches!(self.command, Command::DashboardServer { .. })
-    }
-
-    pub fn dashboard_observer(&self) -> Option<(&str, Option<u16>, Option<u16>)> {
-        match &self.command {
-            Command::DashboardObserverGuard {
-                terminal,
-                rows,
-                cols,
-            } => Some((terminal, *rows, *cols)),
-            _ => None,
-        }
-    }
-
-    pub fn is_reset_tour(&self) -> bool {
-        matches!(
-            self.command,
-            Command::Ui {
-                command: UiCommand::ResetTour
-            }
-        )
-    }
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Open a naming, name-management, Doctor, agent status, or tour popup.
+    /// Open a naming, name-management, Doctor, or agent status screen.
     Ui {
         #[command(subcommand)]
         command: UiCommand,
@@ -669,24 +346,24 @@ enum Command {
     },
     /// Name this pane; detect a terminal or agent, or choose --type explicitly.
     Name(NameArgs),
-    /// Activate Namedrop for this Herdr space after confirmation.
+    /// Activate Namedrop for this Rex session after confirmation.
     Activate,
-    /// Install Namedrop's Rex module and shared agent packages.
+    /// Install or remove Namedrop's Rex module and shared agent packages.
     Install {
         #[arg(long, conflicts_with = "remove")]
         print_config: bool,
         #[arg(long)]
         remove: bool,
     },
-    /// Deactivate Namedrop for this Herdr space while preserving its data.
+    /// Deactivate Namedrop for this Rex session while preserving its data.
     Deactivate,
     /// Inspect collaboration health without changing state.
     Doctor,
-    /// Permanently purge this space's Namedrop data after confirmation.
+    /// Permanently purge this Rex session's Namedrop data after confirmation.
     Purge,
     /// Describe agent-facing operations, input schemas, and examples.
     Describe(DescribeArgs),
-    /// Create and manage agent names in this Herdr space.
+    /// Create and manage agent names in this Rex session.
     Address {
         #[command(subcommand)]
         command: AddressCommand,
@@ -721,99 +398,32 @@ enum Command {
         #[command(subcommand)]
         command: ThreadCommand,
     },
-    /// Pause or resume all collaboration in this Herdr space.
+    /// Pause or resume all collaboration in this Rex session.
     Space {
         #[command(subcommand)]
         command: SpaceCommand,
     },
-    /// Recover after a plugin restart; ambiguous in-flight delivery attempts are held.
+    /// Recover after a restart; ambiguous in-flight delivery attempts are held.
     Reconcile,
-    /// Handle one Herdr lifecycle event.
+    /// Handle one lifecycle event.
+    #[command(hide = true)]
     Event {
         #[command(subcommand)]
         command: EventCommand,
     },
-    /// Open Channels for this workspace in your browser.
-    #[command(name = "channels", alias = "dashboard")]
-    Dashboard(DashboardArgs),
-    /// The singleton dashboard server; `namedrop channels` starts it.
-    #[command(hide = true)]
-    DashboardServer {
-        #[arg(long, value_name = "DIR")]
-        ui: Option<PathBuf>,
-        #[arg(long, hide = true)]
-        inherit_claim: bool,
-    },
-    #[command(hide = true)]
-    DashboardObserverGuard {
-        terminal: String,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
-        rows: Option<u16>,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=512))]
-        cols: Option<u16>,
-    },
+    /// Run the built-in stdio MCP server exposing the unified Namedrop tools.
+    Mcp,
     /// Runtime hooks installed for supported agents.
     #[command(hide = true)]
     Hook {
         #[command(subcommand)]
         command: HookCommand,
     },
-    /// Rex's long-lived bridge, which Namedrop starts itself.
+    /// Rex's long-lived bridge and palette actions, which Namedrop starts itself.
     #[command(hide = true)]
     Rex {
         #[command(subcommand)]
         command: RexCommand,
-    },
-    /// Herdr app integration commands, currently in beta.
-    #[command(hide = true)]
-    Hc {
-        #[command(subcommand)]
-        command: HcCommand,
-    },
-    /// The relay between this machine's Namedrop and another's, which
-    /// Namedrop runs itself.
-    #[command(hide = true)]
-    Relay {
-        #[command(subcommand)]
-        command: RelayCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum RelayCommand {
-    /// Decide one `namedrop.relay` call, read from stdin, for the Rex server
-    /// `--endpoint` names, whose `host_id` is `--host-id`.
-    Accept {
-        #[arg(long)]
-        host_id: String,
-        /// The caller's machine, as the server named it in the principal.
-        #[arg(long)]
-        caller_host: Option<String>,
-    },
-    /// Deliver the items queued for the `rex hosts` label `--host`, and
-    /// collect its replies, for the Rex server `--endpoint` names.
-    Worker {
-        #[arg(long)]
-        host: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum HcCommand {
-    /// Run a Namedrop palette action in this process.
-    Action {
-        name: String,
-        #[arg(long, value_name = "TERMINAL")]
-        terminal: Option<String>,
-    },
-    /// Turn core events into lifecycle work.
-    Bridge,
-    /// Ensure the Herdr app integration is running.
-    Ensure,
-    /// Install the Herdr app integration.
-    Install {
-        #[arg(long)]
-        remove: bool,
     },
 }
 
@@ -841,12 +451,6 @@ impl Command {
             Self::Ui {
                 command: UiCommand::Run { .. },
             } => "ui.run",
-            Self::Ui {
-                command: UiCommand::InstallShortcuts { .. },
-            } => "ui.install-shortcuts",
-            Self::Ui {
-                command: UiCommand::ResetTour,
-            } => "ui.reset-tour",
             Self::TerminalExecute { .. } => "terminal.execute",
             Self::Handoff { command } => command.operation(),
             Self::Group { command } => command.operation(),
@@ -875,9 +479,7 @@ impl Command {
             Self::Space { command } => command.operation(),
             Self::Reconcile => "reconcile",
             Self::Event { command } => command.operation(),
-            Self::Dashboard(_) => "dashboard",
-            Self::DashboardServer { .. } => "dashboard.server",
-            Self::DashboardObserverGuard { .. } => "dashboard.observer-guard",
+            Self::Mcp => "mcp",
             Self::Hook { command } => command.operation(),
             Self::Rex {
                 command: RexCommand::Bridge,
@@ -891,31 +493,12 @@ impl Command {
             Self::Rex {
                 command: RexCommand::Ensure { .. },
             } => "rex.ensure",
-            Self::Hc { command } => match command {
-                HcCommand::Action { .. } => "hc.action",
-                HcCommand::Bridge => "hc.bridge",
-                HcCommand::Ensure => "hc.ensure",
-                HcCommand::Install { remove: true } => "hc.install.remove",
-                HcCommand::Install { remove: false } => "hc.install",
-            },
-            Self::Relay {
-                command: RelayCommand::Accept { .. },
-            } => "relay.accept",
-            Self::Relay {
-                command: RelayCommand::Worker { .. },
-            } => "relay.worker",
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 enum UiCommand {
-    /// Add Namedrop's popup shortcuts without replacing any existing binding.
-    #[command(alias = "install-status-shortcut")]
-    InstallShortcuts {
-        #[arg(long, value_name = "PATH")]
-        config: Option<PathBuf>,
-    },
     Launch {
         #[arg(value_enum)]
         mode: UiMode,
@@ -924,8 +507,6 @@ enum UiCommand {
         #[arg(value_enum, default_value = "name")]
         mode: UiMode,
     },
-    /// Show the Namedrop tour again the next time an agent pane is detected.
-    ResetTour,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -934,7 +515,6 @@ pub enum UiMode {
     Manage,
     Doctor,
     Status,
-    Tour,
 }
 
 #[derive(Debug, Subcommand)]
@@ -982,23 +562,6 @@ impl GroupCommand {
 }
 
 #[derive(Debug, Args)]
-struct DashboardArgs {
-    /// Open Channels through Tailscale Serve, or remove its owned handler with off.
-    #[arg(long, num_args = 0..=1, default_missing_value = "on", value_parser = ["on", "off"])]
-    tailscale: Option<String>,
-    /// Stop the server this long after the last tab closes, or never. Saved
-    /// until you change it. With Tailscale access on, the server never stops.
-    #[arg(long, value_name = "MINUTES|never")]
-    idle: Option<crate::dashboard::idle::Stop>,
-    /// Print the URL without opening a browser.
-    #[arg(long = "no-open")]
-    no_open: bool,
-    /// Serve a custom Channels app from this directory instead of embedded assets.
-    #[arg(long, value_name = "DIR")]
-    ui: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
 struct NameArgs {
     /// The name to use in prompts, with or without a leading @.
     #[arg(value_name = "@NAME")]
@@ -1032,9 +595,9 @@ struct CompleteArgs {
 enum AddressCommand {
     /// Create an agent name.
     Create,
-    /// List this space's names and live agents.
+    /// List this Rex session's names and live agents.
     List,
-    /// Bind a name to a live Herdr pane.
+    /// Bind a name to a live Rex pane.
     Bind,
     /// Unbind a name from its pane.
     Unbind,
@@ -1052,9 +615,9 @@ enum AddressCommand {
     Enable,
     /// Disable delivery to a named agent.
     Disable,
-    /// Let agents in other workspaces run commands in a named terminal.
+    /// Let agents in other Rex sessions run commands in a named terminal.
     AllowRemote,
-    /// Take back commands from other workspaces for a named terminal.
+    /// Take back commands from other Rex sessions for a named terminal.
     DenyRemote,
 }
 
@@ -1180,6 +743,13 @@ impl EventCommand {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgyHookEvent {
+    SessionStart,
+    PreInvocation,
+    Stop,
+}
+
 #[derive(Debug, Subcommand)]
 enum HookCommand {
     AgentStatusChanged,
@@ -1190,7 +760,17 @@ enum HookCommand {
     StopWorker(HookArgs),
     SessionStart(HookArgs),
     UserPromptSubmit(HookArgs),
-    Subagent(SubagentHookArgs),
+    Agy {
+        #[command(subcommand)]
+        command: AgyHookCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgyHookCommand {
+    SessionStart(AgyHookArgs),
+    PreInvocation(AgyHookArgs),
+    Stop(AgyHookArgs),
 }
 
 impl HookCommand {
@@ -1203,160 +783,31 @@ impl HookCommand {
             Self::StopWorker(_) => "hook.stop-worker",
             Self::SessionStart(_) => "hook.session-start",
             Self::UserPromptSubmit(_) => "hook.user-prompt-submit",
-            Self::Subagent(_) => "hook.subagent",
+            Self::Agy {
+                command: AgyHookCommand::SessionStart(_),
+            } => "hook.agy.session-start",
+            Self::Agy {
+                command: AgyHookCommand::PreInvocation(_),
+            } => "hook.agy.pre-invocation",
+            Self::Agy {
+                command: AgyHookCommand::Stop(_),
+            } => "hook.agy.stop",
         }
     }
 }
 
 #[derive(Debug, Args)]
 struct HookArgs {
-    /// Plugin-owned state directory for this installed hook.
+    /// Namedrop's state directory for this installed hook.
     #[arg(long, value_name = "PATH")]
     state_directory: PathBuf,
 }
 
 #[derive(Debug, Args)]
-struct SubagentHookArgs {
-    #[command(flatten)]
-    hook: HookArgs,
-    #[arg(long, value_enum)]
-    runtime: HookRuntime,
-}
-
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-enum HookRuntime {
-    ClaudeCode,
-    Codex,
-}
-
-impl From<HookRuntime> for crate::AgentRuntime {
-    fn from(value: HookRuntime) -> Self {
-        match value {
-            HookRuntime::ClaudeCode => Self::ClaudeCode,
-            HookRuntime::Codex => Self::Codex,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn removed_hc_panel_commands_stay_out_of_the_cli() {
-        use clap::Parser;
-        for command in ["dock", "roster"] {
-            assert!(super::Cli::try_parse_from(["namedrop", "hc", command]).is_err());
-        }
-    }
-    use super::Cli;
-    use clap::Parser;
-    use toml_edit::DocumentMut;
-
-    #[test]
-    fn removed_view_commands_stay_out_of_the_cli() {
-        for command in ["timeline", "conversation"] {
-            assert!(
-                Cli::try_parse_from(["namedrop", command]).is_err(),
-                "removed command {command} was accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn channels_tailscale_modes_parse() {
-        assert_eq!(
-            Cli::try_parse_from(["namedrop", "channels", "--tailscale"])
-                .unwrap()
-                .dashboard_tailscale(),
-            Some(true)
-        );
-        assert_eq!(
-            Cli::try_parse_from(["namedrop", "channels", "--tailscale", "off"])
-                .unwrap()
-                .dashboard_tailscale(),
-            Some(false)
-        );
-        assert_eq!(
-            Cli::try_parse_from(["namedrop", "channels"])
-                .unwrap()
-                .dashboard_tailscale(),
-            None
-        );
-        assert!(Cli::try_parse_from(["namedrop", "channels", "--tailscale", "anything"]).is_err());
-    }
-
-    #[test]
-    fn channels_idle_takes_minutes_or_never_and_nothing_else() {
-        use crate::dashboard::idle::Stop;
-        let idle = |args: &[&str]| {
-            Cli::try_parse_from([&["namedrop", "channels"], args].concat())
-                .map(|cli| cli.dashboard_idle())
-        };
-        assert_eq!(idle(&[]).unwrap(), None);
-        assert_eq!(idle(&["--idle", "never"]).unwrap(), Some(Stop::Never));
-        assert_eq!(
-            idle(&["--tailscale", "off", "--idle", "30"]).unwrap(),
-            Some(Stop::AfterMinutes(30.try_into().unwrap()))
-        );
-        for refused in ["0", "soon", "1.5"] {
-            let error = idle(&["--idle", refused]).unwrap_err().to_string();
-            assert!(
-                error.contains("`never` or a whole number of minutes"),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn channels_and_hidden_dashboard_alias_parse_identically() {
-        let commands = ["channels", "dashboard"].map(|name| {
-            Cli::try_parse_from(["namedrop", name, "--no-open", "--ui", "custom-app"]).unwrap()
-        });
-        for command in commands {
-            assert_eq!(command.operation(), "dashboard");
-            assert_eq!(command.dashboard_open_browser(), Some(false));
-            assert_eq!(
-                command.dashboard_ui(),
-                Some(std::path::Path::new("custom-app"))
-            );
-        }
-        let help = Cli::try_parse_from(["namedrop", "--help"])
-            .unwrap_err()
-            .to_string();
-        assert!(help.contains("channels"), "{help}");
-        assert!(!help.contains("dashboard"), "{help}");
-    }
-
-    #[test]
-    fn plugin_manifest_declares_setup_update_and_maintenance_popups() {
-        let source = include_str!("../herdr-plugin.toml");
-        let manifest = source.parse::<DocumentMut>().unwrap();
-        let panes = manifest["panes"].as_array_of_tables().unwrap();
-        assert_eq!(
-            panes
-                .iter()
-                .map(|pane| (pane["id"].as_str(), pane["placement"].as_str()))
-                .collect::<Vec<_>>(),
-            [
-                (Some("setup"), Some("tab")),
-                (Some("update"), Some("tab")),
-                (Some("naming"), Some("popup")),
-                (Some("management"), Some("popup")),
-                (Some("doctor"), Some("popup")),
-                (Some("agent-status"), Some("popup")),
-                (Some("tour"), Some("popup"))
-            ]
-        );
-        assert!(Cli::try_parse_from(["namedrop", "ui", "launch", "name"]).is_ok());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "launch", "manage"]).is_ok());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "launch", "doctor"]).is_ok());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "launch", "status"]).is_ok());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "launch", "tour"]).is_ok());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "run", "tour"]).is_ok());
-        let reset = Cli::try_parse_from(["namedrop", "ui", "reset-tour"]).unwrap();
-        assert!(reset.is_reset_tour());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "install-shortcuts"]).is_ok());
-        assert!(Cli::try_parse_from(["namedrop", "ui", "install-status-shortcut"]).is_ok());
-    }
+struct AgyHookArgs {
+    /// Optional explicit state directory; falls back to NAMEDROP_STATE_DIR or default Rex state dir.
+    #[arg(long, value_name = "PATH")]
+    state_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1372,5 +823,80 @@ impl ReminderCommand {
             Self::List => "reminder.list",
             Self::Cancel => "reminder.cancel",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, UiMode};
+    use clap::Parser;
+
+    #[test]
+    fn removed_legacy_commands_and_flags_are_rejected() {
+        for argv in [
+            vec!["namedrop", "channels"],
+            vec!["namedrop", "dashboard"],
+            vec!["namedrop", "relay", "worker", "--host", "x"],
+            vec!["namedrop", "hc", "bridge"],
+            vec!["namedrop", "timeline"],
+            vec!["namedrop", "conversation"],
+            vec!["namedrop", "ui", "launch", "tour"],
+            vec!["namedrop", "ui", "run", "tour"],
+            vec!["namedrop", "ui", "reset-tour"],
+            vec!["namedrop", "ui", "install-shortcuts"],
+            vec!["namedrop", "hook", "subagent", "--state-directory", "/tmp"],
+            vec!["namedrop", "--herdr-socket", "/tmp/h.sock", "doctor"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "removed CLI invocation was accepted: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn core_rex_and_ui_commands_parse() {
+        for (mode_arg, expected) in [
+            ("name", UiMode::Name),
+            ("manage", UiMode::Manage),
+            ("doctor", UiMode::Doctor),
+            ("status", UiMode::Status),
+        ] {
+            let cli = Cli::try_parse_from(["namedrop", "ui", "launch", mode_arg]).unwrap();
+            assert_eq!(cli.naming_ui(), Some((true, expected)));
+        }
+        let install = Cli::try_parse_from(["namedrop", "install", "--remove"]).unwrap();
+        assert_eq!(install.install_options(), Some((false, true)));
+        assert_eq!(install.operation(), "install.remove");
+
+        let bridge =
+            Cli::try_parse_from(["namedrop", "--endpoint", "rex:/tmp/r.sock", "rex", "bridge"])
+                .unwrap();
+        assert!(bridge.is_rex_bridge());
+        assert_eq!(bridge.operation(), "rex.bridge");
+
+        let mcp = Cli::try_parse_from(["namedrop", "mcp"]).unwrap();
+        assert!(mcp.is_mcp());
+        assert_eq!(mcp.operation(), "mcp");
+
+        let agy_stop = Cli::try_parse_from(["namedrop", "hook", "agy", "stop"]).unwrap();
+        assert_eq!(agy_stop.agy_hook(), Some((super::AgyHookEvent::Stop, None)));
+
+        let agy_pre = Cli::try_parse_from([
+            "namedrop",
+            "hook",
+            "agy",
+            "pre-invocation",
+            "--state-directory",
+            "/tmp/nd",
+        ])
+        .unwrap();
+        assert_eq!(
+            agy_pre.agy_hook(),
+            Some((
+                super::AgyHookEvent::PreInvocation,
+                Some(std::path::Path::new("/tmp/nd"))
+            ))
+        );
     }
 }

@@ -89,9 +89,7 @@ impl StateTransaction<'_> {
         Ok(Some(DeliveryPointer {
             nonce,
             presented,
-            from_person: self
-                .operator_projection_addresses(namespace)?
-                .contains(&author),
+            from_person: author == "operator:local",
         }))
     }
 

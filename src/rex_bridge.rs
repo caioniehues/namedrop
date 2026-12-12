@@ -10,11 +10,9 @@ use crate::{
         Endpoint, MuxEvent,
         rex::events::{Batch, Liveness, Next, Pending, RexEvents, Wake},
     },
-    relay::receive::{self, Receiver},
     status_queue::{self, Marker},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -30,13 +28,6 @@ use std::{
 /// directory is deleted or replaced. A second bridge for the same endpoint
 /// exits at once.
 pub fn run(state: &Path, endpoint: &Endpoint) -> ExitCode {
-    let initial_gate = match crate::runtime_command_guard(state, None) {
-        Ok(gate) => gate,
-        Err(_) => return ExitCode::SUCCESS,
-    };
-    if crate::installed_runtime::retirement::check(state, false).is_err() {
-        return ExitCode::SUCCESS;
-    }
     let Ok(Some(lock)) = Lock::take(state, endpoint) else {
         return ExitCode::SUCCESS;
     };
@@ -46,13 +37,12 @@ pub fn run(state: &Path, endpoint: &Endpoint) -> ExitCode {
     let Some(stop) = stop_on_signals() else {
         return ExitCode::SUCCESS;
     };
+    let _ipc = crate::ipc::start(state, endpoint).ok();
     let server = Socket {
         path: socket.to_owned(),
         state: state.to_owned(),
     };
     let workers = Workers::inherited();
-    let accepts = workers.clone();
-    drop(initial_gate);
     bridge(
         state,
         endpoint,
@@ -65,19 +55,16 @@ pub fn run(state: &Path, endpoint: &Endpoint) -> ExitCode {
             workers,
         },
         &Away::REX,
-        &mut Receiver::new(state, endpoint).reaping(Box::new(move |child| accepts.reap(child))),
     );
     ExitCode::SUCCESS
 }
 
-/// Names the workers a bridge or a relay worker leaves running when it
-/// re-execs, so the new image, still their parent, reaps them.
+/// Names the workers a bridge left running across an exec, so the new image,
+/// still their parent, reaps them.
 pub(crate) const INHERITED_WORKERS: &str = "NAMEDROP_REX_BRIDGE_WORKERS";
 
-/// The workers a bridge or a relay worker started, a bridge's relay
-/// accepts and relay workers among them, or inherited across a re-exec,
-/// that have not been reaped yet. A thread waits for each one. `exec` ends
-/// those threads but not the workers, so a re-exec hands their pids on.
+/// The workers a bridge started, or inherited across an exec, that have not
+/// been reaped yet. A thread waits for each one so none stay zombies.
 #[derive(Clone, Default)]
 pub(crate) struct Workers(Arc<Mutex<BTreeSet<libc::pid_t>>>);
 
@@ -113,6 +100,7 @@ impl Workers {
     }
 
     /// The live workers, as `INHERITED_WORKERS` spells them.
+    #[cfg(test)]
     pub(crate) fn live(&self) -> String {
         lock(&self.0)
             .iter()
@@ -143,17 +131,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// whether it started one. The Rex runtime builder calls it, so any
 /// Namedrop command or hook in a Rex block starts its server's bridge.
 pub fn ensure(state: &Path, endpoint: &Endpoint) -> Result<bool, String> {
-    if crate::installed_runtime::retirement::check(state, false).is_err() {
-        return Ok(false);
-    }
     if Lock::take(state, endpoint)
         .map_err(|error| error.to_string())?
         .is_none()
     {
         return Ok(false);
     }
+    let executable = crate::collaboration_executable()?;
     let mut command = daemon::command(
-        &crate::runtime_executable()?,
+        Path::new(&executable),
         Scope::Endpoint(endpoint),
         Starter::Caller,
     );
@@ -228,8 +214,6 @@ fn stop_on_signals() -> Option<&'static Wake> {
 trait Stream {
     fn host_id(&self) -> Option<&str>;
     fn next(&mut self, within: Duration) -> Next;
-    /// Answers the relay call `call_id`.
-    fn reply(&mut self, call_id: &str, result: Value) -> Result<(), String>;
 }
 
 impl Stream for RexEvents<'_> {
@@ -240,34 +224,14 @@ impl Stream for RexEvents<'_> {
     fn next(&mut self, within: Duration) -> Next {
         RexEvents::next(self, within)
     }
-
-    fn reply(&mut self, call_id: &str, result: Value) -> Result<(), String> {
-        RexEvents::reply(self, call_id, result)
-    }
 }
 
-/// The processes a bridge starts, and the one it can become. Tests script
-/// them.
+/// The processes a bridge starts. Tests script them.
 trait Host {
     /// Starts `space`'s status worker.
     fn spawn(&mut self, space: &SpaceId) -> Result<Child, String>;
     /// The workers that have not been reaped yet.
     fn workers(&self) -> &Workers;
-    /// Under the command gate, runs a replaced runtime in this process's
-    /// place, as the same command, and hands it the workers. Returns only
-    /// when there is none to run.
-    fn reexec_if_replaced(&mut self) -> Result<(), String>;
-    /// Starts the relay's worker of each label with an item queued or a
-    /// thread open, unless it runs.
-    fn start_relay_workers(&mut self);
-    /// How often a connected bridge starts the relay's workers again, so a
-    /// worker that stopped while a thread is open collects again.
-    fn relay_every(&self) -> Duration;
-    /// Starts a standalone install's update check, which runs at most once a
-    /// day. Nothing else starts it on Rex.
-    fn start_update_check(&mut self);
-    /// How often a connected bridge starts the update check again.
-    fn update_every(&self) -> Duration;
 }
 
 struct Processes<'a> {
@@ -283,40 +247,6 @@ impl Host for Processes<'_> {
 
     fn workers(&self) -> &Workers {
         &self.workers
-    }
-
-    fn reexec_if_replaced(&mut self) -> Result<(), String> {
-        use std::os::unix::process::CommandExt;
-        if let Some(mut command) = crate::installed_runtime::replacement(self.state)? {
-            return Err(command
-                .env(INHERITED_WORKERS, self.workers.live())
-                .exec()
-                .to_string());
-        }
-        Ok(())
-    }
-
-    fn start_relay_workers(&mut self) {
-        crate::relay::start_workers(self.state, self.endpoint, &|worker| {
-            self.workers.reap(worker);
-        });
-    }
-
-    fn relay_every(&self) -> Duration {
-        RELAY_EVERY
-    }
-
-    fn start_update_check(&mut self) {
-        use crate::Clock;
-        if let Some(check) =
-            crate::update_check::start_standalone(self.state, crate::SystemClock.now_unix_ms())
-        {
-            self.workers.reap(check);
-        }
-    }
-
-    fn update_every(&self) -> Duration {
-        UPDATE_EVERY
     }
 }
 
@@ -372,13 +302,6 @@ impl Away {
 /// also how long a bridge outlives its state directory. The stream pings on
 /// its own schedule within it.
 const IDLE: Duration = Duration::from_secs(60);
-/// How often a connected bridge looks for a relay worker to start again.
-/// A worker collects every 30 s, so a killed one misses at most one.
-const RELAY_EVERY: Duration = Duration::from_secs(10);
-/// How often a connected bridge starts the update check again. The check's
-/// daily throttle decides whether it runs, so a check follows within an hour
-/// of the last one's day.
-const UPDATE_EVERY: Duration = Duration::from_secs(3600);
 
 /// The bridge's loop. Each connection queues a `Resync` for every activated
 /// space of the endpoint, unless the server's `host_id` changed, then
@@ -386,12 +309,7 @@ const UPDATE_EVERY: Duration = Duration::from_secs(3600);
 /// stop flushes what is pending and returns. So does a server that has
 /// stayed away for `away.give_up`, or one never reached at all. A lost lock
 /// returns at once, because the state it would write to is gone, so the
-/// lock is checked again after each wait and before each write. Each call
-/// of the relay goes to `relay`, which answers it once its accept exits,
-/// and every accept is reaped before the bridge returns. Each connection
-/// starts the relay's workers and the update check, and starts each again on
-/// its own cadence.
-#[allow(clippy::too_many_arguments)]
+/// lock is checked again after each wait and before each write.
 fn bridge(
     state: &Path,
     endpoint: &Endpoint,
@@ -400,13 +318,10 @@ fn bridge(
     lock: &Lock,
     host: &mut dyn Host,
     away: &Away,
-    relay: &mut Receiver,
 ) {
-    serve(state, endpoint, server, stop, lock, host, away, relay);
-    relay.finish();
+    serve(state, endpoint, server, stop, lock, host, away);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn serve(
     state: &Path,
     endpoint: &Endpoint,
@@ -415,15 +330,11 @@ fn serve(
     lock: &Lock,
     host: &mut dyn Host,
     away: &Away,
-    relay: &mut Receiver,
 ) {
     let mut reached = false;
     let mut failing: Option<Instant> = None;
     let mut tries = 0;
-    while !stop.is_set()
-        && lock.held()
-        && crate::installed_runtime::retirement::check(state, false).is_ok()
-    {
+    while !stop.is_set() && lock.held() {
         let failed = match server.open(stop) {
             Err(_) if !reached => return,
             Err(_) => true,
@@ -431,19 +342,12 @@ fn serve(
             Ok(mut stream) => {
                 reached = true;
                 let opened = Instant::now();
-                host.start_relay_workers();
-                host.start_update_check();
-                let mut relay_due = Instant::now() + host.relay_every();
-                let mut update_due = Instant::now() + host.update_every();
                 let mut pending = Pending::default();
                 let known = same_server(state, endpoint, stream.host_id());
                 if known {
                     pending.resync_every_space(Instant::now());
                 }
                 loop {
-                    if crate::installed_runtime::retirement::check(state, false).is_err() {
-                        return;
-                    }
                     if stop.is_set() {
                         flush(state, endpoint, &mut pending, host, lock);
                         return;
@@ -457,41 +361,18 @@ fn serve(
                     {
                         return;
                     }
-                    if relay_due <= now {
-                        host.start_relay_workers();
-                        relay_due = Instant::now() + host.relay_every();
-                    }
-                    if update_due <= now {
-                        host.start_update_check();
-                        update_due = Instant::now() + host.update_every();
-                    }
                     let within = pending
                         .due()
-                        .map_or(IDLE, |due| due.saturating_duration_since(now))
-                        .min(relay_due.saturating_duration_since(now))
-                        .min(update_due.saturating_duration_since(now))
-                        .min(if relay.busy() { receive::TICK } else { IDLE });
+                        .map_or(IDLE, |due| due.saturating_duration_since(now));
                     match stream.next(within) {
                         Next::Event(event) => pending.note(event, Instant::now()),
-                        Next::Perform(perform) => {
-                            // Another server at the known socket has other state, so a
-                            // call for it is refused as wrong_host.
-                            let host_id = stream.host_id().filter(|_| known);
-                            if let Some((call, result)) = relay.receive(perform, host_id) {
-                                let _ = stream.reply(&call, result);
-                            }
-                        }
-                        Next::Quiet => {}
                         Next::Ended(_) => {
-                            relay.abandon();
                             if !flush(state, endpoint, &mut pending, host, lock) {
                                 return;
                             }
                             break;
                         }
-                    }
-                    for (call, result) in relay.poll(Instant::now()) {
-                        let _ = stream.reply(&call, result);
+                        _ => {}
                     }
                 }
                 opened.elapsed() < away.steady
@@ -514,18 +395,11 @@ fn serve(
 /// try.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// Queues the pending events of each activated space under the command
-/// gate, after a replaced runtime has taken over, and starts each space's
+/// Queues the pending events of each activated space and starts each space's
 /// worker once. The bridge outlives its workers, so it reaps each one as it
-/// exits. A space whose events cannot be queued, because the gate or the
-/// store cannot be read or a marker cannot be written, owes a `Resync`
-/// instead, tried `RETRY` later. That `Resync` recovers every event kind:
-/// a status change and a close by its survey, an appeared block by its
-/// labels, and a closed session because a `Resync` of a gone space closes
-/// it. So a failure that lasts keeps one event per space. A re-exec loses
-/// the batch, and the new bridge's `Resync` of every activated space
-/// recovers it. A flush whose lock is lost by the time it holds the gate,
-/// which can wait out an update, writes nothing.
+/// exits. A space whose events cannot be queued, because the store cannot be
+/// read or a marker cannot be written, owes a `Resync` instead, tried `RETRY`
+/// later.
 fn flush(
     state: &Path,
     endpoint: &Endpoint,
@@ -537,24 +411,11 @@ fn flush(
     if batch.is_empty() {
         return true;
     }
-    if crate::installed_runtime::retirement::check(state, false).is_err() {
-        return false;
-    }
-    let gate = crate::runtime_command_guard(state, None);
     if !lock.held() {
         return false;
     }
     let retry = Instant::now() + RETRY;
-    let activated = if gate.is_ok() {
-        if let Err(error) = host.reexec_if_replaced() {
-            eprintln!("Rex bridge could not hand off its runtime: {error}");
-            return false;
-        }
-        activated_spaces(state, endpoint)
-    } else {
-        None
-    };
-    let Some(activated) = activated else {
+    let Some(activated) = activated_spaces(state, endpoint) else {
         // Which spaces are activated is unknown, so the next try resyncs
         // each one, which recovers every event of the batch.
         pending.resync_every_space(Instant::now());
@@ -613,26 +474,6 @@ fn activated_spaces(state: &Path, endpoint: &Endpoint) -> Option<Vec<SpaceId>> {
 #[derive(Deserialize, Serialize)]
 struct KnownServer {
     host_id: String,
-}
-
-/// The `host_id` the bridge stored for the server behind `endpoint`.
-pub(crate) fn known_host_id(state: &Path, endpoint: &Endpoint) -> Option<String> {
-    let bytes = fs::read(
-        state
-            .join("rex/servers")
-            .join(format!("{}.json", scope(endpoint))),
-    )
-    .ok()?;
-    serde_json::from_slice::<KnownServer>(&bytes)
-        .ok()
-        .map(|known| known.host_id)
-}
-
-/// Stores `host_id` as the server the bridge knew, as its first connection
-/// does.
-#[cfg(test)]
-pub(crate) fn remember_host_id(state: &Path, endpoint: &Endpoint, host_id: &str) {
-    assert!(same_server(state, endpoint, Some(host_id)));
 }
 
 /// Whether the server behind `endpoint` is the one the bridge knew. The

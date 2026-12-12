@@ -24,12 +24,12 @@ pub fn envelope_of(prompt: &str) -> Value {
         .0
         .to_owned();
     let state = flag("--plugin-state");
-    let socket = flag("--herdr-socket");
+    let socket = flag("--endpoint");
     let environment = BTreeMap::from([
-        ("HERDR_PLUGIN_STATE_DIR".to_owned(), state.clone()),
-        ("HERDR_SOCKET_PATH".to_owned(), socket.clone()),
-        ("HERDR_WORKSPACE_ID".to_owned(), flag("--herdr-workspace")),
-        ("HERDR_PANE_ID".to_owned(), flag("--herdr-pane")),
+        ("NAMEDROP_STATE_DIR".to_owned(), state.clone()),
+        ("NAMEDROP_ENDPOINT".to_owned(), socket.clone()),
+        ("NAMEDROP_SPACE_ID".to_owned(), flag("--space")),
+        ("NAMEDROP_PANE_ID".to_owned(), flag("--pane")),
     ]);
     let (worktree, attempt): (String, String) =
         rusqlite::Connection::open(Path::new(&state).join("namedrop.sqlite3"))

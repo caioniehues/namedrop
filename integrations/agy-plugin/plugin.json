@@ -1,0 +1,6 @@
+{
+  "name": "namedrop",
+  "version": "2.0.0-rex.1",
+  "description": "Name and @mention pi, agy, and terminal panes to collaborate natively inside Rex and Rex Rune.",
+  "author": "Caio Niehues"
+}

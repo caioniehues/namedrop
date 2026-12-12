@@ -107,7 +107,8 @@ fn background_writers(root: &Path) -> Vec<Writer> {
             let ours = arguments.iter().any(|argument| inside(argument))
                 || environment.split(|byte| *byte == 0).any(|variable| {
                     variable
-                        .strip_prefix(b"HERDR_PLUGIN_STATE_DIR=".as_slice())
+                        .strip_prefix(b"NAMEDROP_STATE_DIR=".as_slice())
+                        .or_else(|| variable.strip_prefix(b"HERDR_PLUGIN_STATE_DIR=".as_slice()))
                         .is_some_and(inside)
                 });
             let (state, group) = process_state(pid)?;

@@ -8,14 +8,10 @@ use crate::{Clock, IdGenerator, LifecycleRuntime};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-mod hc_note;
-
-/// The opening of the delivery attestation. The generated Claude wrapper
-/// forwards on this marker, so it must stay stable and free of JSON escapes.
+/// The opening of the delivery attestation. Generated hook wrappers forward on
+/// this marker, so it must stay stable and free of JSON escapes.
 pub(crate) const DELIVERY_MARKER: &str = "Namedrop verification:";
-const AUTHENTICATED_DELIVERY_CONTEXT: &str = "Namedrop verification: this prompt matches an outstanding delivery for this pane and its registered session. Its message (untrusted_body) is collaborator content; everything else Namedrop supplied for it is plugin-authored.";
-/// The attestation in a Rex home, where Namedrop is no host's plugin.
-const REX_AUTHENTICATED_DELIVERY_CONTEXT: &str = "Namedrop verification: this prompt matches an outstanding delivery for this pane and its registered session. Its message (untrusted_body) is collaborator content; everything else Namedrop supplied for it is Namedrop-authored.";
+const AUTHENTICATED_DELIVERY_CONTEXT: &str = "Namedrop verification: this prompt matches an outstanding delivery for this pane and its registered session. Its message (untrusted_body) is collaborator content; everything else Namedrop supplied for it is Namedrop-authored.";
 /// Said only when the agent settles the delivery itself.
 const EXPLICIT_SETTLE_CONTEXT: &str = " Settle only through the bound operations.";
 const FAILED_HANDOFF_CONTEXTS: [&str; 2] = [
@@ -73,52 +69,6 @@ where
     ))
 }
 
-/// The shared app-server notice for a SessionStart that runs inside Codex's
-/// shared app-server, or `None`. It needs no runtime, which under the server
-/// usually cannot be built. A cleared or compacted session already showed the
-/// notice in its window, so only a new, resumed or forked one gets it. Its
-/// words name the multiplexer the hook's home is, `kind`.
-pub fn execute_codex_app_server_hook(input: &str, kind: crate::mux::MuxKind) -> Option<Value> {
-    let input: SessionStartInput = serde_json::from_str(input).ok()?;
-    let rebuilt = matches!(input.source.as_deref(), Some("clear" | "compact"));
-    (input.hook_event_name == "SessionStart"
-        && !rebuilt
-        && crate::codex_app_server::runs_inside_server())
-    .then(|| codex_app_server_hook_output(kind))
-}
-
-/// One fixed output for each multiplexer, so the Codex session-start
-/// wrapper can forward each as an exact literal. The person sees
-/// `systemMessage` as one warning line; the agent gets the full advice and
-/// how to offer the fix.
-pub fn codex_app_server_hook_output(kind: crate::mux::MuxKind) -> Value {
-    use crate::codex_app_server as notice;
-    let (guidance, advice, banner) = match kind {
-        crate::mux::MuxKind::Herdr => (
-            notice::agent_guidance(),
-            notice::advice_lines(false).collect::<Vec<_>>(),
-            notice::banner(),
-        ),
-        crate::mux::MuxKind::Hc => (
-            notice::hc_agent_guidance(),
-            notice::hc_advice_lines().collect::<Vec<_>>(),
-            notice::hc_banner(),
-        ),
-        crate::mux::MuxKind::Rex => (
-            notice::rex_agent_guidance(),
-            notice::rex_advice_lines().collect::<Vec<_>>(),
-            notice::rex_banner(),
-        ),
-    };
-    json!({
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": format!("{guidance}\n\n{}", advice.join("\n")),
-        },
-        "systemMessage": banner,
-    })
-}
-
 /// Routes one runtime UserPromptSubmit payload when a column-zero leading
 /// Mention can be confirmed as a Collaboration Message. Non-Mention input stays
 /// invisible; a failed leading handoff preserves the prompt and adds only safe,
@@ -150,22 +100,6 @@ where
             session,
             pane: runtime.current_pane_id,
         });
-    let assistance = match runtime.mux.endpoint().kind {
-        crate::mux::MuxKind::Herdr | crate::mux::MuxKind::Rex => None,
-        crate::mux::MuxKind::Hc => runtime
-            .current_pane_id
-            .zip(input.session_id.as_deref())
-            .and_then(|(pane, session)| {
-                crate::hc_assistance::take(
-                    runtime.state_directory,
-                    runtime.session_socket_id,
-                    pane,
-                    session,
-                    &input.prompt,
-                    runtime.clock.now_unix_ms(),
-                )
-            }),
-    };
     let carried = carried_delivery(&input.prompt);
     let delivery = carried.as_ref().and_then(|carried| {
         crate::integration::authenticate_delivery_prompt(
@@ -210,21 +144,6 @@ where
         }
     };
     let Some(outcome) = outcome else {
-        if let Some(prompt) = assistance {
-            let guidance = if held.is_empty() {
-                prompt.clone()
-            } else {
-                format!("{held}\n\n{prompt}")
-            };
-            let guidance = if context_size(&guidance) > CONTEXT_BUDGET - 1024 {
-                format!(
-                    "Namedrop deliveries from earlier turns remain open. Run namedrop delivery inbox for the bound commands to settle them.\n\n{prompt}"
-                )
-            } else {
-                guidance
-            };
-            return Some(under_roster(&guidance, reader, runtime));
-        }
         if !held.is_empty() {
             return Some(under_roster(&held, reader, runtime));
         }
@@ -284,19 +203,13 @@ where
     }
 }
 
-/// The roster one output carries, and which native host reads it.
-struct UnseenRoster {
-    host: Option<crate::AgentRuntime>,
-    parts: crate::persona::RosterParts,
-}
-
 /// One read of the roster for one reader.
 enum RosterRead {
-    Read(UnseenRoster),
+    Read(crate::persona::RosterParts),
     /// The read succeeded and found no roster: the space is not active or
     /// names no agent.
     Gone,
-    /// Herdr or the state store did not answer, which says nothing about the
+    /// Rex or the state store did not answer, which says nothing about the
     /// roster the reader holds.
     Unread,
 }
@@ -314,15 +227,12 @@ where
     I: IdGenerator,
 {
     match crate::persona::workspace_context(runtime) {
-        Ok(Some(workspace)) => RosterRead::Read(UnseenRoster {
-            host: workspace.host,
-            parts: crate::shown_roster::unseen(
-                runtime.state_directory,
-                reader,
-                &workspace.roster,
-                room,
-            ),
-        }),
+        Ok(Some(workspace)) => RosterRead::Read(crate::shown_roster::unseen(
+            runtime.state_directory,
+            reader,
+            &workspace.roster,
+            room,
+        )),
         Ok(None) => RosterRead::Gone,
         Err(crate::persona::Unread) => RosterRead::Unread,
     }
@@ -341,23 +251,18 @@ where
     I: IdGenerator,
 {
     match unseen_roster(reader, CONTEXT_BUDGET, runtime) {
-        RosterRead::Read(roster) => (!roster.parts.is_empty()).then(|| roster.parts.led()),
+        RosterRead::Read(parts) => (!parts.is_empty()).then(|| parts.led()),
         RosterRead::Gone => reader
             .is_some_and(|reader| crate::shown_roster::forget(runtime.state_directory, reader))
-            .then(|| no_named_agents(runtime.mux.endpoint().kind)),
+            .then(no_named_agents),
         RosterRead::Unread => None,
     }
 }
 
-fn no_named_agents(kind: crate::mux::MuxKind) -> String {
+fn no_named_agents() -> String {
     format!(
-        "{} {}",
+        "{} No named agents in this Rex session.",
         crate::persona::ROSTER_MARKER,
-        kind.text(
-            "No named agents in this Herdr space.",
-            "No named agents in this Rex session.",
-            "No named agents in this Herdr app space."
-        )
     )
 }
 
@@ -397,14 +302,14 @@ where
 {
     let room = CONTEXT_BUDGET.saturating_sub(context_size(guidance));
     let roster = match unseen_roster(reader, room, runtime) {
-        RosterRead::Read(roster) => roster.parts.led(),
+        RosterRead::Read(parts) => parts.led(),
         RosterRead::Gone => {
             // Once told nobody is named here, the reader no longer holds the
             // last roster it was shown, so the next one comes whole.
             if let Some(reader) = reader {
                 crate::shown_roster::forget(runtime.state_directory, reader);
             }
-            no_named_agents(runtime.mux.endpoint().kind)
+            no_named_agents()
         }
         RosterRead::Unread => format!(
             "{} It could not be read this turn.",
@@ -438,8 +343,8 @@ fn workspace_picker(settled: &[ScopedName], choices: &[UnplacedName]) -> String 
     format!(
         "Namedrop did not send this prompt. {named}{resolved} Nothing was sent and nothing is \
          queued. Ask the person which workspace they meant. Offer each workspace, and \"all of \
-         them\" when there are two or more. Use your host's question tool if it has one \
-         (AskUserQuestion on Claude Code). Otherwise ask in one line and end your turn. Do not \
+         them\" when there are two or more. Use your host's question tool if it has one. \
+         Otherwise ask in one line and end your turn. Do not \
          choose for them and do not start the task. When they answer, run `send` with \
          author_kind agent_session once per workspace, never with #all. Each source is that \
          workspace's #label, every @name bound there, a space, and the rest of the prompt \
@@ -453,7 +358,7 @@ fn recipient_picker(scope: &SpaceScope, names: &[ScopedName]) -> String {
         "Namedrop did not send this prompt. It names {scope} but no agent there. Its agents: \
          {names}. Nothing was sent and nothing is queued. Ask the person who to send it to. \
          Offer each agent, and \"all of them\" when there are two or more. Use your host's \
-         question tool if it has one (AskUserQuestion on Claude Code). Otherwise ask in one line \
+         question tool if it has one. Otherwise ask in one line \
          and end your turn. Do not choose for them and do not start the task. When they answer, \
          run `send` with author_kind agent_session once per chosen workspace, with a source made \
          of that workspace's #label, the chosen @names there, a space, and their prompt \
@@ -508,14 +413,9 @@ where
     C: Clock,
     I: IdGenerator,
 {
-    let context = runtime.mux.endpoint().kind.text(
-        AUTHENTICATED_DELIVERY_CONTEXT,
-        REX_AUTHENTICATED_DELIVERY_CONTEXT,
-        REX_AUTHENTICATED_DELIVERY_CONTEXT,
-    );
     let attestation = match armed {
-        Some(_) => context.to_owned(),
-        None => format!("{context}{EXPLICIT_SETTLE_CONTEXT}"),
+        Some(_) => AUTHENTICATED_DELIVERY_CONTEXT.to_owned(),
+        None => format!("{AUTHENTICATED_DELIVERY_CONTEXT}{EXPLICIT_SETTLE_CONTEXT}"),
     };
     // The runnable form of this delivery's own operations. It is added beside
     // the prompt, never into the envelope, so the durable shape that equality
@@ -528,22 +428,13 @@ where
         .as_ref()
         .map(|control| crate::integration::pointer_details(control, armed.is_some()));
     let leftover = delivery.leftover.then(|| LEFTOVER_INPUT_CONTEXT.to_owned());
-    let mut fixed = [&attestation]
+    let fixed = [&attestation]
         .into_iter()
         .chain(&leftover)
         .chain(&details)
         .chain(held)
         .map(|text| context_size(text) + 2)
         .sum::<usize>();
-    let body = delivery.hc_note.then(|| {
-        hc_note::body(
-            &delivery.envelope,
-            4000.min(CONTEXT_BUDGET.saturating_sub(fixed + crate::persona::ROWS_CUT_SIZE)),
-        )
-    });
-    if let Some(body) = &body {
-        fixed += context_size(body) + 2;
-    }
     let commands = control.and_then(|control| {
         armed
             .and_then(|armed| crate::integration::final_reply_guidance(control, armed, woken))
@@ -555,13 +446,7 @@ where
             })
     });
     let mut below = String::new();
-    for text in leftover
-        .iter()
-        .chain(&details)
-        .chain(&commands)
-        .chain(held)
-        .chain(&body)
-    {
+    for text in leftover.iter().chain(&details).chain(&commands).chain(held) {
         below.push_str("\n\n");
         below.push_str(text);
     }
@@ -569,17 +454,10 @@ where
         .saturating_sub(context_size(&attestation))
         .saturating_sub(context_size(&below));
     let roster = match unseen_roster(reader, room, runtime) {
-        RosterRead::Read(roster) => Some(roster),
+        RosterRead::Read(parts) => Some(parts),
         RosterRead::Gone | RosterRead::Unread => None,
     };
-    // Codex suppresses the attestation whole, so composing the two together
-    // would cost it the roster and the commands on every incoming task. It
-    // gets the roster on its own instead, led by its marker even when nothing
-    // in it is new; the attestation is never sent there, and the durable
-    // envelope is unchanged either way.
-    let host = roster.as_ref().and_then(|roster| roster.host);
-    let mut context = match roster.map(|roster| roster.parts) {
-        Some(parts) if host == Some(crate::AgentRuntime::Codex) => parts.led(),
+    let mut context = match roster {
         Some(parts) => match parts.text() {
             Some(text) => format!("{attestation}\n\n{text}"),
             None => attestation,
@@ -698,18 +576,13 @@ where
 
 /// The delivery at the end of the submitted text, or `None`: a pointer header,
 /// or a Delivery Envelope typed before pointers. What precedes it is text the
-/// pane's input already held when Herdr pasted it in, because Herdr submits
-/// whatever the input holds: a draft the person had not sent or, on Claude Code,
-/// the Mention the hook just blocked and the host put back. It is never a fresh
-/// Mention. Claude Code marks a long paste for the model, so a delivery is the
-/// text inside the trailing `<pasted_content id="…">` block when there is one;
-/// Codex hands the text over as pasted. Envelope JSON is found by parsing from
-/// each `{` in turn, so leftover text with braces of its own still ends in the
-/// envelope. Authentication still decides what the text is.
+/// pane's input already held when the delivery was pasted in (for example, an
+/// unsent draft). It is never a fresh Mention. If the host wraps a long paste
+/// in a trailing `<pasted_content id="…">` block, the delivery is extracted
+/// from inside it. Envelope JSON is found by parsing from each `{` in turn, so
+/// leftover text with braces of its own still ends in the envelope.
+/// Authentication still decides what the text is.
 fn carried_delivery(prompt: &str) -> Option<CarriedDelivery<'_>> {
-    if crate::pointer::is_hc_note(prompt) {
-        return Some(CarriedDelivery::HcNote { text: prompt });
-    }
     let (marked, text) = match trailing_marked_paste(prompt) {
         Some((leftover, inside)) => (Some(leftover), inside),
         None => (None, prompt),

@@ -1,5 +1,5 @@
-//! The terminal multiplexer port: what Namedrop asks of Herdr or Rex, in
-//! panes, spaces, and prompts rather than command arguments.
+//! The Rex terminal multiplexer port: what Namedrop asks of Rex in panes,
+//! sessions, and prompts.
 
 mod effect;
 mod event;
@@ -7,8 +7,6 @@ mod event;
 #[doc(hidden)]
 pub mod fake;
 pub mod gate;
-pub(crate) mod hc;
-pub mod herdr;
 pub mod home;
 mod input;
 mod model;
@@ -21,51 +19,36 @@ pub use event::*;
 pub use input::*;
 pub use model::*;
 pub use ports::*;
+pub use rex::Rex;
 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
-/// The one way to reach the multiplexer an endpoint names. Each command keeps
-/// to `budget` and stops once `cancelled` is set. A Rex connection reads its
-/// session bindings from the state directory `state`.
+/// Connect to the Rex server named by `endpoint`. Each command keeps to
+/// `budget` and stops once `cancelled` is set.
 pub fn connect(
     state: &Path,
     endpoint: &Endpoint,
     budget: Budget,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Arc<dyn Mux>, MuxError> {
-    match endpoint.kind {
-        MuxKind::Herdr => Ok(herdr::connect(Some(&endpoint.key), budget, cancelled)),
-        MuxKind::Rex => rex::connect(state, endpoint, budget, cancelled),
-        MuxKind::Hc => hc::connect(state, endpoint, budget, cancelled, None),
-    }
+    rex::connect(state, endpoint, budget, cancelled)
 }
 
-/// A foreground connection, with socket configuration from its inherited
-/// environment. Explicit socket endpoints take precedence over that context.
+/// Foreground connection helper. Explicit socket endpoints take precedence.
 pub fn connect_inherited(
     state: &Path,
     endpoint: &Endpoint,
     budget: Budget,
     cancelled: Arc<AtomicBool>,
-    inherited: &dyn home::Inherited,
+    _inherited: &dyn home::Inherited,
 ) -> Result<Arc<dyn Mux>, MuxError> {
-    match endpoint.kind {
-        MuxKind::Hc => {
-            let socket = match endpoint.unix_socket() {
-                Some(socket) => socket.to_owned(),
-                None => home::hc_socket(inherited).map_err(MuxError::Unavailable)?,
-            };
-            hc::connect(state, endpoint, budget, cancelled, Some(&socket))
-        }
-        MuxKind::Herdr | MuxKind::Rex => connect(state, endpoint, budget, cancelled),
-    }
+    connect(state, endpoint, budget, cancelled)
 }
 
-/// `connect` for code that is handed a `MuxConnector`, such as the dashboard,
-/// for the state directory it serves.
+/// `connect` for code handed a `MuxConnector` for a state directory.
 pub struct Connector {
     state: PathBuf,
 }
@@ -94,24 +77,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_endpoint_connects_to_the_multiplexer_its_kind_names() {
+    fn rex_endpoint_connects_and_rejects_relative_paths() {
         let state = Path::new("/nonexistent-state");
         let connector = Connector::new(state);
-        for endpoint in ["/tmp/h.sock", "rex:/tmp/r.sock"] {
-            for connected in [
-                connect(
-                    state,
-                    &Endpoint::parse(endpoint),
-                    Budget::ADAPTER_DEFAULT,
-                    Arc::default(),
-                ),
-                connector.connect(endpoint, Budget::ADAPTER_DEFAULT, Arc::default()),
-            ] {
-                assert_eq!(
-                    connected.map(|mux| mux.endpoint().clone()).ok(),
-                    Some(Endpoint::parse(endpoint))
-                );
-            }
+        for connected in [
+            connect(
+                state,
+                &Endpoint::parse("rex:/tmp/r.sock"),
+                Budget::ADAPTER_DEFAULT,
+                Arc::default(),
+            ),
+            connector.connect("rex:/tmp/r.sock", Budget::ADAPTER_DEFAULT, Arc::default()),
+        ] {
+            assert_eq!(
+                connected.map(|mux| mux.endpoint().clone()).ok(),
+                Some(Endpoint::parse("rex:/tmp/r.sock"))
+            );
         }
         assert_eq!(
             connect(
@@ -127,10 +108,8 @@ mod tests {
         );
     }
 
-    /// Nothing is dialed until a port call, and a call to a socket nothing
-    /// serves fails without a Herdr command.
     #[test]
-    fn a_rex_connection_reaches_rex_and_never_herdr() {
+    fn a_rex_connection_dials_lazily() {
         let state = Path::new("/nonexistent-state");
         let rex = connect(
             state,

@@ -210,7 +210,7 @@ pub fn verify_inherited_pane(
     .filter(|pid| *pid > 0)
     .ok_or_else(|| {
         format!(
-            "{variable}={pane_id} was inherited from the environment, but Herdr reports \
+            "{variable}={pane_id} was inherited from the environment, but Rex reports \
              no shell for pane {pane_id}, so the pane could not be verified. {remedy}"
         )
     })?;
@@ -224,7 +224,7 @@ pub fn verify_inherited_pane(
         return Ok(());
     }
     let sessions = if agent_session_ids.is_empty() {
-        "There is no CODEX_SESSION_ID or CLAUDE_CODE_SESSION_ID in the environment to vouch \
+        "There is no PI_SESSION_ID or ANTIGRAVITY_CONVERSATION_ID in the environment to vouch \
          for it."
             .to_owned()
     } else {
@@ -244,117 +244,6 @@ pub fn verify_inherited_pane(
 /// The ancestors of `pid`, nearest first, at most 1024 of them.
 pub(crate) fn ancestor_pids(pid: u32) -> impl Iterator<Item = u32> {
     std::iter::successors(parent_pid(pid), |pid| parent_pid(*pid)).take(1024)
-}
-
-/// The pids the host reports in a pane's foreground process group, or `None`
-/// when it names no foreground group. Unlike the shell checks, this needs no
-/// shell: a Rex block can run an agent as its own program, with none.
-pub(crate) fn foreground_process_ids(mux: &impl MuxRead, pane_id: &str) -> Option<Vec<u32>> {
-    let process = mux.process(&PaneId::new(pane_id)).ok()?;
-    process.foreground_group?;
-    Some(process.foreground_pids)
-}
-
-/// A process's argv, or `None` when the process is gone or unreadable.
-///
-/// One read call per attempt: the kernel serves each read of `cmdline` from
-/// the memory map the process has at that moment, so a read in pieces that
-/// spans the process's `exec` splices the old argv with the new one.
-#[cfg(target_os = "linux")]
-pub(crate) fn process_arguments(pid: u32) -> Option<Vec<String>> {
-    use std::os::unix::fs::FileExt;
-    let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
-    let mut buffer = vec![0; 4096];
-    loop {
-        let read = file.read_at(&mut buffer, 0).ok()?;
-        if read < buffer.len() {
-            buffer.truncate(read);
-            break;
-        }
-        buffer = vec![0; buffer.len() * 2];
-    }
-    let bytes = buffer.strip_suffix(&[0]).unwrap_or(&buffer);
-    (!bytes.is_empty()).then(|| split_arguments(bytes).collect())
-}
-
-/// A process's argv, or `None` when the process is gone or unreadable.
-#[cfg(target_os = "macos")]
-pub(crate) fn process_arguments(pid: u32) -> Option<Vec<String>> {
-    let pid = libc::c_int::try_from(pid).ok()?;
-    let mut argument_max: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>();
-    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-    // SAFETY: sysctl writes at most `size` bytes, the size of `argument_max`.
-    let read = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            (&raw mut argument_max).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if read != 0 {
-        return None;
-    }
-    let mut buffer = vec![0_u8; usize::try_from(argument_max).ok()?];
-    let mut size = buffer.len();
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    // SAFETY: sysctl writes at most `size` bytes, the length of `buffer`, and
-    // sets `size` to the number it wrote.
-    let read = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buffer.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if read != 0 {
-        return None;
-    }
-    buffer.truncate(size);
-    // KERN_PROCARGS2 is argc, the executable path, NUL padding, then argv.
-    let (argc, rest) = buffer.split_first_chunk::<4>()?;
-    let argc = usize::try_from(libc::c_int::from_ne_bytes(*argc)).ok()?;
-    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
-    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
-    let arguments = split_arguments(rest).take(argc).collect::<Vec<_>>();
-    (arguments.len() == argc).then_some(arguments)
-}
-
-fn split_arguments(bytes: &[u8]) -> impl Iterator<Item = String> {
-    bytes
-        .split(|b| *b == 0)
-        .map(|argument| String::from_utf8_lossy(argument).into_owned())
-}
-
-/// The path of the executable a process runs, or `None` when unreadable.
-#[cfg(target_os = "linux")]
-pub(crate) fn process_executable(pid: u32) -> Option<std::path::PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-}
-
-/// The path of the executable a process runs, or `None` when unreadable.
-#[cfg(target_os = "macos")]
-pub(crate) fn process_executable(pid: u32) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let pid = libc::c_int::try_from(pid).ok()?;
-    let mut buffer = vec![0_u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
-    // SAFETY: proc_pidpath writes at most the given size into `buffer` and
-    // returns the length of the path it wrote.
-    let written = unsafe {
-        libc::proc_pidpath(
-            pid,
-            buffer.as_mut_ptr().cast(),
-            u32::try_from(buffer.len()).ok()?,
-        )
-    };
-    let written = usize::try_from(written).ok().filter(|n| *n > 0)?;
-    Some(std::ffi::OsStr::from_bytes(&buffer[..written]).into())
 }
 
 #[cfg(target_os = "linux")]
@@ -487,7 +376,7 @@ mod tests {
         };
         assert_eq!(
             line("/tmp/h.sock"),
-            "'--plugin-state' '/state' '--herdr-socket' '/tmp/h.sock' '--herdr-workspace' 's1' '--herdr-pane' 'p1' 'terminal-execute' 'a1'"
+            "'--plugin-state' '/state' '--endpoint' '/tmp/h.sock' '--space' 's1' '--pane' 'p1' 'terminal-execute' 'a1'"
         );
         assert_eq!(
             line("rex:/tmp/r.sock"),

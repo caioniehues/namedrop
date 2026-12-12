@@ -1,11 +1,9 @@
 use crate::mux::{Applied, Badge, Effect, PaneId};
-use crate::relay::{RemoteHosts, RemoteName};
 use crate::spaces::{RouteRefusal, ScopedName, SpaceScope, UnplacedName, WorkspaceLabel};
 use crate::{
     ActorKind, ContextGrantDraft, ContextGrantId, ContextReferenceDraft, ContextSnapshotId,
-    DeliveryId, LifecycleRuntime, MessageDraft, MessageId, MessageRecipientDraft,
-    MutationAttribution, PaneAddressLifecycle, PaneAddressRecord, StateNamespace, StateStore,
-    ThreadId,
+    DeliveryId, LifecycleRuntime, MessageDraft, MessageRecipientDraft, MutationAttribution,
+    PaneAddressLifecycle, PaneAddressRecord, StateNamespace, StateStore, ThreadId,
     context::{MessageContextInput, prepare_message_context, record_snapshot_activation_failure},
     discover_worktree, discover_worktree_for_workspace, validate_alias,
 };
@@ -25,9 +23,6 @@ pub struct ParsedMessage {
     pub recipients: RecipientRun,
     pub body: String,
     pub context_mentions: Vec<BodyMention>,
-    /// The `@alias@label` recipients of a Rex home's `send`, which the relay
-    /// carries to the Namedrop of each label's host.
-    pub(crate) remote: Vec<RemoteName>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,18 +71,6 @@ pub(crate) fn body_reference_aliases<E: crate::mux::MuxRead>(
 /// the source addresses nobody and stays literal. A `#` token after the first
 /// Mention is body text.
 pub fn parse_mentions(source: &str) -> Result<ParsedMessage, String> {
-    parse_mentions_in(source, &crate::relay::NoRemoteHosts)
-}
-
-/// [`parse_mentions`] for a reader that `hosts` may give remote recipients.
-/// Only a Rex home's `send` lists hosts: there a leading `@alias@label`
-/// names `alias` on the host `label`, which must be exactly a listed label,
-/// or the send fails. With [`crate::relay::NoRemoteHosts`] such a token ends
-/// the leading run, as it always has.
-pub(crate) fn parse_mentions_in(
-    source: &str,
-    hosts: &dyn RemoteHosts,
-) -> Result<ParsedMessage, String> {
     let LeadingLabels {
         labels,
         all,
@@ -95,46 +78,15 @@ pub(crate) fn parse_mentions_in(
     } = leading_labels(source);
 
     let mut recipients: Vec<String> = Vec::new();
-    let mut remote: Vec<RemoteName> = Vec::new();
-    loop {
-        for (alias, token) in mention_run(source, cursor) {
-            if !recipients.iter().any(|existing| existing == alias) {
-                recipients.push(alias.to_owned());
-            }
-            cursor = token.end;
+    for (alias, token) in mention_run(source, cursor) {
+        if !recipients.iter().any(|existing| existing == alias) {
+            recipients.push(alias.to_owned());
         }
-        let Some((name, end)) = remote_token(source, cursor) else {
-            break;
-        };
-        if hosts.participant(&name.alias, &name.label) {
-            let alias = format!("{}@{}", name.alias, name.label);
-            if !recipients.contains(&alias) {
-                recipients.push(alias);
-            }
-            cursor = end;
-            continue;
-        }
-        let Some(listed) = hosts.listed() else {
-            break;
-        };
-        if !crate::relay::valid_label(&name.label) || !listed.contains(&name.label) {
-            return Err(hosts.unlisted(&name.label));
-        }
-        if !remote.contains(&name) {
-            remote.push(name);
-        }
-        cursor = end;
+        cursor = token.end;
     }
 
-    if recipients.is_empty() && remote.is_empty() {
+    if recipients.is_empty() {
         return Err(MISSING_RECIPIENTS.to_owned());
-    }
-    if !remote.is_empty() && (all || !labels.is_empty()) {
-        return Err(
-            "a recipient on another host takes no workspace label, because its host \
-             resolves the name"
-                .to_owned(),
-        );
     }
     let scope = match (all, labels.is_empty()) {
         (false, true) => SpaceScope::Unqualified,
@@ -161,39 +113,7 @@ pub(crate) fn parse_mentions_in(
         },
         body: body.to_owned(),
         context_mentions: context_mentions(body),
-        remote,
     })
-}
-
-/// The `@alias@host` token at `cursor`, with a valid alias and any host,
-/// and where it ends.
-fn remote_token(source: &str, cursor: usize) -> Option<(RemoteName, usize)> {
-    let start = skip_whitespace(source, cursor);
-    let end = token_end(source, start);
-    let token = &source[start..end];
-    let token = token.strip_suffix([',', ':']).unwrap_or(token);
-    let (alias, label) = token.strip_prefix('@')?.split_once('@')?;
-    validate_alias(alias).ok()?;
-    Some((
-        RemoteName {
-            alias: alias.to_owned(),
-            label: label.to_owned(),
-        },
-        end,
-    ))
-}
-
-/// Whether a `send`'s leading run names a recipient as `@alias@host`. Only
-/// the send itself, in a Rex home, can judge that against its host list.
-pub fn names_remote_host(operation: &str, input: &Value) -> bool {
-    matches!(operation, "send" | "reply")
-        && input["source"].as_str().is_some_and(|source| {
-            let cursor = leading_labels(source).cursor;
-            let cursor = mention_run(source, cursor)
-                .last()
-                .map_or(cursor, |(_, token)| token.end);
-            remote_token(source, cursor).is_some()
-        })
 }
 
 /// The run of Mentions at `cursor`: each alias and its whole token, separator
@@ -232,8 +152,7 @@ pub(crate) fn literal_leading_mentions(body: &str) -> String {
     literal
 }
 
-/// What the person reads: `\@name` only marks a name that wakes nobody, and
-/// Channels hides the backslash too.
+/// What the person reads: `\@name` only marks a name that wakes nobody.
 fn read_by_person(body: &str) -> String {
     let mut read = String::new();
     let mut rest = body;
@@ -341,7 +260,6 @@ pub fn parse_prompt_mentions(source: &str) -> Result<ParsedMessage, String> {
         recipients,
         body: source.to_owned(),
         context_mentions: Vec::new(),
-        remote: Vec::new(),
     })
 }
 
@@ -431,9 +349,6 @@ fn routed_recipient_outlooks(
 ) -> Result<Vec<RecipientOutlook>, crate::StoreError> {
     let mut outlooks = Vec::new();
     for recipient in recipients {
-        if transaction.is_operator_address(namespace, &recipient.address_id)? {
-            continue;
-        }
         let Some(origin) = transaction.envoy_origin(namespace, &recipient.address_id)? else {
             outlooks.extend(stored_recipient_outlooks(
                 transaction,
@@ -443,9 +358,6 @@ fn routed_recipient_outlooks(
             continue;
         };
         let there = StateNamespace::new(namespace.session_socket_id.clone(), origin.space);
-        if transaction.is_operator_address(&there, &origin.address_id)? {
-            continue;
-        }
         let paused = transaction
             .worktree_state(&there)?
             .is_some_and(|state| state.paused);
@@ -565,9 +477,8 @@ pub(crate) fn derived_reply_fields(
 }
 
 /// Completes a reply that names its Delivery Attempt but omits what the
-/// attempt already fixes. It runs before validation and before any deferral,
-/// so the compact and the full form reach idempotency, the message and a
-/// deferred command's key and fingerprint as the same input.
+/// attempt already fixes. It runs before validation so the compact and the
+/// full form reach idempotency and message persistence as the same input.
 pub fn expand_attempt_reply(
     mut input: Value,
     state_directory: Option<&std::path::Path>,
@@ -631,7 +542,6 @@ struct MessageOperationInput {
 enum MessageGrammar {
     Mention,
     MentionHook,
-    Channel,
 }
 
 impl MessageGrammar {
@@ -639,25 +549,6 @@ impl MessageGrammar {
         match self {
             Self::Mention => "mention/v1",
             Self::MentionHook => "mention-hook/v1",
-            Self::Channel => "channel/v1",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum MessagePreparation {
-    Mention,
-    MentionHook,
-    OperatorPlain,
-}
-
-impl MessagePreparation {
-    fn grammar(self, in_reply_to: Option<&MessageId>) -> MessageGrammar {
-        match self {
-            Self::Mention => MessageGrammar::Mention,
-            Self::MentionHook => MessageGrammar::MentionHook,
-            Self::OperatorPlain if in_reply_to.is_none() => MessageGrammar::Channel,
-            Self::OperatorPlain => MessageGrammar::Mention,
         }
     }
 }
@@ -673,14 +564,7 @@ struct PreparedMessageOperation {
     request_context: bool,
     decline_context_request: Option<ContextGrantId>,
     tracking: crate::coordination::TrackingInput,
-    preparation: MessagePreparation,
-    review_operator: Option<crate::store::coordination_review::OperatorSession>,
-}
-
-#[derive(Clone, Copy)]
-enum Author<'a> {
-    Pane(&'a str),
-    Operator,
+    grammar: MessageGrammar,
 }
 
 struct RelayPresentation {
@@ -710,15 +594,14 @@ where
     C: crate::Clock,
     I: crate::IdGenerator,
 {
-    execute_message_operation_with_caller(operation, input, runtime, None)
+    execute_message_operation_inner(operation, input, runtime)
         .map_err(|error| runtime.mux.endpoint().kind.authored_error(error))
 }
 
-pub(crate) fn execute_message_operation_with_caller<M, C, I>(
+fn execute_message_operation_inner<M, C, I>(
     operation: &str,
     input: Value,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    caller: Option<&crate::deferred_commands::Caller>,
 ) -> Result<Value, String>
 where
     M: crate::mux::Mux,
@@ -732,352 +615,17 @@ where
     {
         return Err(workspace_prompt_refusal(scope, runtime, &workspaces).to_string());
     }
-    let input = prepare_in_home(operation, input, runtime)?;
-    let author = pane_author(runtime)?;
-    persist_prepared_message_operation(input, author, runtime, &workspaces, caller)
+    let input = prepare_source_message(input)?;
+    let author_pane = pane_author(runtime)?;
+    persist_prepared_message_operation(input, author_pane, runtime, &workspaces)
         .map(|(receipt, _)| receipt)
         .map_err(|error| error.to_string())
 }
 
-pub fn send_operator_message<M, C, I>(
-    request_id: &str,
-    source: &str,
-    in_reply_to: Option<&MessageId>,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-) -> Result<Value, OperatorSendError>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    send_operator_message_observing_commit(request_id, source, in_reply_to, None, runtime, |_| ())
-        .map(|(receipt, ())| receipt)
-}
-
-pub fn send_operator_direct_message<M, C, I>(
-    request_id: &str,
-    source: &str,
-    peer: &crate::PaneAddressId,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-) -> Result<Value, OperatorSendError>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    send_operator_direct_message_observing_commit(request_id, source, peer, runtime, |_| ())
-        .map(|(receipt, ())| receipt)
-}
-
-pub(crate) fn send_operator_direct_message_observing_commit<M, C, I, R>(
-    request_id: &str,
-    source: &str,
-    peer: &crate::PaneAddressId,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    observe_commit: impl FnOnce(&Value) -> R,
-) -> Result<(Value, R), OperatorSendError>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    let persist = || -> Result<Value, SendError> {
-        required_nonempty(request_id.to_owned(), "request_id").map_err(SendError::Input)?;
-        required_nonempty(source.to_owned(), "source").map_err(SendError::Input)?;
-        let workspace = runtime.workspace_id.ok_or_else(|| {
-            SendError::Input("a direct message requires its peer's workspace".to_owned())
-        })?;
-        let namespace = StateNamespace::for_space(runtime.session_socket_id, workspace);
-        let at =
-            MutationAttribution::new(ActorKind::Human, "local-human", runtime.clock.now_unix_ms());
-        let mut store = StateStore::open(runtime.state_directory)?;
-        let routed = store.transaction(|tx| {
-            if let Some(receipt) =
-                tx.replay_direct_message(&namespace, peer, request_id, source, &at)?
-            {
-                return Ok(receipt);
-            }
-            let binding = tx
-                .active_pane_bindings(&namespace)?
-                .into_iter()
-                .find(|binding| &binding.address_id == peer);
-            let available = binding.is_some_and(|binding| {
-                discover_worktree_for_workspace(runtime.mux, workspace).is_ok_and(|live| {
-                    live.panes
-                        .iter()
-                        .any(|pane| pane.pane_id == binding.pane_id)
-                })
-            });
-            if !available {
-                return Err(crate::StoreError::invalid_input(
-                    "this direct message conversation is closed",
-                ));
-            }
-            tx.send_direct_message(&namespace, peer, request_id, source, runtime.ids, &at)
-        })?;
-        Ok(receipt_json(routed, Vec::new()))
-    };
-    let mut receipt = persist().map_err(OperatorSendError::from)?;
-    let observed = observe_commit(&receipt);
-    receipt["drain"] = crate::drain_receipt(runtime);
-    Ok((receipt, observed))
-}
-
-pub(crate) fn send_operator_message_observing_commit<M, C, I, R>(
-    request_id: &str,
-    source: &str,
-    in_reply_to: Option<&MessageId>,
-    review_operator: Option<&crate::store::coordination_review::OperatorSession>,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    observe_commit: impl FnOnce(&Value) -> R,
-) -> Result<(Value, R), OperatorSendError>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    if runtime.workspace_id.is_none() {
-        return Err(SendError::Input(
-            "a message from the person requires an explicit source workspace".to_owned(),
-        )
-        .into());
-    }
-    if let Some(alias) = capitalized_leading_alias(source) {
-        return Err(SendError::Refused(RouteRefusal::UnknownMention {
-            alias: alias.to_owned(),
-        })
-        .into());
-    }
-    let mut input = prepare_source_message(
-        MessageOperationInput {
-            request_id: required_nonempty(request_id.to_owned(), "request_id")
-                .map_err(SendError::Input)?,
-            source: source.to_owned(),
-            author_kind: ActorKind::Human,
-            in_reply_to: in_reply_to.cloned(),
-            disposition_attempt_id: None,
-            context: None,
-            request_context: false,
-            decline_context_request: None,
-            tracking: crate::coordination::TrackingInput::default(),
-        },
-        &crate::relay::NoRemoteHosts,
-    )
-    .map_err(SendError::Input)?;
-    input.review_operator = review_operator.cloned();
-    let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
-    dispatch_prepared_message(
-        input,
-        Author::Operator,
-        runtime,
-        &workspaces,
-        observe_commit,
-    )
-    .map_err(OperatorSendError::from)
-}
-
-pub(crate) fn is_plain_channel_post(source: &str) -> bool {
-    let leading = source.trim_start();
-    let leading_mention = leading
-        .strip_prefix('@')
-        .is_some_and(|rest| !rest.starts_with(char::is_whitespace));
-    !leading_mention
-        && capitalized_leading_alias(source).is_none()
-        && parse_mentions(source).is_err_and(|error| error == MISSING_RECIPIENTS)
-}
-
-fn capitalized_leading_alias(source: &str) -> Option<&str> {
-    for token in source[leading_labels(source).cursor..].split_whitespace() {
-        let token = token.strip_suffix([',', ':']).unwrap_or(token);
-        let alias = token.strip_prefix('@')?;
-        if validate_alias(&alias.to_ascii_lowercase()).is_err() {
-            return None;
-        }
-        if alias.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return Some(alias);
-        }
-    }
-    None
-}
-
-pub(crate) fn send_operator_channel_message_observing_commit<M, C, I, R>(
-    request_id: &str,
-    source: &str,
-    in_reply_to: Option<&MessageId>,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    observe_commit: impl FnOnce(&Value) -> R,
-) -> Result<(Value, R), OperatorSendError>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    if runtime.workspace_id.is_none() || !is_plain_channel_post(source) {
-        return Err(SendError::Input(
-            "a channel post requires a workspace and no leading recipients".to_owned(),
-        )
-        .into());
-    }
-    let input = PreparedMessageOperation {
-        request_id: required_nonempty(request_id.to_owned(), "request_id")
-            .map_err(SendError::Input)?,
-        authored_source: required_nonempty(source.to_owned(), "source")
-            .map_err(SendError::Input)?,
-        parsed: ParsedMessage {
-            recipients: RecipientRun {
-                scope: SpaceScope::Unqualified,
-                aliases: Vec::new(),
-            },
-            body: source.to_owned(),
-            context_mentions: context_mentions(source),
-            remote: Vec::new(),
-        },
-        author_kind: ActorKind::Human,
-        in_reply_to: in_reply_to.cloned(),
-        disposition_attempt_id: None,
-        context: None,
-        request_context: false,
-        decline_context_request: None,
-        tracking: crate::coordination::TrackingInput::default(),
-        preparation: MessagePreparation::OperatorPlain,
-        review_operator: None,
-    };
-    let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
-    dispatch_prepared_message(
-        input,
-        Author::Operator,
-        runtime,
-        &workspaces,
-        observe_commit,
-    )
-    .map_err(OperatorSendError::from)
-}
-
-fn pane_author<'a, M, C, I>(runtime: &LifecycleRuntime<'a, M, C, I>) -> Result<Author<'a>, String> {
-    runtime.current_pane_id.map(Author::Pane).ok_or_else(|| {
-        crate::mux::Endpoint::parse(runtime.session_socket_id)
-            .kind
-            .text(
-                "the current Herdr pane is required to resolve the sender",
-                "the current Rex pane is required to resolve the sender",
-                "the current Herdr app pane is required to resolve the sender",
-            )
-            .to_owned()
-    })
-}
-
-/// The dashboard answers inside `observe_commit`, so these drains run after
-/// its response, on the server's own thread.
-fn dispatch_prepared_message<M, C, I, R>(
-    input: PreparedMessageOperation,
-    author: Author<'_>,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
-    observe_commit: impl FnOnce(&Value) -> R,
-) -> Result<(Value, R), SendError>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    let (mut response, forwarded) =
-        persist_prepared_message_operation(input, author, runtime, workspaces, None)?;
-    let observed = observe_commit(&response);
-    response["drain"] = crate::drain_receipt(runtime);
-    // A copy queued in another workspace drains there now rather than waiting
-    // for that workspace's next event.
-    if !forwarded.is_empty() {
-        response["drains"] = forwarded
-            .iter()
-            .map(|copy| {
-                let there = LifecycleRuntime {
-                    workspace_id: Some(copy.space.as_str()),
-                    ..*runtime
-                };
-                (
-                    copy.workspace.as_str().to_owned(),
-                    crate::drain_receipt(&there),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-    }
-    Ok((response, observed))
-}
-
-pub(crate) fn recover_deferred_message<M, C, I>(
-    operation: &str,
-    input: Value,
-    namespace: &StateNamespace,
-    address: &crate::PaneAddressId,
-    session: &crate::AgentSessionId,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-) -> Result<Option<Value>, String>
-where
-    M: crate::mux::Mux,
-    C: crate::Clock,
-    I: crate::IdGenerator,
-{
-    let input = prepare_in_home(operation, parse_operation_input(operation, input)?, runtime)?;
-    let mut store = StateStore::open(runtime.state_directory).map_err(|e| e.to_string())?;
-    let committed = store
-        .transaction(|tx| {
-            if !tx.deferred_message_committed(namespace, address, session, &input.request_id)? {
-                return Ok(None);
-            }
-            let routed = tx.replay_message(
-                namespace,
-                address,
-                &input.request_id,
-                &input.authored_source,
-                input.in_reply_to.as_ref(),
-                input.author_kind,
-            )?;
-            routed
-                .map(|routed| {
-                    tx.check_coordination_replay_fields(
-                        namespace,
-                        &routed.receipt.message_id,
-                        &input.tracking.fingerprint(),
-                    )?;
-                    if let Some(attempt) = &input.disposition_attempt_id
-                        && !tx.deferred_reply_matches_attempt(
-                            namespace,
-                            &routed.receipt.message_id,
-                            attempt,
-                            session,
-                        )?
-                    {
-                        return Err(crate::StoreError::invalid_input(
-                            "reply does not match the committed Delivery Attempt",
-                        ));
-                    }
-                    let outlook = routed_recipient_outlooks(tx, namespace, &routed.recipients)?;
-                    Ok(Committed {
-                        channel: tx.channel_projection(namespace, &routed.receipt.message_id)?,
-                        routed,
-                        outlook,
-                        relay: None,
-                        context_grants: None,
-                        context_request_grant: None,
-                        declined_context_request: None,
-                    })
-                })
-                .transpose()
-        })
-        .map_err(|e| e.to_string())?;
-    let Some(committed) = committed else {
-        return Ok(None);
-    };
-    let (response, _) = present_committed(
-        committed,
-        &mut store,
-        namespace,
-        &input.disposition_attempt_id,
-        runtime,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(response))
+fn pane_author<'a, M, C, I>(runtime: &LifecycleRuntime<'a, M, C, I>) -> Result<&'a str, String> {
+    runtime
+        .current_pane_id
+        .ok_or_else(|| "the current Rex pane is required to resolve the sender".to_owned())
 }
 
 pub(crate) enum PromptMentionOutcome {
@@ -1102,8 +650,8 @@ pub(crate) enum PromptMentionOutcome {
 }
 
 /// Commits the verbatim leading-Mention shorthand used by native prompt hooks.
-/// `None` when the prompt's `#` run names no Herdr workspace: it never
-/// addressed anyone, so it stays the person's own prompt.
+/// `None` when the prompt's `#` run names no Rex session: it never addressed
+/// anyone, so it stays the person's own prompt.
 pub(crate) fn persist_prompt_mention_operation<M, C, I>(
     input: Value,
     runtime: &LifecycleRuntime<'_, M, C, I>,
@@ -1176,10 +724,9 @@ where
         request_context: false,
         decline_context_request: None,
         tracking: input.tracking,
-        preparation: MessagePreparation::MentionHook,
-        review_operator: None,
+        grammar: MessageGrammar::MentionHook,
     };
-    persist_prepared_message_operation(prepared, pane_author(runtime)?, runtime, &workspaces, None)
+    persist_prepared_message_operation(prepared, pane_author(runtime)?, runtime, &workspaces)
         .map(|(_, forwarded)| forwarded)
 }
 
@@ -1266,67 +813,6 @@ impl From<crate::StoreError> for SendError {
     }
 }
 
-/// Safe categories for an operator send failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OperatorSendErrorKind {
-    InvalidInput,
-    Unavailable,
-    Internal,
-}
-
-/// An operator failure with diagnostics retained separately from its public response.
-#[derive(Debug)]
-pub struct OperatorSendError {
-    cause: SendError,
-    kind: OperatorSendErrorKind,
-}
-
-impl OperatorSendError {
-    pub fn kind(&self) -> OperatorSendErrorKind {
-        self.kind
-    }
-
-    pub fn public_message(&self) -> String {
-        match self.kind {
-            OperatorSendErrorKind::InvalidInput => self.cause.to_string(),
-            OperatorSendErrorKind::Unavailable => {
-                "Message service is temporarily unavailable.".to_owned()
-            }
-            OperatorSendErrorKind::Internal => "Message could not be sent.".to_owned(),
-        }
-    }
-}
-
-impl From<SendError> for OperatorSendError {
-    fn from(cause: SendError) -> Self {
-        use crate::StoreErrorKind;
-        let kind = match &cause {
-            SendError::Input(_) | SendError::Refused(_) | SendError::NotAMention => {
-                OperatorSendErrorKind::InvalidInput
-            }
-            SendError::Store(error) => match error.kind() {
-                StoreErrorKind::InvalidInput => OperatorSendErrorKind::InvalidInput,
-                StoreErrorKind::Busy | StoreErrorKind::Storage => {
-                    OperatorSendErrorKind::Unavailable
-                }
-                StoreErrorKind::Conflict
-                | StoreErrorKind::UnsupportedSchema
-                | StoreErrorKind::Internal => OperatorSendErrorKind::Internal,
-            },
-            SendError::Failed(_) => OperatorSendErrorKind::Unavailable,
-        };
-        Self { cause, kind }
-    }
-}
-
-impl std::fmt::Display for OperatorSendError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.cause.fmt(formatter)
-    }
-}
-
-impl std::error::Error for OperatorSendError {}
-
 impl std::fmt::Display for SendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1342,10 +828,9 @@ type PersistedMessage = (Value, Vec<crate::store::ForwardedCopy>);
 
 fn persist_prepared_message_operation<M, C, I>(
     input: PreparedMessageOperation,
-    author_source: Author<'_>,
+    author_pane: &str,
     runtime: &LifecycleRuntime<'_, M, C, I>,
     workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
-    caller: Option<&crate::deferred_commands::Caller>,
 ) -> Result<PersistedMessage, SendError>
 where
     M: crate::mux::Mux,
@@ -1355,36 +840,16 @@ where
     let PreparedMessageOperation {
         request_id,
         authored_source,
-        mut parsed,
+        parsed,
         author_kind,
         in_reply_to,
         disposition_attempt_id,
         context,
         request_context,
         decline_context_request,
-        preparation,
+        grammar,
         tracking,
-        review_operator,
     } = input;
-    let remote = parsed.remote.clone();
-    let relayed_text = if remote.is_empty() {
-        String::new()
-    } else {
-        parsed.body.clone()
-    };
-    if !remote.is_empty()
-        && (context.is_some()
-            || request_context
-            || decline_context_request.is_some()
-            || tracking.present()
-            || in_reply_to.is_some())
-    {
-        return Err(SendError::Input(
-            "a message to an agent on another host is a plain send: it carries no context \
-             and no tracked work"
-                .to_owned(),
-        ));
-    }
     if context.is_some() && author_kind != ActorKind::AgentSession {
         return Err(SendError::Input(
             "a context block requires an agent-authored message (author_kind agent_session)"
@@ -1429,25 +894,9 @@ where
     // A retry returns what the first send committed before anything about the
     // route or its context is read again, so it can never pin or route anew.
     let (author, replayed, tracked_home) = store.transaction(|transaction| {
-        if let Some(caller) = caller {
-            caller.check(transaction, &namespace)?;
-        }
-        if matches!(author_source, Author::Operator)
-            && let Some(target) = &in_reply_to
-        {
-            let route = transaction.message_route(&namespace, target)?;
-            if transaction
-                .direct_message(&namespace, &route.thread_id)?
-                .is_some()
-            {
-                return Err(crate::StoreError::invalid_input(
-                    "channel endpoints cannot target a direct message",
-                ));
-            }
-        }
-        let (author, _) = sending_author(transaction, &namespace, author_source, &replay, runtime)?;
+        let (author, _) = sending_author(transaction, &namespace, author_pane, &replay, runtime)?;
         let replayed =
-            replay.receipt(transaction, &namespace, &author, author_source, &discovered)?;
+            replay.receipt(transaction, &namespace, &author, author_pane, &discovered)?;
         let tracked_home = in_reply_to
             .as_ref()
             .map(|message| transaction.tracked_message(&namespace, message))
@@ -1456,82 +905,22 @@ where
             .map(|tracked| tracked.home);
         Ok((author, replayed, tracked_home))
     })?;
-    let relay = |committed: &Committed| -> Result<(), SendError> {
-        if remote.is_empty() {
-            return Ok(());
-        }
-        let receipt = &committed.routed.receipt;
-        crate::relay::queue(
-            runtime.state_directory,
-            &crate::relay::Sent {
-                namespace: &namespace,
-                sender: &author.alias,
-                message: &receipt.message_id,
-                thread: &receipt.thread_id,
-                text: &relayed_text,
-                now_ms: i64::try_from(runtime.clock.now_unix_ms()).unwrap_or(i64::MAX),
-            },
-            &remote,
-        )
-        .map_err(SendError::Input)
-    };
     if let Some(committed) = replayed {
-        relay(&committed)?;
-        let mut presented = present_committed(
+        return present_committed(
             committed,
             &mut store,
             &namespace,
             &disposition_attempt_id,
             runtime,
-        )?;
-        crate::relay::present(&mut presented.0, &remote);
-        return Ok(presented);
+        );
     }
-    crate::relay::check_size(&author.alias, &remote, &parsed.body).map_err(SendError::Input)?;
-    let grammar_version = preparation.grammar(in_reply_to.as_ref());
-    let plain_channel = preparation == MessagePreparation::OperatorPlain;
-    let direct_reply = store.transaction(|tx| {
-        let Some(target) = &in_reply_to else {
-            return Ok(None);
-        };
-        let route = tx.message_route(&namespace, target)?;
-        let dm = tx.direct_message(&namespace, &route.thread_id)?;
-        if dm.is_some() && (context.is_some() || request_context || tracking.present()) {
-            return Err(crate::StoreError::invalid_input(
-                "direct message replies cannot expand participants or publish coordination",
-            ));
-        }
-        dm.map(|dm| dm.counterpart(&author.address_id)).transpose()
-    })?;
-    if direct_reply.is_some() {
-        let start = skip_whitespace(&authored_source, 0);
-        let end = token_end(&authored_source, start);
-        if authored_source[start..end]
-            .strip_suffix([',', ':'])
-            .unwrap_or(&authored_source[start..end])
-            != "@operator"
-        {
-            return Err(SendError::Input(
-                "a direct message reply must use its bound @operator recipient".to_owned(),
-            ));
-        }
-        parsed.body = authored_source[skip_whitespace(&authored_source, end)..].to_owned();
-        parsed.context_mentions.clear();
-    }
-    let routing = if plain_channel || direct_reply.is_some() {
-        crate::spaces::RoutePlan {
-            sender_label: WorkspaceLabel::from_herdr(namespace.space_id.as_str()),
-            legs: Vec::new(),
-        }
-    } else {
-        crate::spaces::route(
-            &mut store,
-            workspaces,
-            &namespace,
-            (&author.address_id, in_reply_to.as_ref()),
-            &parsed.recipients,
-        )?
-    };
+    let routing = crate::spaces::route(
+        &mut store,
+        workspaces,
+        &namespace,
+        (&author.address_id, in_reply_to.as_ref()),
+        &parsed.recipients,
+    )?;
     // Context is refused before the context pin is written, so a refused
     // cross-workspace send leaves nothing behind.
     if routing.crosses(&namespace.space_id)
@@ -1582,11 +971,10 @@ where
         }
     };
     let routed = store.transaction(|transaction| {
-        if let Some(caller) = caller { caller.check(transaction, &namespace)?; }
         let (author, attribution) =
-            sending_author(transaction, &namespace, author_source, &replay, runtime)?;
+            sending_author(transaction, &namespace, author_pane, &replay, runtime)?;
         // A concurrent retry may have committed since the check above.
-        if let Some(committed) = replay.receipt(transaction, &namespace, &author, author_source, &discovered)? {
+        if let Some(committed) = replay.receipt(transaction, &namespace, &author, author_pane, &discovered)? {
             return Ok(committed);
         }
         let reply_route = in_reply_to
@@ -1625,58 +1013,17 @@ where
                 thread_id
             }
         };
-        let mut recipients = if let Some(peer) = &direct_reply {
-            vec![transaction.routing_address_by_id(&namespace, peer)?]
-        } else if plain_channel || (parsed.recipients.aliases.is_empty() && !remote.is_empty()) {
-            Vec::new()
-        } else {
-            routing.resolve(transaction, &namespace, &author.address_id, runtime.clock.now_unix_ms())?
-        };
-        for name in &remote {
-            let relay_author = transaction.ensure_relay_author(&namespace, &name.author(), &attribution)?;
-            if !recipients.iter().any(|recipient| recipient.address_id == relay_author.address_id) {
-                recipients.push(relay_author);
-            }
-        }
-        let channel_reply = author_kind == ActorKind::AgentSession
-            && reply_route.as_ref().is_some_and(|route| route.reply_mode == crate::DeliveryReplyMode::Channel);
-        let pending_channel = if plain_channel {
-            let members = transaction.channel_members(&namespace)?;
-            if let Some(route) = &reply_route {
-                recipients.extend(transaction.thread_agent_participants(&namespace, &route.thread_id)?);
-            }
-            let candidates = members.iter().any(|member| !recipients.iter().any(|p|p.address_id == member.address_id)
-                && parsed.context_mentions.iter().any(|mention| mention.workspace.is_none() && mention.alias == member.alias));
-            if in_reply_to.is_some() && recipients.is_empty() && !candidates {
-                return Err(crate::StoreError::invalid_input(MISSING_RECIPIENTS));
-            }
-            if candidates { recipients.clear(); }
-            candidates
-        } else { false };
-        if channel_reply {
-            let asker = reply_route.as_ref().and_then(|route| route.asker_for(&author.address_id));
-            let members = transaction.channel_members(&namespace)?;
-            if let Some(member) = members.iter().find(|member| {
-                asker.is_some_and(|asker| asker.address_id == member.address_id)
-                    && member.address_id != author.address_id
-            }) && !recipients.iter().any(|recipient| recipient.address_id == member.address_id) {
-                recipients.push(member.clone());
-            }
-            for member in members {
-                if member.address_id != author.address_id && member.alias != "operator"
-                    && parsed.context_mentions.iter().any(|mention| mention.workspace.is_none() && mention.alias == member.alias)
-                    && !recipients.iter().any(|recipient| recipient.address_id == member.address_id) {
-                    recipients.push(member);
-                }
-            }
-        }
+        let recipients = routing.resolve(
+            transaction,
+            &namespace,
+            &author.address_id,
+            runtime.clock.now_unix_ms(),
+        )?;
         if (in_reply_to.is_some() || context.is_some()) && recipients.iter().any(|r|
             transaction.pane_type(&namespace,&r.address_id).is_ok_and(|kind|kind==crate::PaneType::Terminal)) {
             return Err(crate::StoreError::invalid_input("terminal recipients accept new shell command requests without agent context attachments"));
         }
-        let references = if direct_reply.is_some() || channel_reply || preparation == MessagePreparation::OperatorPlain {
-            Vec::new()
-        } else if author_kind == ActorKind::AgentSession && in_reply_to.is_some() {
+        let references = if author_kind == ActorKind::AgentSession && in_reply_to.is_some() {
             resolve_reply_aliases(transaction, &namespace, &reference_aliases)?
         } else {
             resolve_aliases(transaction, &namespace, &reference_aliases)?
@@ -1694,14 +1041,14 @@ where
             "mention-return/v1"
         } else if author_kind == ActorKind::AgentSession
             && in_reply_to.is_none()
-            && grammar_version == MessageGrammar::Mention
+            && grammar == MessageGrammar::Mention
         {
             // This durable grammar is the explicit provenance for an
             // intent-shaped agent delegation. It prevents ordinary replies or
             // pre-feature messages from being inferred as delegated work.
             "delegated/v1"
         } else {
-            grammar_version.as_str()
+            grammar.as_str()
         };
         let draft = MessageDraft {
             thread_id,
@@ -1776,20 +1123,7 @@ where
                 &attribution,
             )?;
         }
-        let receipt = if pending_channel {
-            transaction.append_pending_channel(&namespace, &draft, &attribution)?
-        } else {
-            transaction.append_message(&namespace, &draft, &attribution)?
-        };
-        if let Some(operator) = &review_operator {
-            transaction.bind_coordination_review_message(
-                &namespace,
-                &request_id,
-                &receipt.message_id,
-                operator,
-                runtime.clock.now_unix_ms(),
-            )?;
-        }
+        let receipt = transaction.append_message(&namespace, &draft, &attribution)?;
         crate::coordination::track_message(transaction, &namespace, &draft, &tracking, disposition_attempt_id.as_ref(), &live, runtime)?;
         if let Some(attempt_id) = &disposition_attempt_id {
             transaction.record_reply_disposition(
@@ -1820,7 +1154,7 @@ where
                     | crate::DeliveryReplyMode::ReturnToSource
             ) {
                 return Err(crate::StoreError::invalid_input(
-                    "a context request rides an agent thread, channel, or one-shot human relay reply",
+                    "a context request rides an agent thread or one-shot human relay reply",
                 ));
             }
             let caller = route
@@ -1996,7 +1330,6 @@ where
             .transpose()?;
         let outlook = routed_recipient_outlooks(transaction, &namespace, &recipients)?;
         Ok(Committed {
-            channel: transaction.channel_projection(&namespace,&draft.message_id)?,
             routed: crate::RoutedMessageReceipt {
                 receipt,
                 recipients,
@@ -2010,18 +1343,13 @@ where
         })
     });
     match routed {
-        Ok(committed) => {
-            relay(&committed)?;
-            let mut presented = present_committed(
-                committed,
-                &mut store,
-                &namespace,
-                &disposition_attempt_id,
-                runtime,
-            )?;
-            crate::relay::present(&mut presented.0, &remote);
-            Ok(presented)
-        }
+        Ok(committed) => present_committed(
+            committed,
+            &mut store,
+            &namespace,
+            &disposition_attempt_id,
+            runtime,
+        ),
         Err(error) => {
             record_snapshot_activation_failure(&fulfillment_grant_ids, &error.to_string(), runtime);
             Err(error.into())
@@ -2030,7 +1358,6 @@ where
 }
 
 struct Committed {
-    channel: Option<crate::store::channel_routing::ChannelProjection>,
     routed: crate::RoutedMessageReceipt,
     outlook: Vec<RecipientOutlook>,
     relay: Option<RelayPresentation>,
@@ -2054,7 +1381,7 @@ impl Replay<'_> {
         transaction: &mut crate::StateTransaction<'_>,
         namespace: &StateNamespace,
         author: &crate::RoutingAddressSnapshot,
-        author_source: Author<'_>,
+        author_pane: &str,
         discovered: &crate::DiscoveredWorktree,
     ) -> Result<Option<Committed>, crate::StoreError> {
         let Some(replay) = transaction.replay_message(
@@ -2072,15 +1399,10 @@ impl Replay<'_> {
             .tracked_message(namespace, &replay.receipt.message_id)?
             .is_some()
         {
-            let Author::Pane(pane_id) = author_source else {
-                return Err(crate::StoreError::invalid_input(
-                    "messages from the person cannot replay pane-owned tracked work",
-                ));
-            };
             crate::context::registered_current_address(
                 transaction,
                 namespace,
-                pane_id,
+                author_pane,
                 discovered,
             )?;
         }
@@ -2092,7 +1414,6 @@ impl Replay<'_> {
         )?;
         let outlook = routed_recipient_outlooks(transaction, namespace, &replay.recipients)?;
         Ok(Some(Committed {
-            channel: transaction.channel_projection(namespace, &replay.receipt.message_id)?,
             routed: replay,
             outlook,
             relay: None,
@@ -2106,7 +1427,7 @@ impl Replay<'_> {
 fn sending_author<M, C, I>(
     transaction: &mut crate::StateTransaction<'_>,
     namespace: &StateNamespace,
-    author_source: Author<'_>,
+    author_pane: &str,
     request: &Replay<'_>,
     runtime: &LifecycleRuntime<'_, M, C, I>,
 ) -> Result<(crate::RoutingAddressSnapshot, MutationAttribution), crate::StoreError>
@@ -2120,13 +1441,7 @@ where
         ));
     }
     let author_kind = request.author_kind;
-    let author = match author_source {
-        Author::Pane(pane_id) => transaction.routing_author_for_pane(namespace, pane_id)?,
-        Author::Operator => transaction.ensure_operator_author(
-            namespace,
-            &MutationAttribution::new(ActorKind::Human, "local-human", runtime.clock.now_unix_ms()),
-        )?,
-    };
+    let author = transaction.routing_author_for_pane(namespace, author_pane)?;
     if author_kind == ActorKind::AgentSession && author.agent_session_id.is_none() {
         return Err(crate::StoreError::invalid_input(
             "an agent-authored message requires a current Agent Session",
@@ -2172,7 +1487,6 @@ where
     M: crate::mux::Mux,
 {
     let Committed {
-        channel,
         routed,
         outlook,
         relay,
@@ -2194,9 +1508,6 @@ where
         ))
     })?;
     let mut response = receipt_json(routed, outlook);
-    if let Some(channel) = channel {
-        response["channel"] = json!(channel);
-    }
     if !forwarded.is_empty() {
         response["forwarded"] = json!(&forwarded);
     }
@@ -2261,42 +1572,10 @@ where
     })
 }
 
-/// Parses a send or reply as its home reads it. A Rex send that names
-/// `@alias@host` reads the host list, and a Rex reply may name a remote
-/// agent of the thread it answers. Every other message reads `@a@b` as it
-/// always has.
-fn prepare_in_home<M, C, I>(
-    operation: &str,
-    input: MessageOperationInput,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-) -> Result<PreparedMessageOperation, String> {
-    let rex = match crate::mux::Endpoint::parse(runtime.session_socket_id).kind {
-        crate::mux::MuxKind::Herdr => false,
-        crate::mux::MuxKind::Rex => true,
-        crate::mux::MuxKind::Hc => false,
-    } && names_remote_host(operation, &json!({"source": input.source}));
-    if rex && operation == "send" {
-        let hosts = crate::relay::Hosts::read()?;
-        return prepare_source_message(input, &hosts);
-    }
-    if let (true, Some(answered)) = (rex, &input.in_reply_to) {
-        let participants = StateStore::open(runtime.state_directory)
-            .and_then(|mut store| {
-                store.transaction(|transaction| {
-                    transaction.relay_participants(runtime.session_socket_id, answered)
-                })
-            })
-            .map_err(|error| error.to_string())?;
-        return prepare_source_message(input, &crate::relay::Participants(participants));
-    }
-    prepare_source_message(input, &crate::relay::NoRemoteHosts)
-}
-
 fn prepare_source_message(
     input: MessageOperationInput,
-    hosts: &dyn RemoteHosts,
 ) -> Result<PreparedMessageOperation, String> {
-    let parsed = parse_mentions_in(&input.source, hosts)?;
+    let parsed = parse_mentions(&input.source)?;
     Ok(PreparedMessageOperation {
         request_id: input.request_id,
         authored_source: input.source,
@@ -2308,8 +1587,7 @@ fn prepare_source_message(
         request_context: input.request_context,
         decline_context_request: input.decline_context_request,
         tracking: input.tracking,
-        preparation: MessagePreparation::Mention,
-        review_operator: None,
+        grammar: MessageGrammar::Mention,
     })
 }
 

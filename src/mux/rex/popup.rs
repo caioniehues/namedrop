@@ -34,24 +34,17 @@ impl<W: Wire> RexMux<W> {
             "process",
             json!({}),
         )?)?;
-        match process.foreground.as_ref() {
-            Some(foreground) if foreground.name == "herdr" => {
-                return Err(MuxError::Unavailable(format!(
-                    "This pane is running Herdr. Use Herdr's own {title}."
-                )));
-            }
-            // A launch typed in the target pane is that pane's foreground
-            // itself. Only the server is proven local: the pane's host is not
-            // checked, so a pane on another host whose remote pid equals ours
-            // is taken as this launch.
-            Some(foreground)
-                if foreground.name == "namedrop" && foreground.pid != std::process::id() =>
-            {
-                return Err(MuxError::Unavailable(format!(
-                    "This pane is running Namedrop. Open {title} from {from}."
-                )));
-            }
-            _ => {}
+        // A launch typed in the target pane is that pane's foreground
+        // itself. Only the server is proven local: the pane's host is not
+        // checked, so a pane on another host whose remote pid equals ours
+        // is taken as this launch.
+        if let Some(foreground) = process.foreground.as_ref()
+            && foreground.name == "namedrop"
+            && foreground.pid != std::process::id()
+        {
+            return Err(MuxError::Unavailable(format!(
+                "This pane is running Namedrop. Open {title} from {from}."
+            )));
         }
         let bounds = match popup.screen {
             PopupScreen::Status => json!({"x": 0.15, "y": 0.15, "w": 0.7, "h": 0.7}),
@@ -72,8 +65,7 @@ impl<W: Wire> RexMux<W> {
     }
 }
 
-/// Each screen's title, as Herdr's menu and the palette name it, and the pane
-/// it is opened from.
+/// Each screen's title, as the palette names it, and the pane it is opened from.
 fn words(screen: PopupScreen) -> (&'static str, &'static str) {
     match screen {
         PopupScreen::Name => ("Name this pane", "the pane to name"),
@@ -83,7 +75,8 @@ fn words(screen: PopupScreen) -> (&'static str, &'static str) {
         ),
         PopupScreen::Doctor => ("Namedrop Doctor", "the pane to check"),
         PopupScreen::Status => ("Agent status", "the agent's pane"),
-        PopupScreen::Tour => ("Namedrop tour", "a pane in the space"),
+        #[allow(unreachable_patterns)]
+        _ => ("Namedrop", "a pane in the space"),
     }
 }
 
@@ -98,7 +91,8 @@ fn popup_argv(popup: &PopupSpec, endpoint: &Endpoint, launcher: &Path) -> Vec<St
         PopupScreen::Manage => "manage",
         PopupScreen::Doctor => "doctor",
         PopupScreen::Status => "status",
-        PopupScreen::Tour => "tour",
+        #[allow(unreachable_patterns)]
+        _ => "doctor",
     };
     vec![
         "/usr/bin/env".into(),
@@ -132,9 +126,9 @@ mod tests {
                 tab: TabId::new("window:w"),
                 terminal: TerminalId::new("terminal:original"),
                 agent: Some(AgentIdentity {
-                    kind: AgentKind::Known(crate::AgentRuntime::Codex),
+                    kind: AgentKind::Known(crate::AgentRuntime::Pi),
                     session: SessionClaim::Reported(crate::AgentSessionId::new("agent-session")),
-                    label: Some("codex".into()),
+                    label: Some("pi".into()),
                 }),
                 state: Some(AgentState::Idle),
                 cwd: None,
@@ -171,11 +165,6 @@ mod tests {
             (
                 PopupScreen::Doctor,
                 "doctor",
-                json!({"x":0.2,"y":0.2,"w":0.6,"h":0.6}),
-            ),
-            (
-                PopupScreen::Tour,
-                "tour",
                 json!({"x":0.2,"y":0.2,"w":0.6,"h":0.6}),
             ),
             (
@@ -285,46 +274,35 @@ mod tests {
     }
 
     #[test]
-    fn herdr_and_any_other_namedrop_foreground_are_refused_before_a_layer_request() {
-        for (screen, herdr, namedrop) in [
+    fn any_other_namedrop_foreground_is_refused_before_a_layer_request() {
+        for (screen, message) in [
             (
                 PopupScreen::Name,
-                "This pane is running Herdr. Use Herdr's own Name this pane.",
                 "This pane is running Namedrop. Open Name this pane from the pane to name.",
             ),
             (
                 PopupScreen::Manage,
-                "This pane is running Herdr. Use Herdr's own Manage Namedrop names and agents.",
                 "This pane is running Namedrop. Open Manage Namedrop names and agents from a pane in the space to manage.",
             ),
             (
                 PopupScreen::Doctor,
-                "This pane is running Herdr. Use Herdr's own Namedrop Doctor.",
                 "This pane is running Namedrop. Open Namedrop Doctor from the pane to check.",
             ),
             (
                 PopupScreen::Status,
-                "This pane is running Herdr. Use Herdr's own Agent status.",
                 "This pane is running Namedrop. Open Agent status from the agent's pane.",
             ),
-            (
-                PopupScreen::Tour,
-                "This pane is running Herdr. Use Herdr's own Namedrop tour.",
-                "This pane is running Namedrop. Open Namedrop tour from a pane in the space.",
-            ),
         ] {
-            for (name, message) in [("herdr", herdr), ("namedrop", namedrop)] {
-                let state = State::new();
-                let launcher = launcher(&state);
-                let mut facts = fixture("idle-login");
-                facts["process"]["foreground"]["name"] = json!(name);
-                let mux = rex(layer_script(facts), &state, Local::default());
-                let error = mux
-                    .open_popup(&popup(screen, &state), &launcher)
-                    .unwrap_err();
-                assert_eq!(error.to_string(), message);
-                assert!(!opened_layer(&mux));
-            }
+            let state = State::new();
+            let launcher = launcher(&state);
+            let mut facts = fixture("idle-login");
+            facts["process"]["foreground"]["name"] = json!("namedrop");
+            let mux = rex(layer_script(facts), &state, Local::default());
+            let error = mux
+                .open_popup(&popup(screen, &state), &launcher)
+                .unwrap_err();
+            assert_eq!(error.to_string(), message);
+            assert!(!opened_layer(&mux));
         }
     }
 
@@ -359,10 +337,6 @@ mod tests {
             (
                 PopupScreen::Status,
                 "This pane is not in a window, so Agent status cannot open over it. Open Agent status from a pane in a window.",
-            ),
-            (
-                PopupScreen::Tour,
-                "This pane is not in a window, so Namedrop tour cannot open over it. Open Namedrop tour from a pane in a window.",
             ),
         ] {
             let state = State::new();

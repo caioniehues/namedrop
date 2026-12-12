@@ -303,16 +303,13 @@ fn register(
     address_id: &str,
     runtime: &LifecycleRuntime<'_, namedrop::mux::fake::FakeMux, FixedClock, SequenceIds>,
 ) {
-    let challenge = issue_registration_challenge(
-        &PaneAddressId::new(address_id),
-        AgentRuntime::Codex,
-        runtime,
-    )
-    .unwrap();
+    let challenge =
+        issue_registration_challenge(&PaneAddressId::new(address_id), AgentRuntime::Pi, runtime)
+            .unwrap();
     execute_integration_operation(
         "register",
         serde_json::json!({
-            "runtime": "codex",
+            "runtime": "pi",
             "protocol_version": "collab/v1",
             "nonce": challenge.nonce,
             "capabilities": complete_capability_profile()

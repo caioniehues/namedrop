@@ -1,33 +1,20 @@
 use namedrop::mux::MuxKind;
 use std::{
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read},
     process::{Command, Stdio},
     sync::OnceLock,
 };
 
-/// The host this process draws its one screen for, whose words the screen
-/// uses: a Herdr popup or a Rex layer. Decided once, by the first caller.
+/// The host this process draws its one screen for. Decided once, by the first caller.
 static HOST: OnceLock<MuxKind> = OnceLock::new();
 
 pub(crate) fn host_for(
     options: &namedrop::cli::RuntimeOptions,
     inherited: &dyn namedrop::mux::home::Inherited,
 ) -> MuxKind {
-    set_host(
-        namedrop::mux::home::resolve(&options.flags(), inherited)
-            .map_or(MuxKind::Herdr, |home| home.kind()),
-    )
-}
-
-/// Records `kind` as the screen's host unless one was recorded already, and
-/// returns the one recorded.
-pub(crate) fn set_host(kind: MuxKind) -> MuxKind {
+    let kind = namedrop::mux::home::resolve(&options.flags(), inherited)
+        .map_or(MuxKind::Rex, |home| home.kind());
     *HOST.get_or_init(|| kind)
-}
-
-/// [`host_for`]'s answer, or Herdr before any screen asked.
-pub(crate) fn host() -> MuxKind {
-    HOST.get().copied().unwrap_or(MuxKind::Herdr)
 }
 
 pub(crate) fn keeps_failed_screen_open(
@@ -35,16 +22,8 @@ pub(crate) fn keeps_failed_screen_open(
     inherited: &dyn namedrop::mux::home::Inherited,
 ) -> bool {
     match host_for(options, inherited) {
-        MuxKind::Herdr => false,
         MuxKind::Rex => true,
-        MuxKind::Hc => true,
     }
-}
-
-pub(crate) fn wait_for_key() -> Result<(), String> {
-    eprint!("\nPress any key to close: ");
-    io::stderr().flush().map_err(|e| e.to_string())?;
-    read_close_key()
 }
 
 pub(crate) fn read_close_key() -> Result<(), String> {
@@ -84,13 +63,7 @@ impl InputMode {
             .map_err(|error| error.to_string())?
             .success()
         {
-            return Err(host()
-                .text(
-                    "Could not enable interactive popup input",
-                    "Could not enable interactive screen input",
-                    "Could not enable interactive screen input",
-                )
-                .to_owned());
+            return Err("Could not enable interactive screen input".to_owned());
         }
         Ok(guard)
     }

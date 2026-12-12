@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
@@ -22,9 +22,6 @@ const NOTICE_SCAN_BUDGET: Duration = Duration::from_millis(100);
 /// How much of the transcript's end the Stop reads for the tasks its turn
 /// started.
 const TURN_SCAN_BYTES: u64 = 8 * 1024 * 1024;
-/// How long the worker waits for Claude Code to record how every Stop hook
-/// of this Stop ended. It writes that record as soon as the last hook exits.
-const STOP_OUTCOME_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize, Serialize)]
 struct StopInput {
@@ -67,8 +64,7 @@ fn deadline(milliseconds: u64) {
 }
 
 /// Hands a Stop to the detached worker when the session holds a claim the
-/// prompt hook armed, and every Claude Code Stop, whose worker records the
-/// turn's end for delivery.
+/// prompt hook armed.
 pub fn run(state: &Path, inherited: &dyn Inherited) {
     deadline(250);
     let ended_at_ms = SystemClock.now_unix_ms();
@@ -96,7 +92,7 @@ pub fn run(state: &Path, inherited: &dyn Inherited) {
         input.turn().as_ref(),
         names_notice,
     );
-    if !settles && !input.is_claude() {
+    if !settles {
         return;
     }
     let transcript_end = input.transcript_path.as_ref().and_then(|path| {
@@ -177,35 +173,10 @@ pub fn run_worker(state: &Path, inherited: &dyn Inherited) {
             std::process::exit(0);
         });
     }
-    let outcome = match (
-        &captured.input.prompt_id,
-        &captured.input.transcript_path,
-        captured.transcript_end,
-    ) {
-        (Some(_), Some(path), Some(from)) => stop_hook_outcome(path, from),
-        _ => None,
-    };
-    if outcome == Some(StopOutcome::Continued) {
-        return;
-    }
-    // Only now is the turn known to be over: a Stop another hook blocked
-    // continues it. A hook slower than the wait may still block, so with no
-    // outcome the turn counts as running, and its mail waits on Herdr's status
-    // or the turn's next Stop.
-    let ended = captured.input.is_claude() && outcome == Some(StopOutcome::Ended);
-    if ended {
-        namedrop::turn_phase::record(
-            state,
-            &captured.socket,
-            &captured.input.session_id,
-            namedrop::turn_phase::TurnEdge::Stop,
-            captured.ended_at_ms,
-        );
-    }
     if captured.settles {
         settle_stop(state, &captured, inherited);
     }
-    if ended && let Some(space) = &captured.space {
+    if let Some(space) = &captured.space {
         wake_waiting_mail(state, &captured.socket, space, &captured.input.session_id);
     }
 }
@@ -243,71 +214,12 @@ fn settle_stop(state: &Path, captured: &CapturedStop, inherited: &dyn Inherited)
     );
 }
 
-/// Herdr sends no status change when a session ends its turn with background
-/// agents still running, so the Stop's worker starts the drain that mail for
-/// the session waits on.
+/// Starts the mailbox drain that mail waiting on the session depends on once
+/// its turn stops.
 fn wake_waiting_mail(state: &Path, socket: &str, space: &str, session: &str) {
     if namedrop::mail_waits_for_session(state, socket, space, session) {
         let _ =
             crate::schedule_mailbox_workers(state, socket, space, crate::AfterScheduling::Return);
-    }
-}
-
-/// How a Stop's hooks ended. Claude Code records it after the transcript's
-/// end at the Stop: a "Stop hook feedback" prompt when one blocked, then a
-/// `stop_hook_summary`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StopOutcome {
-    Ended,
-    /// Another Stop hook blocked this Stop, so Claude Code continues the turn
-    /// and the text this Stop carries is not its final message. The turn's
-    /// next Stop settles the claim instead.
-    Continued,
-}
-
-fn stop_outcome(record: &Value) -> Option<StopOutcome> {
-    if record["type"] == "user"
-        && record["isMeta"] == true
-        && record["message"]["content"]
-            .as_str()
-            .is_some_and(|content| content.starts_with("Stop hook feedback:"))
-    {
-        return Some(StopOutcome::Continued);
-    }
-    (record["type"] == "system" && record["subtype"] == "stop_hook_summary")
-        .then_some(StopOutcome::Ended)
-}
-
-/// The first outcome Claude Code records after `from`, or `None` when it
-/// records none in time or the transcript can't be read.
-fn stop_hook_outcome(path: &Path, from: u64) -> Option<StopOutcome> {
-    let until = Instant::now() + STOP_OUTCOME_WAIT;
-    loop {
-        let mut bytes = Vec::new();
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .and_then(|mut file| {
-                file.seek(SeekFrom::Start(from))?;
-                file.take(MAX_INPUT_BYTES).read_to_end(&mut bytes)
-            })
-            .ok()?;
-        let complete = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(&[][..], |end| &bytes[..end]);
-        if let Some(found) = complete
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find_map(|record| stop_outcome(&record))
-        {
-            return Some(found);
-        }
-        if Instant::now() >= until {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -361,17 +273,20 @@ fn stop_identity_prefix(bytes: &[u8]) -> Option<StopInput> {
         "last_assistant_message".to_owned(),
         Value::String(String::new()),
     );
+    let mut found = None;
     loop {
         whitespace(bytes, &mut offset);
-        let Value::String(key) = value(bytes, &mut offset)? else {
-            return None;
+        let Some(Value::String(key)) = value(bytes, &mut offset) else {
+            break;
         };
         whitespace(bytes, &mut offset);
         if bytes.get(offset) != Some(&b':') {
-            return None;
+            break;
         }
         offset += 1;
-        let item = value(bytes, &mut offset)?;
+        let Some(item) = value(bytes, &mut offset) else {
+            break;
+        };
         if matches!(
             key.as_str(),
             "hook_event_name" | "session_id" | "prompt_id" | "turn_id" | "transcript_path"
@@ -383,22 +298,18 @@ fn stop_identity_prefix(bytes: &[u8]) -> Option<StopInput> {
             && input.hook_event_name == "Stop"
             && !input.session_id.trim().is_empty()
         {
-            return Some(input);
+            found = Some(input);
         }
         whitespace(bytes, &mut offset);
         if bytes.get(offset) != Some(&b',') {
-            return None;
+            break;
         }
         offset += 1;
     }
+    found
 }
 
 impl StopInput {
-    /// A Claude Code Stop carries a prompt id and no turn id.
-    fn is_claude(&self) -> bool {
-        self.prompt_id.is_some() && self.turn_id.is_none()
-    }
-
     fn turn(&self) -> Option<HostTurn> {
         HostTurn::from_ids(self.prompt_id.as_deref(), self.turn_id.as_deref())
     }
@@ -467,23 +378,6 @@ impl StopInput {
             if record["type"] == "assistant" && record["sessionId"] == self.session_id {
                 text = content_text(&record["message"]["content"], "text");
             }
-            if let Some(turn_id) = self.turn_id.as_deref() {
-                let message = &record["payload"];
-                if record["type"] == "response_item"
-                    && message["type"] == "message"
-                    && message["role"] == "assistant"
-                    && message["phase"] == "final_answer"
-                    && message["internal_chat_message_metadata_passthrough"]["turn_id"] == turn_id
-                {
-                    text = content_text(&message["content"], "output_text");
-                }
-                if record["type"] == "event_msg"
-                    && message["type"] == "task_complete"
-                    && message["turn_id"] == turn_id
-                {
-                    text = message["last_agent_message"].as_str().map(str::to_owned);
-                }
-            }
         }
         text
     }
@@ -511,38 +405,49 @@ mod tests {
     }
 
     #[test]
-    fn recorded_host_stop_payloads_supply_the_final_text() {
-        for (fixture, expected) in [
+    fn stop_payloads_supply_the_final_text() {
+        for (payload, expected) in [
             (
-                include_str!("../tests/fixtures/terminal-relay/claude-2.1.316-stop.json"),
-                "Hi! I'm @claude in this Namedrop testbed. What can I help you with?",
+                json!({
+                    "hook_event_name": "Stop",
+                    "session_id": "session-1",
+                    "prompt_id": "prompt-1",
+                    "transcript_path": "/tmp/transcript.jsonl",
+                    "last_assistant_message": "Hi! What can I help you with?"
+                }),
+                "Hi! What can I help you with?",
             ),
             (
-                include_str!("../tests/fixtures/terminal-relay/codex-0.164.0-stop.json"),
-                "Hi! What can I help with?",
+                json!({
+                    "hook_event_name": "Stop",
+                    "session_id": "session-2",
+                    "turn_id": "turn-1",
+                    "transcript_path": "/tmp/transcript.jsonl",
+                    "last_assistant_message": "Done."
+                }),
+                "Done.",
             ),
         ] {
-            let input = read_input(fixture.as_bytes()).unwrap();
+            let input = parse(payload);
             assert_eq!(input.final_text(None).text, expected);
         }
     }
 
     #[test]
-    fn oversized_recorded_host_payloads_keep_identity_and_discard_text() {
-        for fixture in [
-            include_str!("../tests/fixtures/terminal-relay/claude-2.1.316-stop.json"),
-            include_str!("../tests/fixtures/terminal-relay/codex-0.164.0-stop.json"),
+    fn oversized_stop_payloads_keep_identity_and_discard_text() {
+        for serialized in [
+            r#"{"hook_event_name":"Stop","session_id":"session-1","prompt_id":"prompt-1","transcript_path":"/tmp/transcript-1.jsonl","last_assistant_message":"short"}"#,
+            r#"{"hook_event_name":"Stop","session_id":"session-2","turn_id":"turn-2","transcript_path":"/tmp/transcript-2.jsonl","last_assistant_message":"short"}"#,
         ] {
-            let original = read_input(fixture.as_bytes()).unwrap();
-            let oversized = fixture.replace(
-                &serde_json::to_string(original.last_assistant_message.as_ref().unwrap()).unwrap(),
+            let original = read_input(serialized.as_bytes()).unwrap();
+            let oversized = serialized.replace(
+                "\"short\"",
                 &serde_json::to_string(&"x".repeat(MAX_INPUT_BYTES as usize + 100)).unwrap(),
             );
             let bounded = read_input(oversized.as_bytes()).unwrap();
             assert_eq!(bounded.session_id, original.session_id);
             assert_eq!(bounded.prompt_id, original.prompt_id);
             assert_eq!(bounded.turn_id, original.turn_id);
-            // Kept so the worker can still learn whether the turn ended.
             assert_eq!(bounded.transcript_path, original.transcript_path);
             assert_eq!(bounded.final_text(None).text, "");
         }
@@ -570,34 +475,6 @@ mod tests {
             assert!(read_input(value.to_string().as_bytes()).is_none());
         }
         assert!(read_input(vec![b' '; MAX_INPUT_BYTES as usize + 1].as_slice()).is_none());
-    }
-
-    #[test]
-    fn recorded_claude_transcript_supplies_only_the_last_assistant_text() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/terminal-relay/claude-2.1.316-transcript.jsonl");
-        let input = parse(
-            json!({"hook_event_name":"Stop", "session_id":"test-session", "transcript_path":fixture}),
-        );
-        assert_eq!(
-            input.final_text(None).text,
-            "Would you prefer tea or coffee?"
-        );
-    }
-
-    #[test]
-    fn transcript_fallback_requires_the_codex_turn_and_ignores_later_turns() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/terminal-relay/codex-0.164.0-transcript.jsonl");
-        let input = parse(
-            json!({"hook_event_name":"Stop", "session_id":"codex-session-id", "turn_id":"codex-turn-id", "transcript_path":fixture}),
-        );
-        assert_eq!(input.final_text(None).text, "Hi! What can I help with?");
-        let other = StopInput {
-            turn_id: Some("different-turn".into()),
-            ..input
-        };
-        assert_eq!(other.final_text(None).text, "");
     }
 
     #[test]

@@ -6,18 +6,12 @@ mod binary;
 #[path = "support/cleanup.rs"]
 mod cleanup;
 
-#[path = "support/codex_app_server.rs"]
-mod codex_app_server;
-#[path = "support/executable.rs"]
-mod executable;
 #[path = "support/sync_cell.rs"]
 mod sync_cell;
-#[path = "support/update_profile.rs"]
-mod update_profile;
 
 use namedrop::mux::{
-    AgentKind, Depth, Effect, InputOutcome, MuxError, PaneProcess,
-    fake::{CHECKOUT_LISTINGS, FakeMux, Read, ScopeKind, SentInput, StrictSpace, Takes},
+    Depth, Effect, InputOutcome, MuxError,
+    fake::{CHECKOUT_LISTINGS, FakeMux, ScopeKind, SentInput, StrictSpace, Takes},
 };
 use namedrop::*;
 use serde_json::json;
@@ -34,487 +28,37 @@ use sync_cell::{Cell, RefCell};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// The U6 review's F3: a registered Rex module that Doctor cannot confirm is
+/// reported as a notice that needs attention.
 #[test]
-fn cached_update_is_informational_and_doctor_remains_healthy_and_read_only() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
+fn doctor_reports_an_unconfirmed_rex_module_as_a_notice() {
+    let endpoint = "rex:/tmp/u6-doctor-never-listens.sock";
+    let f = Fixture::at(endpoint);
+    let record = f.home.join(".config/namedrop/rex.json");
+    let _ = fs::remove_file(&record);
     f.register();
-    let baseline = diagnose_collaboration(&f.runtime());
-    assert_eq!(baseline.status, HealthStatus::Healthy, "{baseline:?}");
-    let cache = json!({"schema_version":1,"checked_at":100,"last_success_at":90,"last_error":"offline",
-        "source":{"owner":"owner","repo":"repo","requested_ref":"main","resolved_commit":"a".repeat(40),"subdir":""},
-        "remote_commit":"b".repeat(40),"remote_version":"9.10.0"});
-    fs::write(f.root.join("update-check.json"), cache.to_string()).unwrap();
-    let before = fs::read(f.root.join("namedrop.sqlite3")).unwrap();
-    let report = diagnose_collaboration(&f.runtime());
-    assert_eq!(report.status, HealthStatus::Healthy);
-    let update = report
-        .issues
-        .iter()
-        .find(|issue| issue.code == "ND-UPDATE-001")
-        .unwrap();
-    assert_eq!(update.severity, HealthSeverity::Info);
-    assert!(update.summary.contains("9.10.0"));
-    assert!(update.summary.contains(env!("CARGO_PKG_VERSION")));
-    assert_eq!(update.diagnostic["last_success_at"], 90);
-    assert_eq!(update.diagnostic["last_error"], "offline");
-    let text = render_health_report_to_text(&report);
-    // The baseline's one note, which names the Claude Code program, comes last
-    // in both, after the update notice.
-    let mut quiet = baseline.clone();
-    quiet.issues.retain(|issue| issue.code != "ND-MODEL-002");
-    assert!(text.starts_with(&render_health_report_to_text(&quiet)));
-    let baseline_text = render_health_report_to_text(&baseline);
-    let note = baseline_text.lines().last().unwrap();
-    assert!(
-        note.starts_with("Namedrop's own Claude Code calls run"),
-        "{baseline_text}"
+    let healthy = diagnose_collaboration(&f.runtime());
+    assert_eq!(
+        healthy.status,
+        HealthStatus::Healthy,
+        "{endpoint}: {healthy:?}"
     );
-    assert_eq!(text.lines().last(), Some(note), "{text}");
-    assert!(text.contains("herdr plugin action invoke update --plugin namedrop"));
-    assert_eq!(before, fs::read(f.root.join("namedrop.sqlite3")).unwrap());
-    assert!(!f.root.join("update-notice.json").exists());
-    let runtime = LifecycleRuntime {
-        workspace_id: Some("workspace-1"),
-        ..f.runtime()
-    };
-    assert!(
-        request_doctor_assistance(&runtime, "session-old")
-            .unwrap_err()
-            .contains("No issues remain")
-    );
-
-    for version in [
-        env!("CARGO_PKG_VERSION"),
-        "0.99.0",
-        "9.0.0\nmalice",
-        "9.0.0\"",
-        "\u{1b}[31m9.0.0",
-        &"9".repeat(10_000),
-    ] {
-        let mut cache = cache.clone();
-        cache["remote_version"] = version.into();
-        fs::write(f.root.join("update-check.json"), cache.to_string()).unwrap();
-        assert!(
-            !diagnose_collaboration(&f.runtime())
-                .issues
-                .iter()
-                .any(|issue| issue.code == "ND-UPDATE-001")
-        );
-    }
-}
-
-#[test]
-fn standalone_doctor_uses_download_guidance_without_a_herdr_command() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
-    f.register();
-    fs::create_dir_all(f.root.join("runtime")).unwrap();
-    fs::write(f.root.join("runtime/owner"), "standalone\n").unwrap();
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
     fs::write(
-        f.root.join("update-check.json"),
-        json!({
-            "schema_version":1, "checked_at":100, "last_success_at":100,
-            "last_error":null, "remote_version":"9.10.0"
-        })
-        .to_string(),
+        &record,
+        json!({"module": f.root.join("namedrop.lua"), "config": f.root.join("init.lua"), "line": "inserted", "server": endpoint})
+            .to_string(),
     )
     .unwrap();
     let report = diagnose_collaboration(&f.runtime());
-    let update = report
+    let module = report
         .issues
         .iter()
-        .find(|issue| issue.code == "ND-UPDATE-001")
+        .find(|i| i.code == "ND-REX-001")
         .unwrap();
-    assert!(
-        update
-            .explanation
-            .contains("Update: download Namedrop 9.10.0 and run sh scripts/install.sh"),
-        "{update:?}"
-    );
-    assert_eq!(update.repair.command, None);
-    assert!(!render_health_report_to_text(&report).contains("herdr plugin action invoke update"));
-}
-
-#[test]
-fn invalid_update_settings_are_visible_in_doctor_and_stop_namedrops_claude_calls() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
-    f.register();
-    let path = f
-        .home
-        .join(".config/herdr/plugins/config/namedrop/settings.json");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    for settings in [
-        "{",
-        "{\"check_for_update\":false}",
-        "{\"check_for_updates\":\"false\"}",
-    ] {
-        fs::write(&path, settings).unwrap();
-        let report = diagnose_collaboration(&f.runtime());
-        // The update check alone is no health failure. Namedrop's own Claude
-        // Code calls fail closed on the same file, which does need attention.
-        assert_eq!(report.status, HealthStatus::NeedsAttention, "{report:?}");
-        let claude = report
-            .issues
-            .iter()
-            .find(|issue| issue.code == "ND-MODEL-002")
-            .unwrap();
-        assert_eq!(claude.severity, HealthSeverity::Notice, "{claude:?}");
-        assert!(
-            report
-                .issues
-                .iter()
-                .all(|issue| issue.code == "ND-MODEL-002" || issue.severity == HealthSeverity::Info),
-            "{report:?}"
-        );
-        let setting = report
-            .issues
-            .iter()
-            .find(|issue| issue.code == "ND-UPDATE-002")
-            .unwrap();
-        assert_eq!(setting.severity, HealthSeverity::Info);
-        assert_eq!(setting.diagnostic["path"], path.to_string_lossy().as_ref());
-    }
-    fs::write(path, "{\"check_for_updates\":false}").unwrap();
-    assert!(
-        !diagnose_collaboration(&f.runtime())
-            .issues
-            .iter()
-            .any(|issue| issue.code.starts_with("ND-UPDATE-"))
-    );
-}
-
-#[test]
-fn doctor_names_the_claude_command_namedrop_runs() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
-    f.register();
-    let claude = |report: &HealthReport| {
-        report
-            .issues
-            .iter()
-            .find(|issue| issue.code == "ND-MODEL-002")
-            .cloned()
-    };
-    let path = f
-        .home
-        .join(".config/herdr/plugins/config/namedrop/settings.json");
-    let launcher = f.home.join("claude-launcher");
-    executable::write_executable(&launcher, "#!/bin/sh\n");
-    // Safety: update_profile::isolate runs this test alone in a child process.
-    unsafe {
-        std::env::set_var("PATH", &f.root);
-        std::env::remove_var("NAMEDROP_AGENT_STATUS_CLAUDE_BIN");
-    }
-    let unset = diagnose_collaboration(&f.runtime());
-    assert_eq!(unset.status, HealthStatus::Healthy, "{unset:?}");
-    let default = claude(&unset).unwrap();
-    assert_eq!(default.severity, HealthSeverity::Info);
-    assert_eq!(
-        default.summary,
-        "Namedrop's own Claude Code calls run claude. Doctor found no executable on PATH or in ~/.local/bin."
-    );
-    assert!(
-        default
-            .explanation
-            .contains("because the Namedrop settings file sets no claude_command"),
-        "{default:?}"
-    );
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, json!({"claude_command": launcher}).to_string()).unwrap();
-    let report = diagnose_collaboration(&f.runtime());
-    assert_eq!(report.status, HealthStatus::Healthy, "{report:?}");
-    assert!(
-        !report
-            .issues
-            .iter()
-            .any(|issue| issue.code == "ND-UPDATE-002"),
-        "claude_command is a known setting: {report:?}"
-    );
-    let set = claude(&report).unwrap();
-    assert_eq!(set.severity, HealthSeverity::Info);
-    assert_eq!(
-        set.summary,
-        format!(
-            "Namedrop's own Claude Code calls run {}.",
-            launcher.display()
-        )
-    );
-    assert_eq!(set.diagnostic["path"], path.to_string_lossy().as_ref());
-    // A program that cannot run needs attention: the calls fail.
-    fs::write(&path, r#"{"claude_command":""}"#).unwrap();
-    let report = diagnose_collaboration(&f.runtime());
-    assert_eq!(report.status, HealthStatus::NeedsAttention, "{report:?}");
-    let invalid = claude(&report).unwrap();
-    assert_eq!(invalid.severity, HealthSeverity::Notice);
-    assert_eq!(
-        invalid.summary,
-        "Namedrop's own Claude Code calls cannot run."
-    );
-    assert!(
-        invalid.explanation.contains("claude_command is empty"),
-        "{invalid:?}"
-    );
-    assert!(
-        invalid.repair.prompt.contains("Fix claude_command"),
-        "{invalid:?}"
-    );
-    // So does a claude_command in the file this install does not read.
-    fs::remove_file(&path).unwrap();
-    let standalone = f.home.join(".config/namedrop/settings.json");
-    fs::create_dir_all(standalone.parent().unwrap()).unwrap();
-    fs::write(&standalone, json!({"claude_command": launcher}).to_string()).unwrap();
-    let report = diagnose_collaboration(&f.runtime());
-    assert_eq!(report.status, HealthStatus::NeedsAttention, "{report:?}");
-    let misplaced = claude(&report).unwrap();
-    assert_eq!(misplaced.severity, HealthSeverity::Notice);
-    // The target is the file the reason is about: here, the misplaced one.
-    assert_eq!(
-        misplaced.diagnostic["path"],
-        standalone.to_string_lossy().as_ref(),
-        "{misplaced:?}"
-    );
-    assert!(
-        misplaced.explanation.contains(&format!(
-            "claude_command is set in {}, but this install reads {}",
-            standalone.display(),
-            path.display()
-        )),
-        "{misplaced:?}"
-    );
-    // And a settings file that exists but cannot be read: one that does not
-    // parse, and a link that leads nowhere.
-    fs::write(&standalone, r#"{"claude_command":"claude-launcher",}"#).unwrap();
-    let unreadable = claude(&diagnose_collaboration(&f.runtime())).unwrap();
-    assert_eq!(
-        unreadable.severity,
-        HealthSeverity::Notice,
-        "{unreadable:?}"
-    );
-    assert!(
-        unreadable
-            .explanation
-            .contains("is invalid, so Namedrop cannot tell"),
-        "{unreadable:?}"
-    );
-    fs::remove_file(&standalone).unwrap();
-    std::os::unix::fs::symlink(f.home.join("nowhere.json"), &path).unwrap();
-    let dangling = claude(&diagnose_collaboration(&f.runtime())).unwrap();
-    assert_eq!(dangling.severity, HealthSeverity::Notice, "{dangling:?}");
-    assert!(
-        dangling
-            .explanation
-            .contains(&format!("{} is invalid", path.display())),
-        "{dangling:?}"
-    );
-}
-
-#[test]
-fn doctor_names_the_claude_command_from_the_runtime_home() {
-    let f = Fixture::new();
-    let process_home = f.root.join("process-home");
-    if update_profile::isolate(&f.root, &process_home) {
-        return;
-    }
-    f.register();
-    let claude = f.home.join(".local/bin/claude");
-    fs::create_dir_all(claude.parent().unwrap()).unwrap();
-    executable::write_executable(&claude, "#!/bin/sh\n");
-    // Safety: update_profile::isolate runs this test alone in a child process.
-    unsafe {
-        std::env::set_var("PATH", &f.root);
-        std::env::remove_var("NAMEDROP_AGENT_STATUS_CLAUDE_BIN");
-    }
-    let report = diagnose_collaboration(&f.runtime());
-    let finding = report
-        .issues
-        .iter()
-        .find(|issue| issue.code == "ND-MODEL-002")
-        .unwrap();
-    assert_eq!(finding.severity, HealthSeverity::Info);
-    assert_eq!(
-        finding.summary,
-        format!("Namedrop's own Claude Code calls run {}.", claude.display())
-    );
-}
-
-/// Doctor reads the settings under the runtime's home, which is this
-/// process's own in production. A test's Doctor therefore never reads the
-/// machine's settings, which could otherwise turn its status.
-#[test]
-fn doctor_reads_claude_settings_under_the_runtimes_home() {
-    let f = Fixture::new();
-    let machine = f.root.join("machine-home");
-    if update_profile::isolate(&f.root, &machine) {
-        return;
-    }
-    f.register();
-    for broken in [
-        machine.join(".config/herdr/plugins/config/namedrop/settings.json"),
-        machine.join(".config/namedrop/settings.json"),
-    ] {
-        fs::create_dir_all(broken.parent().unwrap()).unwrap();
-        fs::write(&broken, "{").unwrap();
-    }
-    let report = diagnose_collaboration(&f.runtime());
-    let claude = report
-        .issues
-        .iter()
-        .find(|issue| issue.code == "ND-MODEL-002")
-        .unwrap();
-    assert_eq!(claude.severity, HealthSeverity::Info, "{claude:?}");
-    assert_eq!(report.status, HealthStatus::Healthy, "{report:?}");
-}
-
-/// The U10 review's F5: an owner that is not `standalone` or `herdr`, an
-/// empty one, or a directory, keeps Herdr's settings file and notice. Doctor
-/// names Herdr's file for invalid settings and never blames an owner it
-/// cannot read on settings.json.
-#[test]
-fn doctor_keeps_herdrs_settings_and_notice_under_an_invalid_owner() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
-    f.register();
-    let herdr = f
-        .home
-        .join(".config/herdr/plugins/config/namedrop/settings.json");
-    fs::create_dir_all(herdr.parent().unwrap()).unwrap();
-    let standalone = f.home.join(".config/namedrop/settings.json");
-    fs::create_dir_all(standalone.parent().unwrap()).unwrap();
-    fs::write(&standalone, "{").unwrap();
-    let owner = f.root.join("runtime/owner");
-    fs::create_dir_all(owner.parent().unwrap()).unwrap();
-    for (label, contents) in [
-        ("Herdr", Some(&b"Herdr\n"[..])),
-        ("empty", Some(&b""[..])),
-        ("not UTF-8", Some(&b"\xffstandalone"[..])),
-        ("a directory", None),
-    ] {
-        let _ = fs::remove_file(&owner);
-        let _ = fs::remove_dir(&owner);
-        match contents {
-            Some(contents) => fs::write(&owner, contents).unwrap(),
-            None => fs::create_dir(&owner).unwrap(),
-        }
-        fs::write(&herdr, "{\"check_for_updates\":true}").unwrap();
-        fs::write(
-            f.root.join("update-check.json"),
-            json!({"schema_version":1, "checked_at":100, "last_success_at":100,
-                "last_error":null, "remote_version":"9.10.0"})
-            .to_string(),
-        )
-        .unwrap();
-        let report = diagnose_collaboration(&f.runtime());
-        assert!(
-            !report
-                .issues
-                .iter()
-                .any(|issue| issue.code == "ND-UPDATE-002"),
-            "{label}: {report:?}"
-        );
-        let update = report
-            .issues
-            .iter()
-            .find(|issue| issue.code == "ND-UPDATE-001")
-            .unwrap_or_else(|| panic!("{label}: no update notice: {report:?}"));
-        assert!(
-            update.explanation.contains(
-                "Run `herdr plugin action invoke update --plugin namedrop` from a plain shell tab."
-            ),
-            "{label}: {update:?}"
-        );
-        assert_eq!(
-            update.repair.command.as_deref(),
-            Some(
-                &[
-                    "herdr", "plugin", "action", "invoke", "update", "--plugin", "namedrop"
-                ]
-                .map(str::to_owned)[..]
-            ),
-            "{label}"
-        );
-        // Namedrop's own Claude Code calls cannot tell which file applies, and
-        // Doctor points at the owner, not at a settings file.
-        let claude = diagnose_collaboration(&f.runtime())
-            .issues
-            .into_iter()
-            .find(|issue| issue.code == "ND-MODEL-002")
-            .unwrap();
-        assert_eq!(
-            claude.severity,
-            HealthSeverity::Notice,
-            "{label}: {claude:?}"
-        );
-        assert_eq!(
-            claude.diagnostic["path"],
-            owner.to_string_lossy().as_ref(),
-            "{label}"
-        );
-        fs::write(&herdr, "{").unwrap();
-        let setting = diagnose_collaboration(&f.runtime())
-            .issues
-            .into_iter()
-            .find(|issue| issue.code == "ND-UPDATE-002")
-            .unwrap_or_else(|| panic!("{label}: invalid Herdr settings unreported"));
-        assert_eq!(
-            setting.diagnostic["path"],
-            herdr.to_string_lossy().as_ref(),
-            "{label}"
-        );
-        assert!(setting.explanation.contains("Fix settings.json"), "{label}");
-    }
-}
-
-/// The U6 review's F3: Doctor reads the Rex module only on a Rex endpoint,
-/// and a module it cannot confirm is a notice that needs attention.
-#[test]
-fn doctor_reports_an_unconfirmed_rex_module_as_a_notice_and_only_on_rex() {
-    for endpoint in ["socket-a", "rex:/tmp/u6-doctor-never-listens.sock"] {
-        let f = Fixture::at(endpoint);
-        if update_profile::isolate(&f.root, &f.home) {
-            return;
-        }
-        // The isolated run gives every fixture one root, so each endpoint
-        // starts with no registration.
-        let record = f.home.join(".config/namedrop/rex.json");
-        let _ = fs::remove_file(&record);
-        f.register();
-        let healthy = diagnose_collaboration(&f.runtime());
-        assert_eq!(
-            healthy.status,
-            HealthStatus::Healthy,
-            "{endpoint}: {healthy:?}"
-        );
-        fs::create_dir_all(record.parent().unwrap()).unwrap();
-        fs::write(
-            &record,
-            json!({"module": f.root.join("namedrop.lua"), "config": f.root.join("init.lua"), "line": "inserted", "server": endpoint})
-                .to_string(),
-        )
-        .unwrap();
-        let report = diagnose_collaboration(&f.runtime());
-        let module = report.issues.iter().find(|i| i.code == "ND-REX-001");
-        if !endpoint.starts_with("rex:") {
-            assert!(module.is_none(), "{module:?}");
-            assert_eq!(report.status, HealthStatus::Healthy);
-            continue;
-        }
-        let module = module.unwrap();
-        assert_eq!(module.severity, HealthSeverity::Notice, "{module:?}");
-        assert_eq!(module.summary, "The Rex module is not confirmed.");
-        assert_eq!(report.status, HealthStatus::NeedsAttention);
-    }
+    assert_eq!(module.severity, HealthSeverity::Notice, "{module:?}");
+    assert_eq!(module.summary, "The Rex module is not confirmed.");
+    assert_eq!(report.status, HealthStatus::NeedsAttention);
 }
 
 struct Fixture {
@@ -530,11 +74,11 @@ impl Fixture {
     }
     /// The fixture's world and state under `endpoint`.
     fn at(endpoint: &'static str) -> Self {
-        let root = update_profile::root(std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "namedrop-health-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
+        ));
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
         Self {
@@ -598,48 +142,20 @@ impl Fixture {
             })
             .unwrap();
         let challenge =
-            issue_registration_challenge(&address, AgentRuntime::ClaudeCode, &self.runtime())
-                .unwrap();
-        execute_integration_operation("register",json!({"runtime":"claude-code","protocol_version":"collab/v1","nonce":challenge.nonce,"capabilities":complete_capability_profile()}),&self.runtime()).unwrap();
+            issue_registration_challenge(&address, AgentRuntime::Pi, &self.runtime()).unwrap();
+        execute_integration_operation("register",json!({"runtime":"pi","protocol_version":"collab/v1","nonce":challenge.nonce,"capabilities":complete_capability_profile()}),&self.runtime()).unwrap();
         install_integration_package(
             &self.home,
-            AgentRuntime::ClaudeCode,
+            AgentRuntime::Pi,
             &fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
             &self.root,
         )
         .unwrap();
     }
 }
-impl Fixture {
-    fn stage_runtime(&self, active: &[u8], built: Option<&[u8]>, launcher: bool) -> PathBuf {
-        use sha2::Digest;
-        let digest = namedrop::lower_hex(&sha2::Sha256::digest(active));
-        let runtime = self.root.join("runtime");
-        let release = runtime.join("releases").join(&digest);
-        fs::create_dir_all(&release).unwrap();
-        fs::write(release.join("namedrop"), active).unwrap();
-        std::os::unix::fs::symlink(format!("releases/{digest}"), runtime.join("current")).unwrap();
-        if launcher {
-            fs::write(runtime.join("namedrop"), "#!/bin/sh\n").unwrap();
-        }
-        let root = self.root.join("plugin");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        if let Some(built) = built {
-            fs::write(root.join("bin/namedrop"), built).unwrap();
-        }
-        *self.host.plugin_root.borrow_mut() = Some(root.clone());
-        root
-    }
-}
-fn stale_runtime(report: &HealthReport) -> Option<&HealthIssue> {
-    report
-        .issues
-        .iter()
-        .find(|issue| issue.code == "ND-SETUP-004")
-}
 impl Drop for Fixture {
     fn drop(&mut self) {
-        update_profile::cleanup(&self.root);
+        let _ = cleanup::remove_fixture(&self.root);
     }
 }
 /// The old executor's switches, which a read hook and an input decider apply,
@@ -650,17 +166,13 @@ struct Host {
     missing_session: Arc<Cell<bool>>,
     prompts: Arc<RefCell<Vec<(String, String)>>>,
     prompt_error: Arc<RefCell<Option<String>>>,
-    plugin_root: Arc<RefCell<Option<PathBuf>>>,
-    plugin_lists: Arc<Cell<u32>>,
     space: StrictSpace,
 }
 impl Host {
     /// `/repo` open in workspace-1, listed by `workspace list`, `worktree
     /// list --cwd` and `--workspace`, and `pane list --workspace`, and one
-    /// idle Claude pane. It takes prompts to any pane and `pane
-    /// report-metadata`, and reads no screen, process, or tab label. The
-    /// tour's keybinding reload and popup fail, as the old executor failed
-    /// every command it did not list.
+    /// idle pi pane. It takes prompts to any pane and `pane report-metadata`,
+    /// and reads no screen, process, or tab label.
     fn new(endpoint: &str) -> Self {
         let mux = FakeMux::world()
             .endpoint(endpoint)
@@ -670,7 +182,7 @@ impl Host {
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .claude()
+            .pi()
             .session("session-old")
             .idle()
             .build();
@@ -681,8 +193,6 @@ impl Host {
             missing_session: Arc::new(Cell::new(false)),
             prompts: Arc::new(RefCell::new(Vec::new())),
             prompt_error: Arc::new(RefCell::new(None)),
-            plugin_root: Arc::new(RefCell::new(None)),
-            plugin_lists: Arc::new(Cell::new(0)),
             space: StrictSpace::new(
                 mux,
                 &surveys,
@@ -701,25 +211,12 @@ impl Host {
             _ => Ok(()),
         });
         let (session, missing_session) = (host.session.clone(), host.missing_session.clone());
-        let (plugin_root, plugin_lists) = (host.plugin_root.clone(), host.plugin_lists.clone());
-        host.on_read(move |mux, read| {
+        host.on_read(move |mux, _| {
             mux.set_session("pane-1", &session.borrow());
             if missing_session.get() {
                 mux.clear_session("pane-1");
             }
-            if *read != Read::IntegrationRoot {
-                return Ok(());
-            }
-            plugin_lists.set(plugin_lists.get() + 1);
-            match plugin_root.borrow().as_deref() {
-                Some(root) => {
-                    mux.set_integration_root(Some(root));
-                    Ok(())
-                }
-                None => Err(MuxError::Unavailable(
-                    "plugin namedrop is not installed".into(),
-                )),
-            }
+            Ok(())
         });
         let prompts = host.prompts.clone();
         host.on_input(move |_, attempt| {
@@ -802,7 +299,7 @@ fn doctor_targets_unnamed_panes_and_known_setup_actions() {
     let value = serde_json::to_value(unnamed).unwrap();
     assert_eq!(value["diagnostic"]["pane_id"], "pane-1");
     assert_eq!(value["diagnostic"]["workspace_id"], "workspace-1");
-    assert_eq!(value["diagnostic"]["runtime"], "claude-code");
+    assert_eq!(value["diagnostic"]["runtime"], "pi");
     assert!(unnamed.repair.prompt.contains("pane-1"));
     execute_control_operation("worktree.pause", json!({}), &f.runtime()).unwrap();
     let report = diagnose_collaboration(&f.runtime());
@@ -823,7 +320,7 @@ fn doctor_targets_unnamed_panes_and_known_setup_actions() {
 }
 
 #[test]
-fn doctor_explains_missing_herdr_native_session_identity() {
+fn doctor_explains_missing_session_identity() {
     let f = Fixture::new();
     f.register();
     f.host.missing_session.set(true);
@@ -833,9 +330,16 @@ fn doctor_explains_missing_herdr_native_session_identity() {
         .iter()
         .find(|issue| issue.code == "ND-SESSION-002")
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(issue).unwrap()["repair"]["command"],
-        json!(["herdr", "integration", "install", "claude"])
+    assert!(
+        issue.explanation.contains("Rex pane running pi")
+            && issue.explanation.contains("Submit the first prompt"),
+        "{issue:?}"
+    );
+    assert_eq!(issue.repair.operation.as_deref(), Some("activate"));
+    let command = issue.repair.command.as_ref().unwrap();
+    assert!(
+        command.iter().any(|arg| arg == "activate"),
+        "repair command should reactivate Namedrop: {command:?}"
     );
     assert_eq!(report.available_agents, 0);
 }
@@ -844,8 +348,8 @@ fn doctor_explains_missing_herdr_native_session_identity() {
 fn doctor_checks_current_package_files_and_preserves_the_exact_error_read_only() {
     let f = Fixture::new();
     f.register();
-    let hook =
-        package_directory(&f.home, AgentRuntime::ClaudeCode).join("scripts/user-prompt-submit");
+    let hook = package_directory(&f.home, AgentRuntime::Pi, AgentConfigDirectories::default())
+        .join("scripts/user-prompt-submit");
     fs::remove_file(&hook).unwrap();
     let database = fs::read(f.root.join("namedrop.sqlite3")).unwrap();
     let report = diagnose_collaboration(&f.runtime());
@@ -865,22 +369,18 @@ fn doctor_checks_current_package_files_and_preserves_the_exact_error_read_only()
     );
     assert_eq!(
         serde_json::to_value(issue).unwrap()["diagnostic"]["source_id"],
-        "integration-package-claude-code"
+        "integration-package-pi"
     );
     assert!(!hook.exists(), "doctor must not reinstall missing files");
     assert_eq!(fs::read(f.root.join("namedrop.sqlite3")).unwrap(), database);
 }
 
 /// The installer records the directory its wrappers bake, and Doctor
-/// reports a record that names another, because a Rex block's CLI would read
+/// reports a record that names another, because a Rex pane's CLI would read
 /// a directory its hooks never write.
 #[test]
 fn doctor_reports_an_install_record_that_differs_from_the_wrappers() {
-    // Herdr's Doctor keeps its words on a HOME it shares with Rex (round B's
-    // review, F7).
-    for (endpoint, place) in [("socket-a", "Rex block"), (REX, "Rex pane")] {
-        doctor_reports_an_install_record_in(endpoint, place);
-    }
+    doctor_reports_an_install_record_in(REX, "Rex pane");
 }
 
 fn doctor_reports_an_install_record_in(endpoint: &'static str, place: &str) {
@@ -941,169 +441,91 @@ fn issues_named<'a>(report: &'a HealthReport, code: &str) -> Vec<&'a HealthIssue
 }
 
 /// A hook's refused bind is a file the hook leaves, because the hook itself
-/// stays silent. Doctor names it only in a Rex space, for an agent's block
-/// that has no session and still runs the foreground the hook was refused
-/// under: a bound block keeps its binding through a nested agent's refused
-/// hook, and a refusal under an earlier program, or in a block back at its
-/// shell, is no longer news.
+/// stays silent. Doctor names it for an agent's block that has no session and
+/// still runs the foreground the hook was refused under: a bound block keeps
+/// its binding through a nested agent's refused hook, and a refusal under an
+/// earlier program, or in a block back at its shell, is no longer news.
 #[test]
 fn doctor_names_a_refused_bind_only_for_an_unbound_rex_blocks_foreground() {
-    for endpoint in [REX, "socket-a"] {
-        let f = Fixture::at(endpoint);
-        f.register();
-        f.host.open_pane("workspace-1", |space| {
-            space
-                .pane(UNBOUND)
-                .claude()
-                .idle()
-                .unreported("4242@1")
-                .pane(BOUND)
-                .claude()
-                .session("session-bound")
-                .idle()
-                .pane(RESTARTED)
-                .claude()
-                .idle()
-                .unreported("5000@2")
-                .pane(SHELL)
-        });
-        let refusals = f.root.join("rex/refusals");
-        fs::create_dir_all(&refusals).unwrap();
-        for block in [UNBOUND, BOUND, RESTARTED, SHELL] {
-            fs::write(
-                refusals.join(format!("{}.json", block.strip_prefix("block:").unwrap())),
-                json!({"block": block, "endpoint": REX, "condition": "not_in_group",
-                       "session": "nested-session", "foreground": "4242@1", "at_ms": 100})
-                .to_string(),
-            )
-            .unwrap();
-        }
-        let report = diagnose_collaboration(&f.runtime());
-        let refused = issues_named(&report, "ND-SESSION-004");
-        let without_identity = issues_named(&report, "ND-SESSION-002");
-        if endpoint == REX {
-            assert_eq!(refused.len(), 1, "{report:?}");
-            assert_eq!(refused[0].diagnostic["pane_id"], UNBOUND);
-            assert_eq!(refused[0].diagnostic["condition"], "not_in_group");
-            assert!(
-                refused[0].explanation.contains("nested-session")
-                    && refused[0].explanation.contains("foreground process group"),
-                "{:?}",
-                refused[0]
-            );
-            assert!(
-                without_identity
-                    .iter()
-                    .all(|issue| issue.diagnostic["pane_id"] != UNBOUND),
-                "the refusal says why the block has no session: {report:?}"
-            );
-            assert!(
-                without_identity
-                    .iter()
-                    .any(|issue| issue.diagnostic["pane_id"] == RESTARTED),
-                "a restarted agent's block is named as any unbound one: {report:?}"
-            );
-        } else {
-            assert!(refused.is_empty(), "{report:?}");
-            assert!(
-                without_identity
-                    .iter()
-                    .any(|issue| issue.diagnostic["pane_id"] == UNBOUND),
-                "Herdr's Doctor is unchanged: {report:?}"
-            );
-        }
+    let f = Fixture::at(REX);
+    f.register();
+    f.host.open_pane("workspace-1", |space| {
+        space
+            .pane(UNBOUND)
+            .pi()
+            .idle()
+            .unreported("4242@1")
+            .pane(BOUND)
+            .pi()
+            .session("session-bound")
+            .idle()
+            .pane(RESTARTED)
+            .pi()
+            .idle()
+            .unreported("5000@2")
+            .pane(SHELL)
+    });
+    let refusals = f.root.join("rex/refusals");
+    fs::create_dir_all(&refusals).unwrap();
+    for block in [UNBOUND, BOUND, RESTARTED, SHELL] {
+        fs::write(
+            refusals.join(format!("{}.json", block.strip_prefix("block:").unwrap())),
+            json!({"block": block, "endpoint": REX, "condition": "not_in_group",
+                   "session": "nested-session", "foreground": "4242@1", "at_ms": 100})
+            .to_string(),
+        )
+        .unwrap();
     }
+    let report = diagnose_collaboration(&f.runtime());
+    let refused = issues_named(&report, "ND-SESSION-004");
+    let without_identity = issues_named(&report, "ND-SESSION-002");
+    assert_eq!(refused.len(), 1, "{report:?}");
+    assert_eq!(refused[0].diagnostic["pane_id"], UNBOUND);
+    assert_eq!(refused[0].diagnostic["condition"], "not_in_group");
+    assert!(
+        refused[0].explanation.contains("nested-session")
+            && refused[0].explanation.contains("foreground process group"),
+        "{:?}",
+        refused[0]
+    );
+    assert!(
+        without_identity
+            .iter()
+            .all(|issue| issue.diagnostic["pane_id"] != UNBOUND),
+        "the refusal says why the block has no session: {report:?}"
+    );
+    assert!(
+        without_identity
+            .iter()
+            .any(|issue| issue.diagnostic["pane_id"] == RESTARTED),
+        "a restarted agent's block is named as any unbound one: {report:?}"
+    );
 }
 
 /// A wrapper an older Namedrop installed sets no `NAMEDROP_HOOK_RUNTIME`, so
-/// its hooks never bind in a Rex block. Herdr ignores it and says nothing.
+/// its hooks never bind in a Rex pane.
 #[test]
-fn doctor_names_a_wrapper_without_its_runtime_only_in_a_rex_space() {
-    for endpoint in [REX, "socket-a"] {
-        let f = Fixture::at(endpoint);
-        f.register();
-        assert!(
-            issues_named(&diagnose_collaboration(&f.runtime()), "ND-INTEGRATION-003").is_empty()
-        );
-        let wrapper =
-            package_directory(&f.home, AgentRuntime::ClaudeCode).join("scripts/session-start");
-        let current = fs::read_to_string(&wrapper).unwrap();
-        assert!(
-            current.contains("$(NAMEDROP_HOOK_RUNTIME=claude-code '"),
-            "{current}"
-        );
-        fs::write(
-            &wrapper,
-            current.replace("NAMEDROP_HOOK_RUNTIME=claude-code ", ""),
-        )
-        .unwrap();
-        let report = diagnose_collaboration(&f.runtime());
-        let issues = issues_named(&report, "ND-INTEGRATION-003");
-        if endpoint == REX {
-            assert_eq!(issues.len(), 1, "{report:?}");
-            assert!(
-                issues[0].explanation.contains(wrapper.to_str().unwrap()),
-                "{:?}",
-                issues[0]
-            );
-            assert_eq!(issues[0].repair.operation.as_deref(), Some("activate"));
-        } else {
-            assert!(issues.is_empty(), "{report:?}");
-        }
-    }
-}
-
-#[test]
-fn doctor_reports_missing_stale_and_nonexecutable_subagent_hooks() {
-    use std::os::unix::fs::PermissionsExt;
-    for runtime in [AgentRuntime::ClaudeCode, AgentRuntime::Codex] {
-        for mutation in ["missing", "stale", "nonexecutable"] {
-            let f = Fixture::new();
-            f.register();
-            install_integration_package(
-                &f.home,
-                runtime,
-                &fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
-                &f.root,
-            )
-            .unwrap();
-            if runtime == AgentRuntime::Codex {
-                StateStore::open(&f.root)
-                    .unwrap()
-                    .transaction(|tx| {
-                        tx.open_attention_item(
-                            &StateNamespace::for_space("socket-a", "workspace-1"),
-                            &AttentionItemDraft {
-                                id: AttentionItemId::new("codex-package"),
-                                source_kind: AttentionSourceKind::IntegrationRegistration,
-                                source_id: "integration-package-codex".into(),
-                                summary: "inspect Codex integration".into(),
-                            },
-                            &MutationAttribution::new(ActorKind::Plugin, "test", 100),
-                        )
-                    })
-                    .unwrap();
-            }
-            let hook = package_directory(&f.home, runtime).join("scripts/subagent");
-            match mutation {
-                "missing" => fs::remove_file(&hook).unwrap(),
-                "stale" => fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap(),
-                _ => fs::set_permissions(&hook, fs::Permissions::from_mode(0o600)).unwrap(),
-            }
-            let database = fs::read(f.root.join("namedrop.sqlite3")).unwrap();
-            let report = diagnose_collaboration(&f.runtime());
-            let issue = report
-                .issues
-                .iter()
-                .find(|issue| {
-                    issue.code == "ND-INTEGRATION-001"
-                        && issue.explanation.contains(hook.to_str().unwrap())
-                })
-                .unwrap_or_else(|| panic!("{mutation} {runtime:?}: {report:?}"));
-            assert_eq!(issue.diagnostic["runtime"], runtime.as_str());
-            assert_eq!(fs::read(f.root.join("namedrop.sqlite3")).unwrap(), database);
-        }
-    }
+fn doctor_names_a_wrapper_without_its_runtime() {
+    let f = Fixture::at(REX);
+    f.register();
+    assert!(issues_named(&diagnose_collaboration(&f.runtime()), "ND-INTEGRATION-003").is_empty());
+    let wrapper = package_directory(&f.home, AgentRuntime::Pi, AgentConfigDirectories::default())
+        .join("scripts/session-start");
+    let current = fs::read_to_string(&wrapper).unwrap();
+    assert!(
+        current.contains("$(NAMEDROP_HOOK_RUNTIME=pi '"),
+        "{current}"
+    );
+    fs::write(&wrapper, current.replace("NAMEDROP_HOOK_RUNTIME=pi ", "")).unwrap();
+    let report = diagnose_collaboration(&f.runtime());
+    let issues = issues_named(&report, "ND-INTEGRATION-003");
+    assert_eq!(issues.len(), 1, "{report:?}");
+    assert!(
+        issues[0].explanation.contains(wrapper.to_str().unwrap()),
+        "{:?}",
+        issues[0]
+    );
+    assert_eq!(issues[0].repair.operation.as_deref(), Some("activate"));
 }
 
 #[test]
@@ -1119,7 +541,7 @@ fn doctor_uses_current_package_evidence_without_rewriting_stale_attention() {
                 &AttentionItemDraft {
                     id: AttentionItemId::new("old-install-error"),
                     source_kind: AttentionSourceKind::IntegrationRegistration,
-                    source_id: "integration-package-claude-code".into(),
+                    source_id: "integration-package-pi".into(),
                     summary: "Old failed installation".into(),
                 },
                 &MutationAttribution::new(ActorKind::Plugin, "test", 100),
@@ -1397,143 +819,6 @@ fn human_doctor_shows_exact_targets_quoted_commands_and_hook_setup_steps() {
     assert!(rendered.contains("approve Namedrop in /hooks"));
 }
 
-/// The host with pane-1 reporting Codex.
-fn codex(host: &Host) -> &FakeMux {
-    host.set_agent("pane-1", Some(AgentKind::Known(AgentRuntime::Codex)));
-    host
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn doctor_reports_unsupported_codex_without_preparing_its_home() {
-    // A subprocess keeps the executable override away from parallel tests.
-    if std::env::var_os("NAMEDROP_DOCTOR_UNSUPPORTED_CHILD").is_none() {
-        let output = crate::binary::command(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "doctor_reports_unsupported_codex_without_preparing_its_home",
-                "--nocapture",
-            ])
-            .env("NAMEDROP_DOCTOR_UNSUPPORTED_CHILD", "1")
-            .env("NAMEDROP_AGENT_STATUS_CODEX_BIN", "/bin/sh")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    namedrop::linux_sandbox::check_support().expect("Linux tests require Landlock");
-    let f = Fixture::new();
-    f.register();
-    let host = codex(&f.host);
-    let runtime = LifecycleRuntime {
-        state_directory: &f.root,
-        home_directory: Some(&f.home),
-        agent_config: namedrop::AgentConfigDirectories::default(),
-        cwd: Path::new("/repo"),
-        workspace_id: None,
-        current_pane_id: Some("pane-1"),
-        session_socket_id: "socket-a",
-        mux: host,
-        clock: &Time,
-        ids: &f.ids,
-    };
-    let report = diagnose_collaboration(&runtime);
-    let issue = report
-        .issues
-        .iter()
-        .find(|issue| issue.code == "ND-MODEL-001")
-        .expect("unsupported Codex diagnostic");
-    assert!(format!("{issue:?}").contains("native static Linux Codex binary"));
-    assert!(
-        !f.home.join(".codex").exists(),
-        "Doctor must not prepare a runtime home"
-    );
-}
-
-#[test]
-fn doctor_keeps_secret_shaped_paths_and_setup_commands_exact() {
-    let f = Fixture::new();
-    let alias = f.root.join("alias");
-    std::os::unix::fs::symlink(fs::canonicalize(&f.root).unwrap(), &alias).unwrap();
-    let state = alias.join("state");
-    fs::create_dir(&state).unwrap();
-    let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
-    let home = state.join(secret);
-    fs::create_dir(&home).unwrap();
-    StateStore::open(&state)
-        .unwrap()
-        .transaction(|tx| {
-            tx.activate_worktree(
-                &StateNamespace::for_space("socket-a", "workspace-1"),
-                &MutationAttribution::new(ActorKind::Human, "test", 100),
-            )
-        })
-        .unwrap();
-    install_integration_package(
-        &home,
-        AgentRuntime::Codex,
-        &fs::canonicalize(std::env::current_exe().unwrap()).unwrap(),
-        &state,
-    )
-    .unwrap();
-    let host = codex(&f.host);
-    let runtime = LifecycleRuntime {
-        state_directory: &state,
-        home_directory: Some(&home),
-        agent_config: namedrop::AgentConfigDirectories::default(),
-        cwd: Path::new("/repo"),
-        workspace_id: None,
-        current_pane_id: Some("pane-1"),
-        session_socket_id: "socket-a",
-        mux: host,
-        clock: &Time,
-        ids: &f.ids,
-    };
-    fs::write(
-        home.join(".codex/config.toml"),
-        format!(
-            "[sandbox_workspace_write]\nwritable_roots = [{:?}]\n",
-            fs::canonicalize(&state)
-                .unwrap()
-                .join("deferred-commands")
-                .to_str()
-                .unwrap()
-        ),
-    )
-    .unwrap();
-    let report = diagnose_collaboration(&runtime);
-    let hook = report
-        .issues
-        .iter()
-        .find(|issue| issue.code == "ND-HOOK-001")
-        .unwrap_or_else(|| panic!("missing hook setup diagnostic: {report:?}"));
-    let expected_step = format!(
-        "codex plugin marketplace add '{}' --json",
-        home.join(".agents/skills/namedrop").display()
-    );
-    assert!(
-        hook.diagnostic["steps"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(expected_step)),
-        "keep the exact setup path even when it resembles a credential: {hook:?}"
-    );
-    assert!(
-        hook.diagnostic["steps"]
-            .to_string()
-            .contains("codex plugin add namedrop@namedrop --json")
-    );
-    let rendered = render_health_report_to_text(&report);
-    assert!(rendered.contains(&expected_step));
-    assert!(rendered.contains("codex plugin add namedrop@namedrop --json"));
-    assert!(rendered.contains("approve Namedrop in /hooks"));
-}
-
 #[test]
 fn doctor_unavailable_preserves_the_underlying_cause() {
     // Every read fails as a Herdr that refused the connection.
@@ -1719,7 +1004,7 @@ fn doctor_assistance_prompts_only_the_bound_live_session_and_never_claims_delive
     );
     let unidentified = request_doctor_assistance(&runtime, "").unwrap_err();
     assert!(
-        unidentified.starts_with("Submit the first prompt in this pane"),
+        unidentified.starts_with("Submit the first prompt in this Rex pane"),
         "the first turn, not a reinstall, is the first remedy: {unidentified}"
     );
     assert!(
@@ -1916,398 +1201,4 @@ fn doctor_after_reconciliation_clears_only_completed_settled_report_attention() 
         assert_eq!(saved["outcome"], outcome);
         assert_eq!(saved["report_delivery_state"], "settled");
     }
-}
-
-#[test]
-fn doctor_flags_a_reinstalled_build_the_active_release_does_not_run() {
-    let f = Fixture::new();
-    f.register();
-    let root = f.stage_runtime(b"old build", Some(b"old build\n"), true);
-    let report = diagnose_collaboration(&f.runtime());
-    let stale = stale_runtime(&report).expect("a build the active release does not run");
-    assert_eq!(stale.severity, HealthSeverity::Notice);
-    assert_eq!(stale.repair.kind, HealthRepairKind::ProductAction);
-    assert_eq!(
-        stale.repair.command,
-        Some(vec![
-            "sh".to_owned(),
-            root.join("scripts/setup.sh").display().to_string(),
-            "activate".to_owned(),
-            "--human".to_owned(),
-        ])
-    );
-    assert_eq!(
-        stale.diagnostic["path"],
-        json!(root.join("bin/namedrop").display().to_string())
-    );
-    assert!(stale.explanation.contains("Update Namedrop"));
-}
-
-#[test]
-fn doctor_flags_a_same_size_rebuild_by_digest() {
-    let f = Fixture::new();
-    f.register();
-    f.stage_runtime(b"old!", Some(b"new!"), true);
-    assert!(stale_runtime(&diagnose_collaboration(&f.runtime())).is_some());
-}
-
-#[test]
-fn doctor_stays_quiet_when_the_active_release_is_the_built_one() {
-    let f = Fixture::new();
-    f.register();
-    let baseline = serde_json::to_value(diagnose_collaboration(&f.runtime())).unwrap();
-    f.stage_runtime(b"same build", Some(b"same build"), true);
-    assert_eq!(
-        serde_json::to_value(diagnose_collaboration(&f.runtime())).unwrap(),
-        baseline
-    );
-    assert_eq!(f.host.plugin_lists.get(), 1, "the check did read the root");
-}
-
-#[test]
-fn doctor_ignores_a_root_without_a_staged_build() {
-    let f = Fixture::new();
-    f.register();
-    let root = f.stage_runtime(b"old build", None, true);
-    let target = root.join("target/aarch64-apple-darwin/release");
-    fs::create_dir_all(&target).unwrap();
-    fs::write(target.join("namedrop"), b"dev build").unwrap();
-    assert!(stale_runtime(&diagnose_collaboration(&f.runtime())).is_none());
-    assert_eq!(f.host.plugin_lists.get(), 1, "the check did read the root");
-}
-
-#[test]
-fn doctor_skips_the_runtime_check_without_a_launcher() {
-    let f = Fixture::new();
-    f.register();
-    f.stage_runtime(b"old build", Some(b"new build"), false);
-    assert!(stale_runtime(&diagnose_collaboration(&f.runtime())).is_none());
-    assert_eq!(
-        f.host.plugin_lists.get(),
-        0,
-        "no Herdr read without an installed runtime"
-    );
-}
-
-#[test]
-fn doctor_skips_the_runtime_check_when_herdr_has_no_plugin_root() {
-    let f = Fixture::new();
-    f.register();
-    f.stage_runtime(b"old build", Some(b"new build"), true);
-    *f.host.plugin_root.borrow_mut() = None;
-    let report = diagnose_collaboration(&f.runtime());
-    assert!(stale_runtime(&report).is_none());
-    assert_ne!(report.status, HealthStatus::Unavailable);
-    assert_eq!(f.host.plugin_lists.get(), 1);
-}
-
-impl Fixture {
-    /// A registered space whose pane-1 now runs a session that is not the
-    /// registered one, so without the server it reports ND-SESSION-001, and
-    /// whose pane-2 has no session, so it reports ND-SESSION-002. Both panes
-    /// run Codex, and each answers `pane process-info` with `foreground` as
-    /// its foreground process, or fails to without one.
-    fn two_codex_panes(&self, foreground: Option<u32>) -> &FakeMux {
-        self.register();
-        *self.host.session.borrow_mut() = "session-new".into();
-        self.host.open_pane("workspace-1", |pane| {
-            pane.pane("pane-2")
-                .terminal("terminal-2")
-                .tab("tab-1")
-                .codex()
-                .idle()
-        });
-        self.host
-            .set_agent("pane-1", Some(AgentKind::Known(AgentRuntime::Codex)));
-        if let Some(pid) = foreground {
-            for pane in ["pane-1", "pane-2"] {
-                self.host.set_process(
-                    pane,
-                    Some(PaneProcess {
-                        shell_pid: Some(1),
-                        foreground_group: Some(pid),
-                        foreground_pids: vec![pid],
-                        tty: None,
-                    }),
-                );
-            }
-        }
-        &self.host
-    }
-    fn codex_runtime<'a>(&'a self, host: &'a FakeMux) -> LifecycleRuntime<'a, FakeMux, Time, Ids> {
-        LifecycleRuntime {
-            state_directory: &self.root,
-            home_directory: Some(&self.home),
-            agent_config: namedrop::AgentConfigDirectories::default(),
-            cwd: Path::new("/repo"),
-            workspace_id: Some("workspace-1"),
-            current_pane_id: Some("pane-2"),
-            session_socket_id: "socket-a",
-            mux: host,
-            clock: &Time,
-            ids: &self.ids,
-        }
-    }
-}
-
-fn issues_with<'a>(report: &'a HealthReport, code: &str) -> Vec<&'a HealthIssue> {
-    report
-        .issues
-        .iter()
-        .filter(|issue| issue.code == code)
-        .collect()
-}
-
-#[test]
-fn doctor_shows_a_saved_channels_idle_setting_as_information() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
-    f.register();
-    let baseline = diagnose_collaboration(&f.runtime());
-    assert!(issues_with(&baseline, "ND-CHANNELS-001").is_empty());
-
-    fs::create_dir_all(f.root.join("dashboard")).unwrap();
-    fs::write(f.root.join("dashboard/idle"), "never").unwrap();
-    let report = diagnose_collaboration(&f.runtime());
-    assert_eq!(report.status, baseline.status);
-    let shown = issues_with(&report, "ND-CHANNELS-001");
-    let [setting] = shown[..] else {
-        panic!("{shown:?}");
-    };
-    assert_eq!(setting.severity, HealthSeverity::Info);
-    assert_eq!(
-        setting.explanation,
-        "The server keeps running with no tab open, as set with `--idle never`."
-    );
-    assert_eq!(
-        setting.diagnostic["idle"],
-        json!({"stop_after_ms": null, "source": "setting"})
-    );
-    assert_eq!(
-        setting.repair.prompt,
-        "Run `namedrop channels --idle <minutes|never>` to change it."
-    );
-}
-
-#[test]
-fn doctor_reports_a_saved_channels_idle_setting_it_cannot_read() {
-    let f = Fixture::new();
-    if update_profile::isolate(&f.root, &f.home) {
-        return;
-    }
-    f.register();
-    assert_eq!(
-        diagnose_collaboration(&f.runtime()).status,
-        HealthStatus::Healthy
-    );
-    fs::create_dir_all(f.root.join("dashboard")).unwrap();
-    for unusable in ["+5", "05", "soon"] {
-        fs::write(f.root.join("dashboard/idle"), unusable).unwrap();
-        let report = diagnose_collaboration(&f.runtime());
-        assert_eq!(report.status, HealthStatus::NeedsAttention, "{unusable}");
-        let shown = issues_with(&report, "ND-CHANNELS-001");
-        let [setting] = shown[..] else {
-            panic!("{shown:?}");
-        };
-        assert_eq!(setting.severity, HealthSeverity::Notice);
-        assert_eq!(
-            setting.summary,
-            "Channels cannot read its saved idle setting."
-        );
-        assert!(
-            setting.explanation.contains("dashboard/idle")
-                && setting.explanation.contains(&format!("{unusable:?}"))
-                && setting
-                    .explanation
-                    .ends_with("The 10 minute default applies."),
-            "{}",
-            setting.explanation
-        );
-        assert_eq!(
-            setting.diagnostic["idle"],
-            json!({"stop_after_ms": 600_000, "source": "unreadable_setting"})
-        );
-        assert_eq!(
-            setting.repair.prompt,
-            "Run `namedrop channels --idle <minutes|never>` to save it again."
-        );
-    }
-}
-
-#[test]
-fn doctor_reports_a_shared_codex_app_server_once_with_only_its_remedy() {
-    let f = Fixture::new();
-    let codex_home = f.home.join(".codex");
-    let server = codex_app_server::start_server(&codex_home);
-    let host = f.two_codex_panes(None);
-    let runtime = f.codex_runtime(host);
-    let codex_before = codex_app_server::snapshot(&codex_home);
-    let database = fs::read(f.root.join("namedrop.sqlite3")).unwrap();
-
-    let report = diagnose_collaboration(&runtime);
-
-    let shared = issues_with(&report, "ND-SESSION-003");
-    assert_eq!(shared.len(), 1, "one issue for the space, not one per pane");
-    let value = serde_json::to_value(shared[0]).unwrap();
-    assert_eq!(value["summary"], codex_app_server::SUMMARY);
-    assert!(
-        shared[0].explanation.contains(
-            "Submitting another prompt or reinstalling the Herdr integration does not help."
-        ),
-        "{}",
-        shared[0].explanation
-    );
-    assert!(
-        !shared[0]
-            .explanation
-            .contains("daemon_auto_start is already off")
-    );
-    assert_eq!(shared[0].repair.kind, HealthRepairKind::HumanDecision);
-    assert!(
-        value["repair"]
-            .get("command")
-            .is_none_or(serde_json::Value::is_null),
-        "the Doctor popup must have no command to run: {value}"
-    );
-    assert!(
-        shared[0]
-            .repair
-            .prompt
-            .contains("Namedrop never changes Codex settings")
-    );
-    let steps = value["diagnostic"]["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 7);
-    assert_eq!(
-        [&steps[0], &steps[1], &steps[4], &steps[6]],
-        codex_app_server::COMMANDS
-            .map(|command| json!(command))
-            .each_ref(),
-        "each command is a step of its own"
-    );
-    assert!(
-        steps[2]
-            .as_str()
-            .unwrap()
-            .starts_with("Then restart Codex in each of its Herdr panes.")
-    );
-    let pid_file = codex_app_server::pid_file(&codex_home);
-    assert_eq!(value["diagnostic"]["path"], json!(pid_file));
-    assert_eq!(value["diagnostic"]["process_id"], server.pid());
-    assert_eq!(value["diagnostic"]["pane_ids"], json!(["pane-1", "pane-2"]));
-    assert_eq!(value["diagnostic"]["auto_start"], true);
-    assert_eq!(value["diagnostic"]["runtime"], "codex");
-    assert_eq!(value["diagnostic"]["workspace_id"], "workspace-1");
-
-    let rendered = render_health_report_to_text(&report);
-    assert!(
-        rendered.contains(&format!(
-            "Target: path={}, process_id={}, runtime=codex, workspace_id=workspace-1",
-            pid_file.display(),
-            server.pid()
-        )),
-        "{rendered}"
-    );
-    for command in codex_app_server::COMMANDS {
-        assert!(
-            rendered.contains(&format!("Step: {command}\n")),
-            "{rendered}"
-        );
-    }
-
-    assert!(
-        issues_with(&report, "ND-SESSION-002").is_empty(),
-        "a fresh-session remedy is wrong under the server: {:?}",
-        report.issues
-    );
-    assert!(
-        issues_with(&report, "ND-SESSION-001").is_empty(),
-        "re-naming could bind the alias to another pane's session: {:?}",
-        report.issues
-    );
-    assert_eq!(report.status, HealthStatus::NeedsAttention);
-    assert_eq!(codex_app_server::snapshot(&codex_home), codex_before);
-    assert_eq!(fs::read(f.root.join("namedrop.sqlite3")).unwrap(), database);
-}
-
-#[test]
-fn doctor_names_a_server_that_outlived_turning_its_setting_off() {
-    let f = Fixture::new();
-    let codex_home = f.home.join(".codex");
-    let _server = codex_app_server::start_server(&codex_home);
-    fs::write(
-        codex_home.join("config.toml"),
-        "[features]\ndaemon_auto_start = false\n",
-    )
-    .unwrap();
-    let host = f.two_codex_panes(None);
-    let report = diagnose_collaboration(&f.codex_runtime(host));
-    let shared = issues_with(&report, "ND-SESSION-003");
-    assert_eq!(shared.len(), 1);
-    assert!(
-        shared[0].explanation.ends_with(
-            "daemon_auto_start is already off; the server started earlier keeps serving new Codex sessions until it is stopped."
-        ),
-        "{}",
-        shared[0].explanation
-    );
-    assert_eq!(
-        serde_json::to_value(shared[0]).unwrap()["diagnostic"]["auto_start"],
-        false
-    );
-}
-
-#[test]
-fn doctor_keeps_the_session_issues_when_codex_runs_in_process() {
-    let f = Fixture::new();
-    let codex_home = f.home.join(".codex");
-    fs::create_dir_all(&codex_home).unwrap();
-    fs::write(
-        codex_home.join("config.toml"),
-        "[features]\ndaemon_auto_start = false\n",
-    )
-    .unwrap();
-    let host = f.two_codex_panes(None);
-    let report = diagnose_collaboration(&f.codex_runtime(host));
-    assert!(
-        issues_with(&report, "ND-SESSION-003").is_empty(),
-        "{:?}",
-        report.issues
-    );
-    let missing = issues_with(&report, "ND-SESSION-002");
-    assert_eq!(missing.len(), 1);
-    assert_eq!(
-        serde_json::to_value(missing[0]).unwrap()["diagnostic"]["pane_id"],
-        "pane-2"
-    );
-    assert_eq!(issues_with(&report, "ND-SESSION-001").len(), 1);
-}
-
-#[test]
-fn doctor_leaves_no_daemon_codex_panes_alone_beside_a_running_server() {
-    let f = Fixture::new();
-    let _server = codex_app_server::start_server(&f.home.join(".codex"));
-    let in_process = codex_app_server::in_process_codex();
-    let host = f.two_codex_panes(Some(in_process.pid()));
-    let report = diagnose_collaboration(&f.codex_runtime(host));
-    assert!(
-        issues_with(&report, "ND-SESSION-003").is_empty(),
-        "{:?}",
-        report.issues
-    );
-    assert_eq!(issues_with(&report, "ND-SESSION-002").len(), 1);
-}
-
-#[test]
-fn doctor_assistance_names_the_shared_app_server_for_a_pane_without_a_session() {
-    let f = Fixture::new();
-    let _server = codex_app_server::start_server(&f.home.join(".codex"));
-    let host = f.two_codex_panes(None);
-    let refused = request_doctor_assistance(&f.codex_runtime(host), "").unwrap_err();
-    assert!(
-        refused.starts_with(&format!("Nothing was sent: {}", codex_app_server::SUMMARY)),
-        "{refused}"
-    );
-    assert!(f.host.prompts.borrow().is_empty());
 }

@@ -6,8 +6,6 @@ mod binary;
 #[path = "support/cleanup.rs"]
 mod cleanup;
 
-#[path = "support/codex_app_server.rs"]
-mod codex_app_server;
 #[path = "support/delivered.rs"]
 mod delivered;
 
@@ -20,10 +18,9 @@ use namedrop::{
     discover_worktree, execute_lifecycle_operation, execute_message_operation,
     locate_agent_session_pane,
     mux::{
-        AgentKind, AgentState, Depth, Effect, InputOutcome, MuxError, PopupScreen, PopupSpec,
-        SessionClaim, TabId,
+        AgentKind, AgentState, Depth, Effect, InputOutcome, MuxError, Style, TabId, Wrap,
         fake::{
-            CHECKOUT_LISTINGS, EVERY_LISTING, FakeMux, Listing, Read, ScopeKind, SentInput,
+            CHECKOUT_LISTINGS, FakeMux, Listing, Read, ScopeKind, ScreenShape, SentInput,
             StrictSpace, Surveyed, Takes, WorldBuilder,
         },
     },
@@ -189,7 +186,7 @@ fn name_activates_binds_registers_and_labels_the_current_native_pane() {
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .codex()
+            .pi()
             .agent_label("Codex")
             .session("session-1")
             .idle()
@@ -216,15 +213,10 @@ fn name_activates_binds_registers_and_labels_the_current_native_pane() {
 
     let directory = TestDirectory::new();
     let ids = NameIds(AtomicU64::new(1));
-    let codex_home = directory.path().join("custom-codex");
     let runtime = LifecycleRuntime {
         state_directory: directory.path(),
         home_directory: Some(directory.home()),
-        agent_config: namedrop::AgentConfigDirectories {
-            codex: Some(&codex_home),
-            claude: None,
-            config: None,
-        },
+        agent_config: namedrop::AgentConfigDirectories::default(),
         cwd: Path::new("/repo"),
         workspace_id: None,
         current_pane_id: Some("pane-1"),
@@ -248,71 +240,6 @@ fn name_activates_binds_registers_and_labels_the_current_native_pane() {
             .unwrap()[0]
             .alias,
         "reviewer"
-    );
-    let expected_spool = directory
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join("deferred-commands");
-    let config_path = codex_home.join("config.toml");
-    let granted = fs::read_to_string(&config_path).unwrap();
-    let config = granted.parse::<toml_edit::DocumentMut>().unwrap();
-    assert_eq!(
-        config["sandbox_workspace_write"]["writable_roots"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec![expected_spool.to_str().unwrap()]
-    );
-    assert!(!directory.home().join(".codex/config.toml").exists());
-    fs::write(&config_path, "model = 'user-model'\n").unwrap();
-    let report = namedrop::diagnose_collaboration(&runtime);
-    let issue = report
-        .issues
-        .iter()
-        .find(|issue| {
-            issue.code == "ND-INTEGRATION-001" && issue.explanation.contains("writable root")
-        })
-        .unwrap();
-    assert!(issue.explanation.contains("activate Namedrop again"));
-    assert_eq!(
-        fs::read_to_string(&config_path).unwrap(),
-        "model = 'user-model'\n"
-    );
-    execute_lifecycle_operation("name", serde_json::json!({"alias": "@reviewer"}), &runtime)
-        .unwrap();
-    assert_eq!(
-        fs::read_to_string(&config_path).unwrap(),
-        "model = 'user-model'\n",
-        "repeated naming must not repair Codex config from inside an agent sandbox"
-    );
-    let repaired =
-        execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-            .unwrap();
-    assert_eq!(
-        repaired["codex_sandbox"]["writable_root"],
-        expected_spool.to_str().unwrap()
-    );
-    assert!(
-        repaired["codex_sandbox"]["guidance"]
-            .as_str()
-            .unwrap()
-            .contains("new Codex session")
-    );
-    assert!(
-        fs::read_to_string(&config_path)
-            .unwrap()
-            .contains("writable_roots")
-    );
-    let removed =
-        execute_lifecycle_operation("deactivate", serde_json::json!({}), &runtime).unwrap();
-    assert_eq!(removed["codex_sandbox"]["removed_entries"], 1);
-    assert!(
-        fs::read_to_string(&config_path)
-            .unwrap()
-            .contains("model = 'user-model'")
     );
     let effects = space.effects();
     assert!(effects.iter().any(|effect| matches!(
@@ -338,7 +265,6 @@ fn name_activates_binds_registers_and_labels_the_current_native_pane() {
     )
     .unwrap();
     assert_eq!(named["alias"], "@reviewer");
-    assert!(!no_home.path().join("codex-sandbox.json").exists());
 }
 
 #[test]
@@ -348,13 +274,13 @@ fn name_leaves_a_tab_shared_by_two_agents_unchanged() {
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .codex()
+            .pi()
             .session("session-1")
             .idle()
             .pane("pane-2")
             .terminal("terminal-2")
             .tab("tab-1")
-            .claude()
+            .agy()
             .idle()
             .reports_session(false)
             .build(),
@@ -424,7 +350,7 @@ fn name_succeeds_with_a_warning_when_the_cosmetic_tab_label_cannot_be_applied() 
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .codex()
+            .pi()
             .session("session-1")
             .idle()
             .tab_label("tab-1", "Main")
@@ -529,13 +455,13 @@ fn managed_singleton_tab_labels_restore_only_while_the_plugin_still_owns_them() 
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .codex()
+            .pi()
             .session("session-1")
             .idle()
             .pane("pane-2")
             .terminal("terminal-2")
             .tab("tab-1")
-            .claude()
+            .agy()
             .idle()
             .reports_session(false)
             .hidden()
@@ -706,7 +632,7 @@ fn assert_native_session_events(events: &[(Option<&'static str>, serde_json::Val
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .codex()
+            .pi()
             .agent_label("Codex")
             .idle()
             .reports_session(false)
@@ -748,7 +674,11 @@ fn assert_native_session_events(events: &[(Option<&'static str>, serde_json::Val
     assert_eq!(named["registered"], false);
     assert_eq!(named["ready"], false);
     assert_eq!(named["agent_session_id"], serde_json::Value::Null);
-    assert_eq!(named["codex_app_server"], serde_json::Value::Null);
+    assert_eq!(
+        named["native_session_setup"]["status"],
+        "session_identity_missing"
+    );
+    assert_eq!(named["native_session_setup"]["runtime"], "pi");
     assert!(
         named["native_session_setup"]["explanation"]
             .as_str()
@@ -759,11 +689,7 @@ fn assert_native_session_events(events: &[(Option<&'static str>, serde_json::Val
         named["native_session_setup"]["explanation"]
             .as_str()
             .unwrap()
-            .contains("queued")
-    );
-    assert_eq!(
-        named["native_session_setup"]["command"],
-        serde_json::json!(["herdr", "integration", "install", "codex"])
+            .contains("Activate Namedrop")
     );
 
     for (session, event) in events {
@@ -829,7 +755,7 @@ fn name_upgrades_an_existing_address_to_zero_turn_registration() {
             .pane("pane-1")
             .terminal("terminal-1")
             .tab("tab-1")
-            .codex()
+            .pi()
             .session("session-1")
             .idle()
             .build(),
@@ -875,7 +801,11 @@ fn name_upgrades_an_existing_address_to_zero_turn_registration() {
         &runtime,
     )
     .unwrap();
-    assert_eq!(herdr.prompts.lock().unwrap().len(), 1);
+    assert_eq!(
+        herdr.prompts.lock().unwrap().len(),
+        0,
+        "native pi onboarding registers without spending a visible agent turn"
+    );
 
     let result =
         execute_lifecycle_operation("name", serde_json::json!({"alias": "reviewer"}), &runtime)
@@ -885,8 +815,8 @@ fn name_upgrades_an_existing_address_to_zero_turn_registration() {
     assert_eq!(result["registered"], true);
     assert_eq!(
         herdr.prompts.lock().unwrap().len(),
-        1,
-        "name must not spend another agent turn on registration"
+        0,
+        "name must not spend a visible agent turn on registration"
     );
 }
 
@@ -1245,12 +1175,16 @@ fn herdr_discovery_and_restart_reconciliation_fail_closed() {
         Takes::nothing(),
     );
 
-    struct SequenceIds;
+    struct SequenceIds(AtomicU64);
     impl IdGenerator for SequenceIds {
         fn next_id(&self, kind: &str) -> String {
-            format!("{kind}-reconcile")
+            format!(
+                "{kind}-reconcile-{}",
+                self.0.fetch_add(1, Ordering::Relaxed)
+            )
         }
     }
+    let ids = SequenceIds(AtomicU64::new(1));
 
     let discovered = discover_worktree(&*space, Path::new("/repo")).unwrap();
     assert_eq!(discovered.worktree_id, WorktreeId::new("/repo"));
@@ -1295,7 +1229,7 @@ fn herdr_discovery_and_restart_reconciliation_fail_closed() {
                 &scope,
                 &discovered.panes,
                 &[],
-                &SequenceIds,
+                &ids,
                 &attribution(6),
             )
         })
@@ -1317,7 +1251,24 @@ fn herdr_discovery_and_restart_reconciliation_fail_closed() {
                 live.agent_session_id,
                 Some(AgentSessionId::new("session-live"))
             );
-            assert_eq!(missing.lifecycle, PaneAddressLifecycle::Unbound);
+            // Without `closed` naming the block, Rex reconciliation preserves
+            // the binding until a subsequent survey confirms closure.
+            assert_eq!(missing.lifecycle, PaneAddressLifecycle::Empty);
+            reconcile_discovered_panes(
+                transaction,
+                &scope,
+                &discovered.panes,
+                &["pane-missing".to_owned()],
+                &ids,
+                &attribution(6),
+            )?;
+            assert!(
+                !transaction
+                    .list_pane_addresses(&scope)?
+                    .iter()
+                    .any(|record| record.id == PaneAddressId::new("address-missing")),
+                "naming the missing block in closed retires its address"
+            );
             Ok(())
         })
         .unwrap();
@@ -1337,7 +1288,7 @@ fn herdr_discovery_and_restart_reconciliation_fail_closed() {
                 &scope,
                 &[duplicate.clone(), duplicate],
                 &[],
-                &SequenceIds,
+                &ids,
                 &attribution(8),
             )?;
             let live = transaction
@@ -1410,7 +1361,7 @@ fn a_known_pane_names_its_space() {
     assert_eq!(pane_workspace(&*space, "w2:p1").unwrap(), "w2");
     let error = pane_workspace(&*space, "w9:p1").unwrap_err();
     assert!(error.contains("w9:p1"), "{error}");
-    assert!(error.contains("--herdr-workspace"), "{error}");
+    assert!(error.contains("--space"), "{error}");
     assert!(space.reads().iter().all(|read| *read
         == Read::Survey {
             scope: Surveyed::All,
@@ -1561,7 +1512,7 @@ fn lifecycle_operations_activate_create_bind_and_list_through_one_contract() {
             .tab("tab-live")
             .cwd("/repo")
             .title("Review pane")
-            .codex()
+            .pi()
             .agent_label("Codex")
             .session("session-live")
             .idle()
@@ -1613,25 +1564,7 @@ fn lifecycle_operations_activate_create_bind_and_list_through_one_contract() {
             .unwrap();
     assert_eq!(activated["worktree_id"], "/repo");
     assert_eq!(activated["activated"], true);
-    assert_eq!(
-        activated["integration_packages"]["codex"]["installed"],
-        true
-    );
-    let rules = fs::read_to_string(directory.home().join(".codex/rules/namedrop.rules")).unwrap();
-    assert_eq!(rules.matches("prefix_rule(").count(), 22);
-    let executable = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-    for argv in [vec!["address", "list"], vec!["complete", "--no-reply"]] {
-        let mut pattern = vec![
-            executable.to_string_lossy().into_owned(),
-            "--plugin-state".to_owned(),
-            directory.path().to_string_lossy().into_owned(),
-        ];
-        pattern.extend(argv.into_iter().map(str::to_owned));
-        assert!(rules.contains(&format!(
-            "prefix_rule(pattern={}, decision=\"allow\"",
-            serde_json::to_string(&pattern).unwrap()
-        )));
-    }
+    assert_eq!(activated["integration_packages"]["pi"]["installed"], true);
 
     let created = execute_lifecycle_operation(
         "address.create",
@@ -1748,12 +1681,24 @@ fn lifecycle_operations_mutate_addresses_without_losing_identity() {
     let deactivated =
         execute_lifecycle_operation("deactivate", serde_json::json!({}), &runtime).unwrap();
     assert_eq!(deactivated["deactivated"], true);
-    assert_eq!(deactivated["subagent_hooks"]["removed_entries"], 12);
-    for agent_runtime in [AgentRuntime::ClaudeCode, AgentRuntime::Codex] {
-        let package = package_directory(directory.home(), agent_runtime);
-        assert!(!package.join("scripts/subagent").exists());
-        assert!(package.join("scripts/session-start").exists());
-        assert!(package.join("scripts/user-prompt-submit").exists());
+    for agent_runtime in [AgentRuntime::Pi, AgentRuntime::Agy] {
+        let package = package_directory(
+            directory.home(),
+            agent_runtime,
+            namedrop::AgentConfigDirectories::default(),
+        );
+        match agent_runtime {
+            AgentRuntime::Pi => {
+                assert!(package.join("scripts/session-start").exists());
+                assert!(package.join("scripts/user-prompt-submit").exists());
+                assert!(package.join("index.ts").exists());
+            }
+            AgentRuntime::Agy => {
+                assert!(package.join("plugin.json").exists());
+                assert!(package.join("hooks.json").exists());
+                assert!(package.join("mcp_config.json").exists());
+            }
+        }
     }
 }
 
@@ -1788,12 +1733,16 @@ fn strict_inputs_and_activation_confirmation_fail_before_mutation() {
 
     let preview =
         execute_lifecycle_operation("activate", serde_json::json!({}), &runtime).unwrap_err();
-    assert!(preview.contains("Space=workspace-1"));
-    assert!(preview.contains("settled_delay_ms:500"));
+    assert!(preview.contains("Rex session=workspace-1"), "{preview}");
+    assert!(preview.contains("settled_delay_ms:500"), "{preview}");
     // The confirmation discloses both shared user-level Agent Integration
     // targets, and that they are shared, before anything is written.
-    for agent_runtime in [AgentRuntime::Codex, AgentRuntime::ClaudeCode] {
-        let target = package_directory(directory.home(), agent_runtime);
+    for agent_runtime in [AgentRuntime::Pi, AgentRuntime::Agy] {
+        let target = package_directory(
+            directory.home(),
+            agent_runtime,
+            namedrop::AgentConfigDirectories::default(),
+        );
         assert!(
             preview.contains(&format!("{}: {}", agent_runtime.as_str(), target.display())),
             "{preview}"
@@ -1806,24 +1755,10 @@ fn strict_inputs_and_activation_confirmation_fail_before_mutation() {
     }
     assert!(
         preview.contains(
-            "created or refreshed on activation and shared by every space on this machine"
+            "created or refreshed on activation and shared by every Rex session on this machine"
         ),
         "{preview}"
     );
-    assert!(
-        preview.contains(&format!(
-            "codex plugin marketplace add '{}' --json",
-            package_directory(directory.home(), AgentRuntime::Codex).display()
-        )),
-        "{preview}"
-    );
-    for required in [
-        "codex plugin add namedrop@namedrop --json",
-        "approve Namedrop in /hooks",
-        "run /reload-plugins",
-    ] {
-        assert!(preview.contains(required), "{preview}");
-    }
     let mut store = StateStore::open(directory.path()).unwrap();
     assert!(
         store
@@ -1866,7 +1801,7 @@ fn agent_status_events_replace_and_clear_the_current_occupant() {
             .terminal("terminal-live")
             .tab("tab-live")
             .title("Main")
-            .codex()
+            .pi()
             .agent_label("Codex")
             .session("session-1")
             .working()
@@ -2001,13 +1936,13 @@ fn tab_close_cancels_outstanding_delivery_and_removes_every_attached_mention() {
             .pane("pane-lead")
             .terminal("terminal-lead")
             .tab("tab-collaboration")
-            .codex()
+            .pi()
             .session("session-lead")
             .idle()
             .pane("pane-reviewer")
             .terminal("terminal-reviewer")
             .tab("tab-collaboration")
-            .claude()
+            .agy()
             .session("session-reviewer")
             .idle()
             .build(),
@@ -2226,17 +2161,23 @@ fn agent_status_event_reconciles_every_replaced_session_before_onboarding() {
             .pane("pane-first")
             .terminal("terminal-first")
             .tab("tab-1")
-            .codex()
+            .pi()
             .agent_label("Codex")
             .session("first-1")
             .idle()
             .pane("pane-second")
             .terminal("terminal-second")
             .tab("tab-1")
-            .claude()
-            .agent_label("Claude Code")
+            .agy()
+            .agent_label("Antigravity")
             .session("second-1")
             .idle()
+            .screen("────\n> \n────\n")
+            .screen_shape(ScreenShape {
+                wrap: Wrap::AsDrawn,
+                style: Style::Ansi,
+                lines: Some(60),
+            })
             .pane("pane-author")
             .terminal("terminal-author")
             .tab("tab-1")
@@ -2374,7 +2315,7 @@ fn setup_herdr() -> StrictSpace {
             .terminal("terminal-claude")
             .tab("tab-claude")
             .title("Planning")
-            .claude()
+            .agy()
             .agent_label("Claude Code")
             .session("session-claude")
             .idle()
@@ -2382,7 +2323,7 @@ fn setup_herdr() -> StrictSpace {
             .terminal("terminal-codex")
             .tab("tab-codex")
             .title("Implementation")
-            .codex()
+            .pi()
             .agent_label("Codex")
             .session("session-codex")
             .working()
@@ -2527,7 +2468,7 @@ impl AgentTabHerdr {
                 .pane("pane-1")
                 .terminal("terminal-1")
                 .tab("tab-1")
-                .codex()
+                .pi()
                 .idle()
                 .pane("pane-2")
                 .terminal("terminal-2")
@@ -2562,7 +2503,7 @@ impl AgentTabHerdr {
             mux.set_agent(
                 "pane-1",
                 match *agent.lock().unwrap() {
-                    Some("codex") => Some(AgentKind::Known(AgentRuntime::Codex)),
+                    Some("codex") => Some(AgentKind::Known(AgentRuntime::Pi)),
                     Some(other) => panic!("the fixture has no agent {other}"),
                     None => None,
                 },
@@ -2734,289 +2675,6 @@ fn a_native_agent_without_a_session_shows_a_connect_hint_until_it_registers() {
     );
 }
 
-/// A space whose agent panes can appear after activation, and which opens
-/// every tour popup, so tests can count them.
-struct TourHerdr {
-    agents: Arc<Mutex<bool>>,
-    /// The shell pane reports a session but no agent word.
-    session_only_shell: Arc<Mutex<bool>>,
-    space: StrictSpace,
-}
-
-impl TourHerdr {
-    fn new(agents: bool) -> Self {
-        let mux = repo_world()
-            .pane("pane-shell")
-            .tab("tab-pane-shell")
-            .reports_session(false)
-            .pane("pane-a")
-            .tab("tab-pane-a")
-            .reports_session(false)
-            .pane("pane-b")
-            .tab("tab-pane-b")
-            .reports_session(false)
-            .build();
-        let agents = Arc::new(Mutex::new(agents));
-        let session_only_shell = Arc::new(Mutex::new(false));
-        let (listed, shell) = (Arc::clone(&agents), Arc::clone(&session_only_shell));
-        mux.on_read(move |mux, read| {
-            if let Read::TabLabel(tab) = read {
-                mux.set_tab_label(tab.as_str(), Some("Main"));
-            }
-            if *listed.lock().unwrap() {
-                for pane in ["pane-a", "pane-b"] {
-                    mux.set_agent(pane, Some(AgentKind::Known(AgentRuntime::Codex)));
-                    mux.set_session(pane, &format!("session-{pane}"));
-                    mux.set_state(pane, AgentState::Idle);
-                }
-            }
-            if *shell.lock().unwrap() {
-                mux.set_session("pane-shell", "session-pane-shell");
-            }
-            Ok(())
-        });
-        let failed =
-            |effect: &Effect| matches!(effect, Effect::ReloadKeybindings | Effect::Notify { .. });
-        mux.on_apply(move |_, effect| {
-            if failed(effect) {
-                return Err(MuxError::Unavailable(format!(
-                    "unexpected Herdr command: {effect:?}"
-                )));
-            }
-            Ok(())
-        });
-        let takes = Takes::nothing().effect(move |effect| {
-            failed(effect)
-                || matches!(
-                    effect,
-                    Effect::Identify { .. }
-                        | Effect::Badges { .. }
-                        | Effect::RenameTab { .. }
-                        | Effect::OpenPopup(_)
-                )
-        });
-        let mut surveys = CHECKOUT_LISTINGS.to_vec();
-        surveys.push((ScopeKind::Space, Depth::Panes));
-        Self {
-            agents,
-            session_only_shell,
-            space: StrictSpace::new(mux, &surveys, takes),
-        }
-    }
-
-    fn popup_opens(&self) -> Vec<Vec<String>> {
-        self.space
-            .attempted_effects()
-            .iter()
-            .filter_map(|effect| match effect {
-                Effect::OpenPopup(popup) => Some(popup_names(popup)),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-/// What a popup names: its screen, then the values of the
-/// `NAMEDROP_TARGET_WORKSPACE`, `_PANE`, `_TERMINAL`, and `_SESSION`,
-/// `HERDR_PLUGIN_STATE_DIR`, and `HERDR_SOCKET_PATH` that the adapter's argv
-/// pin in `src/mux/herdr/tests.rs` passes to `plugin pane open`.
-fn popup_names(popup: &PopupSpec) -> Vec<String> {
-    let session = match popup.target.agent.as_ref().map(|agent| &agent.session) {
-        Some(SessionClaim::Reported(session)) => session.as_str(),
-        _ => "",
-    };
-    vec![
-        format!("{:?}", popup.screen),
-        popup.target.space.as_str().to_owned(),
-        popup.target.id.as_str().to_owned(),
-        popup.target.terminal.as_str().to_owned(),
-        session.to_owned(),
-        popup.state_dir.display().to_string(),
-        popup.socket.clone(),
-    ]
-}
-
-struct TourClock;
-impl Clock for TourClock {
-    fn now_unix_ms(&self) -> u64 {
-        100
-    }
-    fn wait_ms(&self, _duration_ms: u64) {}
-}
-
-struct TourIds(AtomicU64);
-impl IdGenerator for TourIds {
-    fn next_id(&self, kind: &str) -> String {
-        format!("{kind}-{}", self.0.fetch_add(1, Ordering::Relaxed))
-    }
-}
-
-fn tour_runtime<'a>(
-    directory: &'a TestDirectory,
-    herdr: &'a TourHerdr,
-    ids: &'a TourIds,
-) -> LifecycleRuntime<'a, FakeMux, TourClock, TourIds> {
-    LifecycleRuntime {
-        state_directory: directory.path(),
-        home_directory: Some(directory.home()),
-        agent_config: namedrop::AgentConfigDirectories::default(),
-        cwd: Path::new("/repo"),
-        workspace_id: None,
-        current_pane_id: None,
-        session_socket_id: "socket-a",
-        mux: &herdr.space,
-        clock: &TourClock,
-        ids,
-    }
-}
-
-fn expected_tour_open(directory: &TestDirectory, pane: &str) -> Vec<String> {
-    vec![
-        format!("{:?}", PopupScreen::Tour),
-        "workspace-1".to_owned(),
-        pane.to_owned(),
-        format!("terminal-{pane}"),
-        format!("session-{pane}"),
-        directory.path().display().to_string(),
-        "socket-a".to_owned(),
-    ]
-}
-
-fn agent_event(event_type: &str, pane: &str) -> serde_json::Value {
-    serde_json::json!({
-        "type": event_type,
-        "pane_id": pane,
-        "workspace_id": "workspace-1",
-        "agent": "codex"
-    })
-}
-
-#[test]
-fn first_agent_detection_opens_the_tour_once() {
-    let directory = TestDirectory::new();
-    let herdr = TourHerdr::new(false);
-    let ids = TourIds(AtomicU64::new(1));
-    let runtime = tour_runtime(&directory, &herdr, &ids);
-
-    // Activating a space that holds no agent yet leaves the tour for later.
-    let activated =
-        execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-            .unwrap();
-    assert_eq!(activated["activated"], true);
-    assert_eq!(activated["tour"]["shown"], false);
-    assert_eq!(activated["tour"]["reason"], "no_agent_pane");
-    assert!(herdr.popup_opens().is_empty());
-    let marker = directory.path().join("tours-shown/welcome-1");
-    assert!(!marker.exists());
-
-    // The detected pane is the target even when another agent pane comes first.
-    *herdr.agents.lock().unwrap() = true;
-    let report = execute_lifecycle_operation(
-        "event.agent-status-changed",
-        agent_event("pane_agent_detected", "pane-b"),
-        &runtime,
-    )
-    .unwrap();
-    assert_eq!(report["handled"], true);
-    assert!(report["drain"].is_object(), "{report}");
-    assert_eq!(
-        report["tour"],
-        serde_json::json!({
-            "shown": true,
-            "presentation_id": "welcome-1",
-            "pane_id": "pane-b",
-            "popup": {"opened_for": "pane-b"},
-        })
-    );
-    assert_eq!(
-        herdr.popup_opens(),
-        [expected_tour_open(&directory, "pane-b")]
-    );
-    assert!(marker.is_file());
-
-    let again = execute_lifecycle_operation(
-        "event.agent-status-changed",
-        agent_event("pane_agent_detected", "pane-a"),
-        &runtime,
-    )
-    .unwrap();
-    assert_eq!(again["handled"], true);
-    assert_eq!(again["tour"]["shown"], false);
-    assert_eq!(again["tour"]["reason"], "already_shown");
-    assert_eq!(herdr.popup_opens().len(), 1, "the tour opened twice");
-    assert!(marker.is_file());
-}
-
-#[test]
-fn status_changes_never_open_the_tour_but_activation_with_an_agent_does_once() {
-    let directory = TestDirectory::new();
-    let herdr = TourHerdr::new(false);
-    let ids = TourIds(AtomicU64::new(1));
-    let runtime = tour_runtime(&directory, &herdr, &ids);
-    execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-        .unwrap();
-
-    *herdr.agents.lock().unwrap() = true;
-    let mut changed = agent_event("pane_agent_status_changed", "pane-a");
-    changed["agent_status"] = serde_json::json!("working");
-    for _ in 0..2 {
-        let report =
-            execute_lifecycle_operation("event.agent-status-changed", changed.clone(), &runtime)
-                .unwrap();
-        assert_eq!(report["handled"], true);
-        assert!(report["drain"].is_object(), "{report}");
-        assert_eq!(report["tour"], serde_json::Value::Null);
-    }
-    assert!(herdr.popup_opens().is_empty());
-    assert!(!directory.path().join("tours-shown").exists());
-
-    let fresh = TestDirectory::new();
-    let herdr = TourHerdr::new(true);
-    let runtime = tour_runtime(&fresh, &herdr, &ids);
-    let activated =
-        execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-            .unwrap();
-    assert_eq!(activated["activated"], true);
-    assert_eq!(activated["tour"]["shown"], true);
-    // Without a detected pane, the first agent pane in Herdr's order is shown.
-    assert_eq!(activated["tour"]["pane_id"], "pane-a");
-    assert_eq!(herdr.popup_opens(), [expected_tour_open(&fresh, "pane-a")]);
-    assert!(fresh.path().join("tours-shown/welcome-1").is_file());
-
-    let again =
-        execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-            .unwrap();
-    assert_eq!(again["activated"], true);
-    assert_eq!(again["tour"]["shown"], false);
-    assert_eq!(again["tour"]["reason"], "already_shown");
-    assert_eq!(herdr.popup_opens().len(), 1, "the tour opened twice");
-}
-
-#[test]
-fn the_tour_skips_a_pane_herdr_reports_only_a_session_for() {
-    let ids = TourIds(AtomicU64::new(1));
-    let directory = TestDirectory::new();
-    let herdr = TourHerdr::new(false);
-    *herdr.session_only_shell.lock().unwrap() = true;
-    let runtime = tour_runtime(&directory, &herdr, &ids);
-    let activated =
-        execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-            .unwrap();
-    assert_eq!(activated["tour"]["shown"], false);
-    assert_eq!(activated["tour"]["reason"], "no_agent_pane");
-    assert!(herdr.popup_opens().is_empty());
-
-    let fresh = TestDirectory::new();
-    let herdr = TourHerdr::new(true);
-    *herdr.session_only_shell.lock().unwrap() = true;
-    let runtime = tour_runtime(&fresh, &herdr, &ids);
-    let activated =
-        execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &runtime)
-            .unwrap();
-    assert_eq!(activated["tour"]["pane_id"], "pane-a");
-    assert_eq!(herdr.popup_opens(), [expected_tour_open(&fresh, "pane-a")]);
-}
-
 #[test]
 fn name_refuses_a_retired_or_renamed_away_alias_with_a_clear_message() {
     let space = lifecycle_space(
@@ -3122,200 +2780,4 @@ fn name_refuses_a_retired_or_renamed_away_alias_with_a_clear_message() {
         before,
         "a refused name must leave every address as it was"
     );
-}
-
-#[test]
-fn naming_a_codex_pane_the_shared_app_server_serves_gives_its_advice_instead_of_session_setup() {
-    let directory = TestDirectory::new();
-    let herdr = AgentTabHerdr::new(false, None);
-    let ids = FixedIds(AtomicU64::new(1));
-    let runtime = agent_tab_runtime(&directory, &herdr, &ids);
-    let server = codex_app_server::start_server(&directory.home().join(".codex"));
-
-    let named =
-        execute_lifecycle_operation("name", serde_json::json!({"alias": "builder"}), &runtime)
-            .unwrap();
-    let advice = &named["codex_app_server"];
-    assert_eq!(advice["status"], "codex_shared_app_server");
-    assert_eq!(advice["summary"], codex_app_server::SUMMARY);
-    assert!(
-        advice["fix"]
-            .as_str()
-            .unwrap()
-            .contains("Namedrop never changes Codex settings")
-    );
-    let steps = advice["steps"].as_array().unwrap();
-    for command in codex_app_server::COMMANDS {
-        assert!(steps.contains(&serde_json::json!(command)), "{command}");
-    }
-    assert_eq!(
-        named["native_session_setup"],
-        serde_json::Value::Null,
-        "a first prompt or a Herdr reinstall cannot help a served pane"
-    );
-    assert_eq!(
-        herdr.idle_label.lock().unwrap().as_deref(),
-        Some("@builder: see namedrop doctor")
-    );
-
-    drop(server);
-    execute_lifecycle_operation("reconcile", serde_json::json!({}), &runtime).unwrap();
-    assert_eq!(
-        herdr.idle_label.lock().unwrap().as_deref(),
-        Some("@builder: send a prompt to connect"),
-        "the label follows the server once it stops"
-    );
-    let named =
-        execute_lifecycle_operation("name", serde_json::json!({"alias": "builder"}), &runtime)
-            .unwrap();
-    assert_eq!(named["codex_app_server"], serde_json::Value::Null);
-    assert!(
-        named["native_session_setup"]["explanation"]
-            .as_str()
-            .unwrap()
-            .contains("first prompt")
-    );
-}
-
-#[test]
-fn trusted_state_worktrees_are_refused_by_activation_naming_and_doctor() {
-    struct FixedClock;
-    impl Clock for FixedClock {
-        fn now_unix_ms(&self) -> u64 {
-            42
-        }
-    }
-    struct Ids(AtomicU64);
-    impl IdGenerator for Ids {
-        fn next_id(&self, kind: &str) -> String {
-            format!("{kind}-{}", self.0.fetch_add(1, Ordering::Relaxed))
-        }
-    }
-    for variant in [
-        "state",
-        "ancestor",
-        "linked-ancestor",
-        "outside",
-        "linked-outside",
-    ] {
-        let directory = TestDirectory::new();
-        let state = directory.path().join("state");
-        fs::create_dir(&state).unwrap();
-        let root = match variant {
-            "state" => state.clone(),
-            "ancestor" => directory.path().to_path_buf(),
-            "outside" | "linked-outside" => {
-                let outside = directory.path().join("repo");
-                fs::create_dir(&outside).unwrap();
-                if variant == "linked-outside" {
-                    let link = directory.path().join("repo-alias");
-                    std::os::unix::fs::symlink(&outside, &link).unwrap();
-                    link
-                } else {
-                    outside
-                }
-            }
-            _ => {
-                let link = directory.path().join("linked-root");
-                std::os::unix::fs::symlink(directory.path(), &link).unwrap();
-                link
-            }
-        };
-        let space = StrictSpace::new(
-            FakeMux::world()
-                .endpoint("socket-a")
-                .space("workspace-1")
-                .checkout(&root)
-                .unstamped()
-                .pane("pane-1")
-                .terminal("terminal-1")
-                .tab("tab-1")
-                .codex()
-                .session("session-1")
-                .idle()
-                .build(),
-            EVERY_LISTING,
-            Takes::nothing().input(|_| true).effect(|_| true),
-        );
-        space.answer("pane-1", InputOutcome::Delivered);
-        let state = if variant == "linked-outside" {
-            let alias = directory.path().join("state-parent-alias");
-            std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
-            alias.join("state")
-        } else {
-            state
-        };
-        let ids = Ids(AtomicU64::new(1));
-        let runtime = LifecycleRuntime {
-            state_directory: &state,
-            home_directory: Some(directory.home()),
-            agent_config: namedrop::AgentConfigDirectories::default(),
-            cwd: Path::new("/untrusted-cwd"),
-            workspace_id: Some("workspace-1"),
-            current_pane_id: Some("pane-1"),
-            session_socket_id: "socket-a",
-            mux: &*space,
-            clock: &FixedClock,
-            ids: &ids,
-        };
-        if variant.ends_with("outside") {
-            let result = execute_lifecycle_operation(
-                "activate",
-                serde_json::json!({"confirmed":true}),
-                &runtime,
-            )
-            .unwrap();
-            assert_eq!(
-                result["codex_sandbox"]["writable_root"],
-                state
-                    .canonicalize()
-                    .unwrap()
-                    .join("deferred-commands")
-                    .to_str()
-                    .unwrap()
-            );
-            let report = namedrop::diagnose_collaboration(&runtime);
-            assert!(
-                !report
-                    .issues
-                    .iter()
-                    .any(|issue| issue.explanation.contains("trusted Namedrop state"))
-            );
-            continue;
-        }
-        for (operation, input) in [
-            ("activate", serde_json::json!({"confirmed":true})),
-            ("name", serde_json::json!({"alias":"reviewer"})),
-        ] {
-            let error = execute_lifecycle_operation(operation, input, &runtime).unwrap_err();
-            assert!(
-                error.contains("worktree") && error.contains("trusted Namedrop state"),
-                "{variant} {operation}: {error}"
-            );
-            assert!(!directory.home().join(".codex/config.toml").exists());
-        }
-        let inactive_report = namedrop::diagnose_collaboration(&runtime);
-        assert!(
-            inactive_report
-                .issues
-                .iter()
-                .any(|issue| issue.code == "ND-INTEGRATION-001"
-                    && issue.explanation.contains("trusted Namedrop state"))
-        );
-        StateStore::open(&state)
-            .unwrap()
-            .transaction(|transaction| {
-                transaction.activate_worktree(&namespace(), &attribution(42))
-            })
-            .unwrap();
-        let report = namedrop::diagnose_collaboration(&runtime);
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.code == "ND-INTEGRATION-001"
-                    && issue.explanation.contains("trusted Namedrop state")),
-            "{variant}: {report:?}"
-        );
-    }
 }

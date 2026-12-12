@@ -30,7 +30,7 @@ const SET_ASIDE: &str = "set-aside.json";
 /// current state, so a set-aside event loses nothing a later one cannot redo.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(10 * 60);
 const MIN_ATTEMPTS: u32 = 5;
-/// The longest a worker spends between two attempts: its backoff, a Herdr
+/// The longest a worker spends between two attempts: its backoff, a Rex
 /// timeout and a short gate wait. A longer gap, such as a laptop asleep, counts
 /// as this much retrying.
 const LONGEST_RETRY_GAP_MS: u64 = 30_000;
@@ -55,14 +55,10 @@ pub enum Marker {
     /// `{"operation":"mux-event","event":{..}}`: one event from the Rex
     /// bridge.
     Event(MuxEvent),
-    /// Herdr's status event data as its hook received it, which the worker
-    /// decodes, so a Herdr event the hook cannot read still reaches it.
-    Herdr(Value),
 }
 
 impl Marker {
-    /// The marker a file's JSON holds. Any shape the worker does not name is
-    /// Herdr's.
+    /// The marker a file's JSON holds.
     pub fn parse(input: Value) -> Result<Self, String> {
         if input == json!({"operation": "mailbox-wake"}) {
             return Ok(Self::Wake);
@@ -75,7 +71,10 @@ impl Marker {
             Some("mux-event") => serde_json::from_value(input["event"].clone())
                 .map(Self::Event)
                 .map_err(invalid),
-            _ => Ok(Self::Herdr(input)),
+            other => Err(format!(
+                "invalid operation input: unsupported status queue marker {:?}",
+                other.unwrap_or("")
+            )),
         }
     }
 
@@ -84,7 +83,6 @@ impl Marker {
             Self::Wake => json!({"operation": "mailbox-wake"}),
             Self::DraftRecheck(held) => json!({"operation": "draft-recheck", "held": held}),
             Self::Event(event) => json!({"operation": "mux-event", "event": event}),
-            Self::Herdr(data) => data.clone(),
         }
     }
 }
@@ -136,14 +134,13 @@ pub fn spawn_worker(state: &Path, endpoint: &Endpoint, space: &SpaceId) -> Resul
 /// The worker reconciles a whole space and outlives the process that started
 /// it, so it is nobody's pane and gets only its space's location.
 fn worker_command(state: &Path, endpoint: &Endpoint, space: &SpaceId) -> Result<Command, String> {
+    let executable = crate::collaboration_executable()?;
     let mut command = daemon::command(
-        &crate::runtime_executable()?,
+        Path::new(&executable),
         Scope::Space(endpoint, space),
         Starter::Caller,
     );
-    command
-        .args(["hook", "agent-status-worker"])
-        .env("NAMEDROP_HERDR_TIMEOUT_MS", "10000");
+    command.args(["hook", "agent-status-worker"]);
     Locator::StateDir.pass(&mut command, Name::of(endpoint.kind), state);
     Ok(command)
 }
@@ -290,10 +287,7 @@ mod tests {
     fn location(command: &Command) -> BTreeMap<String, Option<String>> {
         command
             .get_envs()
-            .filter(|(key, _)| {
-                let key = key.to_string_lossy();
-                key.starts_with("HERDR_") || key.starts_with("NAMEDROP_")
-            })
+            .filter(|(key, _)| key.to_string_lossy().starts_with("NAMEDROP_"))
             .map(|(key, value)| {
                 (
                     key.to_string_lossy().into_owned(),
@@ -304,33 +298,10 @@ mod tests {
     }
 
     /// The worker gets its state directory, endpoint, and space under the
-    /// names of its endpoint's kind, the CLI's Herdr timeout, and no pane. It
-    /// keeps the Rex timeout its starter holds.
+    /// neutral names, and no pane. It keeps the Rex timeout its starter holds.
     #[test]
     fn the_status_worker_gets_its_space_under_its_endpoint_s_names() {
         let state = Path::new("/state");
-        let herdr =
-            worker_command(state, &Endpoint::parse("/run/h.sock"), &SpaceId::new("w1")).unwrap();
-        assert_eq!(
-            location(&herdr),
-            BTreeMap::from(
-                [
-                    ("HERDR_PANE_ID", None),
-                    ("HERDR_PLUGIN_STATE_DIR", Some("/state")),
-                    ("HERDR_SOCKET_PATH", Some("/run/h.sock")),
-                    ("HERDR_WORKSPACE_ID", Some("w1")),
-                    ("NAMEDROP_ENDPOINT", None),
-                    ("NAMEDROP_HERDR_TIMEOUT_MS", Some("10000")),
-                    ("NAMEDROP_HOOK_RUNTIME", None),
-                    ("NAMEDROP_REX_BRIDGE_WORKERS", None),
-                    ("NAMEDROP_RUNTIME_REEXEC", None),
-                    ("NAMEDROP_PANE_ID", None),
-                    ("NAMEDROP_SPACE_ID", None),
-                    ("NAMEDROP_STATE_DIR", None),
-                ]
-                .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
-            )
-        );
         let rex = worker_command(
             state,
             &Endpoint::parse("rex:/tmp/r.sock"),
@@ -341,16 +312,10 @@ mod tests {
             location(&rex),
             BTreeMap::from(
                 [
-                    ("HERDR_PANE_ID", None),
-                    ("HERDR_PLUGIN_STATE_DIR", None),
-                    ("HERDR_SOCKET_PATH", None),
-                    ("HERDR_WORKSPACE_ID", None),
                     ("NAMEDROP_ENDPOINT", Some("rex:/tmp/r.sock")),
-                    ("NAMEDROP_HERDR_TIMEOUT_MS", Some("10000")),
                     ("NAMEDROP_HOOK_RUNTIME", None),
-                    ("NAMEDROP_REX_BRIDGE_WORKERS", None),
-                    ("NAMEDROP_RUNTIME_REEXEC", None),
                     ("NAMEDROP_PANE_ID", None),
+                    ("NAMEDROP_REX_BRIDGE_WORKERS", None),
                     ("NAMEDROP_SPACE_ID", Some("s1")),
                     ("NAMEDROP_STATE_DIR", Some("/state")),
                 ]
@@ -359,9 +324,7 @@ mod tests {
         );
     }
 
-    /// Each shape a marker file holds reads back as the marker that wrote
-    /// it, and Herdr's data and today's wake are written byte for byte as
-    /// before.
+    /// Each shape a marker file holds reads back as the marker that wrote it.
     #[test]
     fn every_marker_round_trips_through_its_file_shape() {
         let slot = crate::mux::PaneSlot {
@@ -369,13 +332,12 @@ mod tests {
             pane: crate::mux::PaneId::new("block:b"),
             tab: None,
         };
-        let herdr = json!({"type": "pane_agent_status_changed", "pane_id": "w1:p1"});
         let markers = [
             Marker::Wake,
             Marker::DraftRecheck(vec![DraftHold {
                 address_id: crate::PaneAddressId::new("address-1"),
                 pane_id: "w1:p1".to_owned(),
-                agent: crate::AgentRuntime::ClaudeCode,
+                agent: crate::AgentRuntime::Agy,
                 session: Some("session-1".to_owned()),
             }]),
             Marker::Event(MuxEvent::PaneClosed(slot.clone())),
@@ -386,7 +348,6 @@ mod tests {
             Marker::Event(MuxEvent::AgentStatusChanged(slot)),
             Marker::Event(MuxEvent::Resync(SpaceId::new("session:s"))),
             Marker::Event(MuxEvent::SpaceClosed(SpaceId::new("session:s"))),
-            Marker::Herdr(herdr.clone()),
         ];
         let state = std::env::temp_dir().join(format!(
             "namedrop-status-queue-markers-{}",
@@ -414,15 +375,16 @@ mod tests {
             br#"{"operation":"mailbox-wake"}"#
         );
         assert_eq!(
-            fs::read(files.last().unwrap()).unwrap(),
-            serde_json::to_vec(&herdr).unwrap()
-        );
-        assert_eq!(
             Marker::Event(MuxEvent::SpaceClosed(SpaceId::new("session:s"))).to_value(),
             json!({"operation": "mux-event", "event": {"space_closed": "session:s"}})
         );
         assert!(
             Marker::parse(json!({"operation": "mux-event", "event": {"moved": 1}}))
+                .unwrap_err()
+                .starts_with("invalid operation input: ")
+        );
+        assert!(
+            Marker::parse(json!({"type": "legacy"}))
                 .unwrap_err()
                 .starts_with("invalid operation input: ")
         );

@@ -147,7 +147,7 @@ impl FakeHerdr {
                     .pane(pane)
                     .terminal(&format!("t-{pane}"))
                     .tab(&format!("tab-{index}"))
-                    .codex()
+                    .pi()
                     .session(&session(pane))
                     .idle();
             }
@@ -547,13 +547,13 @@ impl Fixture {
                 let runtime = self.runtime(workspace, pane);
                 let challenge = issue_registration_challenge(
                     &PaneAddressId::new(address_id(workspace, alias)),
-                    AgentRuntime::Codex,
+                    AgentRuntime::Pi,
                     &runtime,
                 )
                 .unwrap();
                 execute_integration_operation(
                     "register",
-                    json!({"runtime":"codex","protocol_version":"collab/v1",
+                    json!({"runtime":"pi","protocol_version":"collab/v1",
                            "nonce":challenge.nonce,"capabilities":complete_capability_profile()}),
                     &runtime,
                 )
@@ -872,12 +872,15 @@ fn fixture_workers(state: &std::path::Path) -> Vec<i32> {
         .output()
         .expect("list fixture workers");
     assert!(output.status.success(), "could not list fixture workers");
-    let state = format!("HERDR_PLUGIN_STATE_DIR={}", state.display());
+    let state_neutral = format!("NAMEDROP_STATE_DIR={}", state.display());
+    let state_legacy = format!("HERDR_PLUGIN_STATE_DIR={}", state.display());
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| {
             (line.contains("hook mailbox-wake") || line.contains("hook agent-status-worker"))
-                && line.split_whitespace().any(|entry| entry == state)
+                && line
+                    .split_whitespace()
+                    .any(|entry| entry == state_neutral || entry == state_legacy)
         })
         .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
         .collect()

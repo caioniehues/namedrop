@@ -5,18 +5,17 @@ mod naming_chrome;
 mod naming_ui;
 mod popup_chrome;
 mod popup_input;
-mod prompt_hook;
 mod stop_hook;
 use namedrop::{
     Clock, CommandResult, LifecycleRuntime, ProcessIds, SystemClock, agent_result_view,
-    cli::{Cli, ResultFormat, RuntimeOptions},
+    cli::{AgyHookEvent, Cli, ResultFormat, RuntimeOptions},
     daemon::Starter,
     diagnose_collaboration, execute_context_operation, execute_control_operation,
     execute_group_operation, execute_handoff_operation, execute_integration_operation,
     execute_lifecycle_operation, execute_message_operation, execute_session_start_hook,
     execute_user_prompt_submit_hook, is_context_operation, is_control_operation,
     is_integration_operation, is_lifecycle_operation, is_message_operation,
-    locator::{self, Locator, Name},
+    locator::{self, Locator},
     mux::{
         Budget, Mux,
         home::{self, Home, Inherited, Location},
@@ -38,34 +37,16 @@ use std::{
 #[cfg(test)]
 use std::{os::unix::fs::PermissionsExt, time::SystemTime};
 
-/// The runtime every command builds: Herdr, the system clock, and process IDs.
+/// The runtime every command builds: Rex, the system clock, and process IDs.
 type Runtime<'a> = LifecycleRuntime<'a, Arc<dyn Mux>, SystemClock, ProcessIds>;
 
 fn main() -> ExitCode {
-    let attempt = env::var_os(namedrop::RUNTIME_REEXEC_ATTEMPT);
-    if attempt.is_some() {
-        // SAFETY: no threads have started yet.
-        unsafe { env::remove_var(namedrop::RUNTIME_REEXEC_ATTEMPT) };
-    }
-    namedrop::runtime_remember_reexec_attempt(attempt);
     let inherited: &dyn Inherited = &namedrop::mux::home::ThisProcess;
-    // The contract query reads no state and makes no Rex call, so an
-    // updater can ask it of any runtime, a retired state's included.
-    if env::args_os().skip(1).eq(["--runtime-info"]) {
-        println!("{}", include_str!("../runtime.json").trim());
-        return ExitCode::SUCCESS;
-    }
-    // What this runtime can do beyond runtime.json, which must not change:
-    // a running older runtime compares that file, read through
-    // runtime/current, with its own copy and stops working on any change.
-    // install.sh asks it of a Herdr runtime before adopting it. A new
-    // capability adds a key here. Releases before 1.12.0 exit 64 on the flag.
     if env::args_os().skip(1).eq(["--capabilities"]) {
-        println!(r#"{{"rex_ui":1,"hc_ui":1}}"#);
+        println!(r#"{{"rex_ui":1}}"#);
         return ExitCode::SUCCESS;
     }
-    // install.sh asks this before its confirmation. Like the contract query,
-    // it reads no state and writes nothing.
+    // install.sh asks this before its confirmation. It reads no state and writes nothing.
     if env::args_os().skip(1).eq(["--install-preview"]) {
         return match namedrop::rex_ui::install_preview(
             &namedrop::InheritedDirectories::from_environment(),
@@ -81,49 +62,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    let raw: Vec<_> = env::args_os().skip(1).collect();
-    let raw_state = match raw.as_slice() {
-        [mode, state, ..]
-            if matches!(
-                mode.to_str(),
-                Some(
-                    "reminder-clock"
-                        | "--deferred-worker"
-                        | "--deferred-execute"
-                        | "--migrate-runtime-state"
-                )
-            ) =>
-        {
-            Some(PathBuf::from(state))
-        }
-        [mode, _] if mode == "--validate-update-manifest" => {
-            state_directory(&RuntimeOptions::default(), inherited)
-        }
-        _ => None,
-    };
-    if let Some(state) = raw_state.as_deref() {
-        match namedrop::retirement(state) {
-            Ok(None) => {}
-            Ok(Some(_))
-                if raw.first().is_some_and(|m| {
-                    matches!(
-                        m.to_str(),
-                        Some("reminder-clock" | "--deferred-worker" | "--deferred-execute")
-                    )
-                }) =>
-            {
-                return ExitCode::SUCCESS;
-            }
-            Ok(Some(marker)) => {
-                eprintln!("{}", marker.message());
-                return ExitCode::from(69);
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::from(69);
-            }
-        }
-    }
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     if arguments.first().is_some_and(|arg| arg == "reminder-clock") {
         return match arguments.as_slice() {
@@ -134,85 +72,6 @@ fn main() -> ExitCode {
                 }
             }
             _ => ExitCode::from(64),
-        };
-    }
-    if arguments
-        .first()
-        .is_some_and(|arg| arg == "--deferred-worker" || arg == "--deferred-execute")
-    {
-        let result = match arguments.as_slice() {
-            [mode, state, socket] if mode == "--deferred-worker" => {
-                namedrop::deferred_commands::run_worker(Path::new(state), &socket.to_string_lossy())
-            }
-            [mode, state, socket, key] if mode == "--deferred-execute" => {
-                namedrop::deferred_commands::execute_queued(
-                    Path::new(state),
-                    &socket.to_string_lossy(),
-                    &key.to_string_lossy(),
-                    |operation, data, options| {
-                        schedule_dispatch(operation, data, options, inherited)
-                    },
-                )
-            }
-            _ => Err("invalid deferred command arguments".into()),
-        };
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(65)
-            }
-        };
-    }
-    // Activation invokes this only behind the exclusive runtime command gate.
-    // It performs the existing atomic migration without host or package actions.
-    if arguments.len() == 2 && arguments[0] == "--migrate-runtime-state" {
-        use std::os::unix::fs::MetadataExt;
-        let state = Path::new(&arguments[1]);
-        let inherited_gate = env::var("NAMEDROP_MIGRATION_GATE_FD")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|fd| *fd >= 3)
-            .and_then(|fd| fs::File::open(format!("/dev/fd/{fd}")).ok())
-            .and_then(|file| file.metadata().ok());
-        let gate_matches = inherited_gate
-            .zip(fs::metadata(state.join("runtime/commands.lock")).ok())
-            .is_some_and(|(inherited, expected)| {
-                inherited.is_file()
-                    && inherited.dev() == expected.dev()
-                    && inherited.ino() == expected.ino()
-            });
-        if !state.is_absolute()
-            || !gate_matches
-            || !state.join("runtime/migration.json").is_file()
-            || !namedrop::runtime_running_executable_matches(
-                &state.join("runtime/current/namedrop"),
-            )
-            .unwrap_or(false)
-        {
-            eprintln!(
-                "State migration requires the selected runtime, inherited command gate, and a pending activation."
-            );
-            return ExitCode::from(65);
-        }
-        return match namedrop::StateStore::open(state).and_then(|store| store.schema_version()) {
-            Ok(schema) => {
-                println!("{}", serde_json::json!({"state_schema": schema}));
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("Runtime state migration failed: {error}");
-                ExitCode::from(65)
-            }
-        };
-    }
-    if arguments.len() == 2 && arguments[0] == "--validate-update-manifest" {
-        return match namedrop::validate_update_manifest(Path::new(&arguments[1])) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(65)
-            }
         };
     }
     let cli = match Cli::try_parse_at(inherited) {
@@ -230,11 +89,6 @@ fn main() -> ExitCode {
             };
         }
         Err(error) => {
-            if arguments.first().is_some_and(|arg| arg == "hook")
-                && arguments.get(1).is_some_and(|arg| arg == "subagent")
-            {
-                return ExitCode::SUCCESS;
-            }
             let args: Vec<_> = env::args_os().skip(1).collect();
             let format = if args.iter().any(|arg| arg == "--json") {
                 ResultFormat::Full
@@ -250,56 +104,14 @@ fn main() -> ExitCode {
             );
         }
     };
-    if let Some(ensure) = cli.hc_bridge() {
-        let endpoint = cli.runtime.endpoint.as_deref();
-        let endpoint = endpoint.map(namedrop::mux::Endpoint::parse);
-        let state = locator::state_directory(
-            cli.runtime.plugin_state.clone(),
-            namedrop::mux::MuxKind::Hc,
-            |n| inherited.var(n),
-        );
-        return match (state, endpoint) {
-            (Some(state), Some(endpoint))
-                if match endpoint.kind {
-                    namedrop::mux::MuxKind::Hc => true,
-                    namedrop::mux::MuxKind::Herdr | namedrop::mux::MuxKind::Rex => false,
-                } =>
-            {
-                if ensure {
-                    rex_action_result(
-                        namedrop::mux::connect_inherited(
-                            &state,
-                            &endpoint,
-                            Budget::ADAPTER_DEFAULT,
-                            Arc::default(),
-                            inherited,
-                        )
-                        .map_err(|error| error.to_string())
-                        .and_then(|mux| namedrop::hc_bridge::ensure(&state, mux.as_ref()))
-                        .map(|_| serde_json::Value::Null),
-                    )
-                } else {
-                    namedrop::hc_bridge::run(&state, &endpoint)
-                }
-            }
-            _ => {
-                eprintln!("namedrop hc bridge needs an hc: --endpoint and a state directory");
-                ExitCode::from(69)
-            }
-        };
-    }
     let selected_state = cli.explicit_state().map(Path::to_path_buf).or_else(|| {
         let rex =
             || locator::state_directory(None, namedrop::mux::MuxKind::Rex, |n| inherited.var(n));
-        if cli.install_options().is_some() || cli.hc_install_options().is_some() {
-            // `install` acts on the state it runs from. Without a named one,
-            // an installed runtime's is its own: Herdr's launcher must not
-            // reach a standalone state through the record.
+        if cli.install_options().is_some() {
             inherited
                 .var("NAMEDROP_STATE_DIR")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
-                .or_else(namedrop::runtime_own_state)
                 .or_else(rex)
         } else if cli.rex_ensure_from_server() {
             rex()
@@ -307,25 +119,22 @@ fn main() -> ExitCode {
             state_directory(&cli.runtime, inherited)
         }
     });
-    if let Some(state) = selected_state.as_deref() {
-        let refused = match namedrop::retirement(state) {
-            Ok(Some(namedrop::Retirement::Removed { .. }))
-                if cli.install_options() == Some((false, true))
-                    || cli.hc_install_options() == Some(true) =>
-            {
-                None
-            }
-            Ok(Some(marker)) => Some(marker.message()),
-            Ok(None) => None,
-            Err(error) => Some(error),
+    if cli.is_mcp() {
+        let Some(state) = selected_state.as_deref() else {
+            eprintln!("{}", state_required());
+            return ExitCode::from(64);
         };
-        if let Some(error) = refused {
-            if cli.quiet_retirement() {
-                return ExitCode::SUCCESS;
+        return namedrop::mcp::run_stdio(state, cli.runtime.endpoint.as_deref());
+    }
+    if let Some((event, explicit_state)) = cli.agy_hook() {
+        let state = explicit_state.or(selected_state.as_deref());
+        return match state {
+            Some(state) => run_agy_hook(event, state, inherited),
+            None => {
+                println!("{{}}");
+                ExitCode::SUCCESS
             }
-            eprintln!("{error}");
-            return refuse_before_screen(&cli, inherited, 69);
-        }
+        };
     }
     if cli.is_rex_sessions() {
         return finish(
@@ -353,21 +162,10 @@ fn main() -> ExitCode {
             namedrop::rex_bridge::ensure(&state, &endpoint).map(|_| serde_json::Value::Null)
         }));
     }
-    if let Some((name, _)) = cli.hc_action()
-        && let Err(error) = namedrop::ui_action::action(name)
-    {
-        return rex_action_result(Err(error));
-    }
     if let Some(name) = cli.rex_action()
         && let Err(error) = namedrop::rex_ui::action(name)
     {
         return rex_action_result(Err(error));
-    }
-    // These hooks take no command gate, so an update's exclusive gate never
-    // holds up an agent's turn. The retirement check above already ran.
-    if let Some((state, host)) = cli.subagent_hook() {
-        let _ = namedrop::reminder::ensure_clock(state, None, Starter::Caller);
-        return run_subagent_hook(state, host, inherited);
     }
     if let Some(state_directory) = cli.stop_hook_state_directory() {
         let _ = namedrop::reminder::ensure_clock(state_directory, None, Starter::StopHook);
@@ -379,52 +177,17 @@ fn main() -> ExitCode {
         stop_hook::run_worker(state_directory, inherited);
         return ExitCode::SUCCESS;
     }
-    if let Some((terminal, rows, cols)) = cli.dashboard_observer() {
-        return namedrop::dashboard::run_observer_guard(terminal, rows, cols);
-    }
-    // The bridge and the status worker outlive what starts them and take the
-    // command gate themselves, around each flush or event.
     if cli.is_rex_bridge() {
         let endpoint = cli
             .runtime
             .endpoint
             .as_deref()
+            .filter(|endpoint| endpoint.starts_with("rex:"))
             .map(namedrop::mux::Endpoint::parse);
         return match (selected_state.as_deref(), endpoint) {
-            (Some(state), Some(endpoint))
-                if match endpoint.kind {
-                    namedrop::mux::MuxKind::Herdr => false,
-                    namedrop::mux::MuxKind::Rex => true,
-                    namedrop::mux::MuxKind::Hc => false,
-                } =>
-            {
-                namedrop::rex_bridge::run(state, &endpoint)
-            }
+            (Some(state), Some(endpoint)) => namedrop::rex_bridge::run(state, &endpoint),
             _ => {
                 eprintln!("namedrop rex bridge needs a rex: --endpoint and a state directory");
-                ExitCode::from(64)
-            }
-        };
-    }
-    if let Some(label) = cli.relay_worker_host() {
-        let endpoint = cli
-            .runtime
-            .endpoint
-            .as_deref()
-            .map(namedrop::mux::Endpoint::parse);
-        return match (selected_state.as_deref(), endpoint) {
-            (Some(state), Some(endpoint))
-                if match endpoint.kind {
-                    namedrop::mux::MuxKind::Herdr => false,
-                    namedrop::mux::MuxKind::Rex => true,
-                    namedrop::mux::MuxKind::Hc => false,
-                } =>
-            {
-                namedrop::relay_worker(state, &endpoint, label);
-                ExitCode::SUCCESS
-            }
-            _ => {
-                eprintln!("namedrop relay worker needs a rex: --endpoint and a state directory");
                 ExitCode::from(64)
             }
         };
@@ -436,128 +199,17 @@ fn main() -> ExitCode {
         }
         return run_agent_status_worker(inherited);
     }
-    let hc_remove = cli.hc_install_options() == Some(true);
-    if cli.install_options() == Some((false, true)) || hc_remove {
+    if cli.install_options() == Some((false, true)) {
         let result = (|| {
             let state = selected_state.as_deref().ok_or_else(state_required)?;
             let input = cli.input()?;
-            if hc_remove {
-                if input["confirmed"] != true {
-                    return Err(
-                        "Herdr app removal requires --input-json '{\"confirmed\":true}'".into(),
-                    );
-                }
-            } else {
-                namedrop::rex_ui::confirm_remove(&input)?;
-            }
+            namedrop::rex_ui::confirm_remove(&input)?;
             let directories = namedrop::InheritedDirectories::from_environment();
-            let home = directories
-                .home()
-                .ok_or("Namedrop removal needs an absolute HOME")?;
-            let removal = namedrop::runtime_begin_removal(
-                state,
-                home,
-                if hc_remove {
-                    namedrop::RemovedHost::Hc
-                } else {
-                    namedrop::RemovedHost::Rex
-                },
-            )?;
-            let mut report = if hc_remove {
-                namedrop::hc_ui::run_install(state, &directories, inherited, true, input)?
-            } else {
-                namedrop::rex_ui::remove(state, &directories, inherited)?
-            };
-            let retired = if report["removed"] == true {
-                removal.finish()?
-            } else {
-                matches!(
-                    namedrop::retirement(state)?,
-                    Some(namedrop::Retirement::Removed { .. })
-                )
-            };
-            drop(removal);
-            if retired && !namedrop::runtime_stop_removed_helpers(state)? {
-                report = serde_json::json!({
-                    "removed": false,
-                    "message": "Namedrop was installed again. Removal stopped.",
-                });
-            }
-            Ok(report)
+            namedrop::rex_ui::remove(state, &directories, inherited)
         })();
-        if let Some(state) = selected_state.as_deref()
-            && let Ok(Some(marker @ namedrop::Retirement::HerdrHandoff { .. })) =
-                namedrop::retirement(state)
-        {
-            eprintln!("{}", marker.message());
-            return ExitCode::from(69);
-        }
         return finish(
-            if hc_remove {
-                "hc.install.remove"
-            } else {
-                "install.remove"
-            },
+            "install.remove",
             result,
-            cli.result_format(io::stdout().is_terminal()),
-        );
-    }
-    // A dashboard successor started mid-update waits a bounded time rather
-    // than parking forever behind a stuck migration.
-    let gate_wait = cli.is_dashboard_server().then_some(Duration::from_secs(60));
-    let mut command_guard = match selected_state
-        .as_deref()
-        .map(|state| namedrop::runtime_command_guard(state, gate_wait))
-        .transpose()
-    {
-        Ok(guard) => guard,
-        Err(error) => {
-            if cli.quiet_retirement()
-                && selected_state.as_deref().is_some_and(|state| {
-                    namedrop::retirement(state).is_ok_and(|marker| marker.is_some())
-                })
-            {
-                return ExitCode::SUCCESS;
-            }
-            if cli.rex_action().is_some() {
-                return rex_action_result(Err(error));
-            }
-            eprintln!("{error}");
-            return refuse_before_screen(&cli, inherited, 69);
-        }
-    };
-    // Recheck selection after acquiring the gate: a queued command may have
-    // started before activation completed or before a failed switch rolled back.
-    if let Some(state) = selected_state.as_deref()
-        && !cli.dashboard_inherit_claim()
-        && let Err(error) = namedrop::runtime_reexec_if_replaced(state)
-    {
-        if cli.rex_action().is_some() {
-            return rex_action_result(Err(format!(
-                "Could not run the selected Namedrop runtime: {error}"
-            )));
-        }
-        eprintln!("Could not run the selected Namedrop runtime: {error}");
-        // A layer may wait long for its key, and an update, the
-        // repair here, needs the gate meanwhile.
-        drop(command_guard);
-        return refuse_before_screen(&cli, inherited, 69);
-    }
-    if cli.hc_install_options() == Some(false) {
-        return finish(
-            "hc.install",
-            selected_state
-                .as_deref()
-                .ok_or_else(state_required)
-                .and_then(|state| {
-                    namedrop::hc_ui::run_install(
-                        state,
-                        &namedrop::InheritedDirectories::from_environment(),
-                        inherited,
-                        false,
-                        cli.input()?,
-                    )
-                }),
             cli.result_format(io::stdout().is_terminal()),
         );
     }
@@ -579,17 +231,6 @@ fn main() -> ExitCode {
             cli.result_format(io::stdout().is_terminal()),
         );
     }
-    if cli.dashboard_tailscale() == Some(false) {
-        let result = selected_state
-            .as_deref()
-            .ok_or_else(state_required)
-            .and_then(|state| namedrop::dashboard::disable_tailscale(state, cli.dashboard_idle()));
-        return finish(
-            "dashboard",
-            result,
-            cli.result_format(io::stdout().is_terminal()),
-        );
-    }
     if let Some(state) = selected_state.as_deref() {
         let socket = cli
             .runtime
@@ -603,60 +244,11 @@ fn main() -> ExitCode {
     if let Some(name) = cli.rex_action() {
         return rex_action_result(run_rex_action(name, &cli.runtime, inherited));
     }
-    if let Some((name, terminal)) = cli.hc_action() {
-        return rex_action_result(run_hc_action(name, terminal, &cli.runtime, inherited));
-    }
-    if cli.is_dashboard_server() {
-        let Some(state) = selected_state else {
-            eprintln!("dashboard-server: {}", state_required());
-            return ExitCode::from(64);
-        };
-        return namedrop::dashboard::serve(
-            &state,
-            command_guard.take().flatten(),
-            cli.dashboard_ui(),
-            cli.dashboard_inherit_claim(),
-        );
-    }
-    if let Some((host_id, caller_host)) = cli.relay_accept_host_id() {
-        let endpoint = cli
-            .runtime
-            .endpoint
-            .as_deref()
-            .map(namedrop::mux::Endpoint::parse)
-            .filter(|endpoint| match endpoint.kind {
-                namedrop::mux::MuxKind::Herdr => false,
-                namedrop::mux::MuxKind::Rex => true,
-                namedrop::mux::MuxKind::Hc => false,
-            });
-        let (Some(state), Some(endpoint)) = (selected_state.as_deref(), endpoint) else {
-            eprintln!("namedrop relay accept needs a rex: --endpoint and a state directory");
-            return ExitCode::from(64);
-        };
-        let mut input = Vec::new();
-        if let Err(error) = io::stdin().read_to_end(&mut input) {
-            eprintln!("namedrop relay accept could not read its call: {error}");
-            return ExitCode::from(66);
-        }
-        println!(
-            "{}",
-            namedrop::relay_accept(state, &endpoint, host_id, caller_host, &input)
-        );
-        return ExitCode::SUCCESS;
-    }
     let format = cli.result_format(io::stdout().is_terminal());
     let input_file = cli.input_is_file();
     let omitted = "Input file rejected; file contents are omitted from diagnostics.";
-    // Resolved only when a result is written, so a hook or a command that
-    // writes none never resolves its home a second time.
-    let wording_host = || {
-        *WORDING_HOST.get_or_init(|| {
-            home::resolve(&cli.runtime.flags(), inherited)
-                .map_or(namedrop::mux::MuxKind::Herdr, |home| home.kind())
-        })
-    };
-    let write_result =
-        |result: &CommandResult, code| write_result_for(result, code, format, wording_host());
+    let kind = namedrop::mux::MuxKind::Rex;
+    let write_result = |result: &CommandResult, code| write_result_for(result, code, format, kind);
     let input_error = |error: String| {
         if input_file && error.starts_with("invalid operation input: ") {
             omitted.to_owned()
@@ -669,9 +261,9 @@ fn main() -> ExitCode {
             operation,
             result
                 .map_err(input_error)
-                .map_err(|error| wording_host().authored_error(error)),
+                .map_err(|error| kind.authored_error(error)),
             format,
-            wording_host(),
+            kind,
         )
     };
 
@@ -682,18 +274,7 @@ fn main() -> ExitCode {
         return run_context_hook(state_directory, inherited, execute_session_start_hook);
     }
     if let Some(state_directory) = cli.mailbox_wake_hook_state_directory() {
-        return run_mailbox_wake_hook(state_directory, inherited, command_guard.take().flatten());
-    }
-    if cli.is_agent_status_changed_hook() {
-        return run_agent_status_changed_hook(inherited);
-    }
-    if matches!(cli.operation(), "reconcile" | "event.pane-lifecycle")
-        && let Some(state) = selected_state.as_deref()
-    {
-        namedrop::update_check::start(state, SystemClock.now_unix_ms());
-        if let Err(error) = namedrop::dashboard::revive(state) {
-            eprintln!("Could not start Channels again for Tailscale access: {error}");
-        }
+        return run_mailbox_wake_hook(state_directory, inherited);
     }
     if let Some(attempt) = cli.terminal_attempt() {
         let result = with_runtime_options(&cli.runtime, inherited, |runtime| {
@@ -711,41 +292,6 @@ fn main() -> ExitCode {
                 ExitCode::from(65)
             }
         };
-    }
-    if let Some(open_browser) = cli.dashboard_open_browser() {
-        return finish(
-            "dashboard",
-            with_runtime_options(&cli.runtime, inherited, |runtime| {
-                namedrop::dashboard::open(
-                    runtime,
-                    open_browser,
-                    cli.dashboard_ui(),
-                    cli.dashboard_tailscale(),
-                    cli.dashboard_idle(),
-                )
-            }),
-        );
-    }
-    if let Some(config) = cli.shortcuts_config() {
-        match home::resolve(&cli.runtime.flags(), inherited) {
-            Err(error) => return finish("ui.install-shortcuts", Err(error)),
-            Ok(home) if match home.kind() { namedrop::mux::MuxKind::Herdr => false, namedrop::mux::MuxKind::Rex => true, namedrop::mux::MuxKind::Hc => false } => return finish("ui.install-shortcuts", Err(
-                "Rex shortcuts come from namedrop.lua. Run sh scripts/install.sh, then use Namedrop Doctor to see the keys in effect.".into(),
-            )),
-            Ok(home) => match home.kind() {
-                namedrop::mux::MuxKind::Hc => return finish("ui.install-shortcuts", Err(
-                    "Herdr app shortcuts come from its integration. Run namedrop hc install --input-json '{\"confirmed\":true}'.".into(),
-                )),
-                namedrop::mux::MuxKind::Herdr | namedrop::mux::MuxKind::Rex => {}
-            }
-        }
-        return finish("ui.install-shortcuts", naming_ui::install_shortcuts(config));
-    }
-    if cli.is_reset_tour() {
-        return finish(
-            "ui.reset-tour",
-            naming_ui::reset_tour(&cli.runtime, inherited),
-        );
     }
     if let Some((launch, mode)) = cli.naming_ui() {
         return if launch {
@@ -802,8 +348,6 @@ fn main() -> ExitCode {
                 64,
             );
         }
-        let kind = home::resolve(&cli.runtime.flags(), inherited)
-            .map_or(namedrop::mux::MuxKind::Herdr, |home| home.kind());
         return finish(
             operation,
             namedrop::describe_operations_for(cli.described_operation(), kind),
@@ -822,33 +366,15 @@ fn main() -> ExitCode {
             );
         }
         let report = match with_runtime_options(&cli.runtime, inherited, |runtime| {
-            let mut report = diagnose_collaboration(runtime);
-            let checks = namedrop::diagnose_hc_installation(
-                runtime.home_directory,
-                runtime.state_directory,
-                runtime.mux.endpoint(),
-                inherited,
-            );
-            if report.status == namedrop::HealthStatus::Healthy
-                && checks
-                    .iter()
-                    .any(|check| check.severity != namedrop::HealthSeverity::Info)
-            {
-                report.status = namedrop::HealthStatus::NeedsAttention;
-            }
-            report.issues.extend(checks);
-            Ok(report)
+            Ok(diagnose_collaboration(runtime))
         }) {
             Ok(report) => report,
-            Err(error) => match unavailable_hc_doctor(&cli.runtime, inherited, &error) {
-                Some(report) => report,
-                None => {
-                    return write_result(
-                        &CommandResult::rejected(operation, "operation_failed", error),
-                        2,
-                    );
-                }
-            },
+            Err(error) => {
+                return write_result(
+                    &CommandResult::rejected(operation, "operation_failed", error),
+                    2,
+                );
+            }
         };
         let exit_code = match report.status {
             namedrop::HealthStatus::Healthy => 0,
@@ -872,32 +398,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn unavailable_hc_doctor(
-    options: &RuntimeOptions,
-    inherited: &dyn Inherited,
-    error: &str,
-) -> Option<namedrop::HealthReport> {
-    let place = match home::resolve(&options.flags(), inherited).ok()? {
-        Home::Hc(place) => place,
-        Home::Herdr | Home::Rex(_) | Home::RexDeferred(_) => return None,
-    };
-    let state =
-        locator::state_directory(options.plugin_state.clone(), place.endpoint.kind, |name| {
-            inherited.var(name)
-        })?;
-    if namedrop::retirement(&state).ok()?.is_some() {
-        return None;
-    }
-    let home = inherited.var("HOME").map(PathBuf::from);
-    Some(namedrop::diagnose_unavailable_hc(
-        home.as_deref(),
-        &state,
-        &place.endpoint,
-        inherited,
-        error,
-    ))
-}
-
 /// An input the CLI refuses before running anything, or the operation's own
 /// result.
 enum Ran {
@@ -906,10 +406,10 @@ enum Ran {
 }
 
 /// One operation the way the CLI runs it once its input is parsed: a compact
-/// reply is completed from its attempt, a message is validated, a sandboxed
-/// pane queues the command outside, and send, reply and complete wake the
-/// mailboxes. The Stop hook settles a final reply through this same path, so
-/// every guard of the agent's own bound line applies to it.
+/// reply is completed from its attempt, a message is validated, and send,
+/// reply and complete wake the mailboxes. The Stop hook settles a final reply
+/// through this same path, so every guard of the agent's own bound line
+/// applies to it.
 fn run_bound_operation(
     operation: &'static str,
     input: serde_json::Value,
@@ -925,24 +425,10 @@ fn run_bound_operation(
     } else {
         input
     };
-    // A send that names `@alias@host` in a Rex home is judged by the send
-    // itself, against the host list.
     if is_message_operation(operation)
-        && !(namedrop::names_remote_host(operation, &input)
-            && home::resolve(&options.flags(), inherited).is_ok_and(|home| match home.kind() {
-                namedrop::mux::MuxKind::Herdr => false,
-                namedrop::mux::MuxKind::Rex => true,
-                namedrop::mux::MuxKind::Hc => false,
-            }))
         && let Err(error) = validate_message_input(operation, input.clone())
     {
         return Ran::Refused(error);
-    }
-
-    if let Some(result) =
-        namedrop::deferred_commands::try_defer(operation, &input, options, inherited)
-    {
-        return Ran::Finished(result);
     }
 
     let result = if matches!(
@@ -989,54 +475,6 @@ fn run_bound_operation(
         schedule_dispatch(operation, &mut data, options, inherited);
         data
     }))
-}
-
-fn run_subagent_hook(
-    state: &Path,
-    host: namedrop::AgentRuntime,
-    inherited: &dyn Inherited,
-) -> ExitCode {
-    if thread::Builder::new()
-        .spawn(|| {
-            thread::sleep(Duration::from_secs(5));
-            std::process::exit(0);
-        })
-        .is_err()
-    {
-        return ExitCode::SUCCESS;
-    }
-    let mut input = String::new();
-    let cap = namedrop::subagent::SUBAGENT_STDIN_CAP;
-    if io::stdin()
-        .take(cap as u64 + 1)
-        .read_to_string(&mut input)
-        .is_err()
-        || input.len() > cap
-    {
-        return ExitCode::SUCCESS;
-    }
-    let Some((session, event)) =
-        namedrop::subagent::Event::parse(host, &input, &namedrop::subagent::DiskFiles)
-    else {
-        return ExitCode::SUCCESS;
-    };
-    let identity = location(&RuntimeOptions::default(), inherited).and_then(|location| {
-        namedrop::subagent::ParentIdentity::new(
-            &location.endpoint?.key,
-            location.space?.as_str(),
-            location.pane?.as_str(),
-            &session,
-        )
-    });
-    if let Some(parent) = identity {
-        let _ = namedrop::subagent::record(
-            state,
-            &parent,
-            event,
-            SystemClock.now_unix_ms().min(i64::MAX as u64) as i64,
-        );
-    }
-    ExitCode::SUCCESS
 }
 
 /// Send, reply and complete only commit. The space's mailbox worker, a detached
@@ -1167,7 +605,7 @@ mod drain_report_tests {
             draft_held: vec![namedrop::DraftHold {
                 address_id: namedrop::PaneAddressId::new("address-1"),
                 pane_id: "pane-1".to_owned(),
-                agent: namedrop::AgentRuntime::Codex,
+                agent: namedrop::AgentRuntime::Pi,
                 session: None,
             }],
             ..DrainReport::default()
@@ -1213,13 +651,7 @@ fn wake_runtime_mailboxes(runtime: &Runtime<'_>) -> Result<(), String> {
 /// What the caller of `schedule_mailbox_workers` does once the workers start.
 enum AfterScheduling {
     Return,
-    /// Wait for them, without the command gate. Each worker takes the gate for
-    /// its own units, and while one retries, an update or `install --remove`
-    /// needs the gate exclusively, so a hook that kept it while waiting left
-    /// them busy for as long as the worker retried.
-    Wait {
-        gate: Option<fs::File>,
-    },
+    Wait,
 }
 
 fn current_space(runtime: &Runtime<'_>) -> Result<String, String> {
@@ -1251,8 +683,7 @@ fn schedule_mailbox_workers(
             failures.push(format!("{space}: {error}"));
         }
     }
-    if let AfterScheduling::Wait { gate } = after {
-        drop(gate);
+    if matches!(after, AfterScheduling::Wait) {
         for (space, mut worker) in workers {
             if let Err(error) = worker.wait() {
                 failures.push(format!("{space}: {error}"));
@@ -1304,7 +735,7 @@ fn finish(
     result: Result<serde_json::Value, String>,
     format: ResultFormat,
 ) -> ExitCode {
-    finish_for(operation, result, format, namedrop::mux::MuxKind::Herdr)
+    finish_for(operation, result, format, namedrop::mux::MuxKind::Rex)
 }
 
 fn finish_for(
@@ -1316,12 +747,8 @@ fn finish_for(
     match result {
         Ok(data) => {
             // Workspace activation can succeed while a shared integration has
-            // a conflict, and shortcut repair can add some keys while another
-            // is taken. Keep the complete report, but fail the command.
-            let code = u8::from(
-                (operation == "activate" && !activation_complete(&data))
-                    || (operation == "ui.install-shortcuts" && data["status"] == "needs_attention"),
-            );
+            // a conflict. Keep the complete report, but fail the command.
+            let code = u8::from(operation == "activate" && !activation_complete(&data));
             write_result_for(&CommandResult::success(operation, data), code, format, kind)
         }
         Err(error) => write_result_for(
@@ -1351,12 +778,7 @@ fn run_rex_action(
     if options
         .endpoint
         .as_deref()
-        .map(namedrop::mux::Endpoint::parse)
-        .is_none_or(|e| match e.kind {
-            namedrop::mux::MuxKind::Herdr => true,
-            namedrop::mux::MuxKind::Rex => false,
-            namedrop::mux::MuxKind::Hc => true,
-        })
+        .is_none_or(|endpoint| !endpoint.starts_with("rex:"))
     {
         return Err("Namedrop Rex actions need a rex: --endpoint".into());
     }
@@ -1364,61 +786,12 @@ fn run_rex_action(
     with_runtime_options(options, inherited, |runtime| rex_action_in(runtime, action))
 }
 
-fn run_hc_action(
-    name: &str,
-    terminal: Option<&str>,
-    options: &RuntimeOptions,
-    inherited: &dyn Inherited,
-) -> Result<serde_json::Value, String> {
-    let action = namedrop::ui_action::action(name)?;
-    let mut options = options.clone();
-    let mut target_endpoint = None;
-    if let Some(terminal) = terminal {
-        let place = home::hc_action_place(&options.flags(), inherited, terminal)?;
-        target_endpoint = Some(place.endpoint.clone());
-        options.endpoint = options.endpoint.or(Some(place.endpoint.key));
-        options.space = place.space.map(|space| space.as_str().to_owned());
-        options.pane = place.pane.map(|pane| pane.as_str().to_owned());
-    }
-    match home::resolve(&options.flags(), inherited)?.kind() {
-        namedrop::mux::MuxKind::Hc => {}
-        namedrop::mux::MuxKind::Herdr | namedrop::mux::MuxKind::Rex => {
-            return Err("This action requires an hc: endpoint".into());
-        }
-    }
-    with_runtime_options(&options, inherited, |runtime| {
-        if target_endpoint
-            .as_ref()
-            .is_some_and(|expected| expected != runtime.mux.endpoint())
-        {
-            return Err(namedrop::mux::MuxError::Unavailable(
-                "Herdr app core changed while resolving the action target".into(),
-            )
-            .to_string());
-        }
-        namedrop::ui_action::run(runtime, action, naming_ui::launch_in_runtime, rex_activate)
-    })
-}
-
-/// A palette action, run as its command runs, with the helpers that command
-/// starts: activation starts the deferred-command worker, as `activate` does.
+/// A palette action, run as its command runs.
 fn rex_action_in(
     runtime: &Runtime<'_>,
     action: namedrop::rex_ui::Action,
 ) -> Result<serde_json::Value, String> {
     namedrop::ui_action::run(runtime, action, naming_ui::launch_in_runtime, rex_activate)
-}
-
-/// A Rex layer keeps a quick failure open with no way to close it, so a
-/// screen refused before it starts waits for one key, as its own refusals do.
-fn refuse_before_screen(cli: &Cli, inherited: &dyn Inherited, code: u8) -> ExitCode {
-    if matches!(cli.naming_ui(), Some((false, _)))
-        && popup_input::keeps_failed_screen_open(&cli.runtime, inherited)
-        && popup_input::wait_for_key().is_ok()
-    {
-        return ExitCode::SUCCESS;
-    }
-    ExitCode::from(code)
 }
 
 fn activation_complete(data: &serde_json::Value) -> bool {
@@ -1435,9 +808,7 @@ fn activation_complete(data: &serde_json::Value) -> bool {
 fn rex_activate(runtime: &Runtime<'_>) -> Result<serde_json::Value, String> {
     let report =
         execute_lifecycle_operation("activate", serde_json::json!({"confirmed":true}), runtime)?;
-    if report["tour"]["shown"] != true {
-        naming_ui::launch_in_runtime(runtime, namedrop::cli::UiMode::Doctor)?;
-    }
+    naming_ui::launch_in_runtime(runtime, namedrop::cli::UiMode::Doctor)?;
     if !activation_complete(&report) {
         return Err("Namedrop is active, but part of its setup needs attention. Namedrop Doctor lists the repair.".into());
     }
@@ -1450,7 +821,7 @@ mod rex_action_tests {
     use namedrop::mux::{Effect, PopupScreen, fake::FakeMux};
 
     #[test]
-    fn palette_activation_opens_the_tour_or_doctor_once() {
+    fn palette_activation_opens_doctor_once() {
         for agent in [false, true] {
             let root =
                 env::temp_dir().join(format!("nd-u6-activate-{}-{agent}", std::process::id()));
@@ -1461,7 +832,7 @@ mod rex_action_tests {
                 .pane("p1")
                 .tab("window:w");
             let fake = if agent {
-                world.claude().session("agent-1").idle()
+                world.pi().session("agent-1").idle()
             } else {
                 world
             }
@@ -1489,15 +860,7 @@ mod rex_action_tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(
-                popups,
-                [if agent {
-                    PopupScreen::Tour
-                } else {
-                    PopupScreen::Doctor
-                }]
-            );
-            assert!(!root.join("home/.config/herdr/config.toml").exists());
+            assert_eq!(popups, [PopupScreen::Doctor]);
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -1512,8 +875,8 @@ mod rex_action_tests {
                 env::temp_dir().join(format!("nd-u6-actions-{}-{complete}", std::process::id()));
             fs::create_dir_all(root.join("home")).unwrap();
             if !complete {
-                // Codex's package cannot go where a file stands.
-                fs::write(root.join("home/.agents"), "").unwrap();
+                // Agy's package cannot go where a file stands.
+                fs::write(root.join("home/.gemini"), "").unwrap();
             }
             let fake = FakeMux::world()
                 .endpoint("rex:/tmp/u6-no-server.sock")
@@ -1564,18 +927,10 @@ mod rex_action_tests {
 
 fn run_lifecycle(
     operation: &'static str,
-    mut input: serde_json::Value,
+    input: serde_json::Value,
     options: &RuntimeOptions,
     inherited: &dyn Inherited,
 ) -> Result<serde_json::Value, String> {
-    if matches!(
-        operation,
-        "event.pane-lifecycle" | "event.agent-status-changed"
-    ) && input.as_object().is_some_and(serde_json::Map::is_empty)
-        && let Ok(event) = env::var("HERDR_PLUGIN_EVENT_JSON")
-    {
-        input = plugin_event_input(operation, &event)?;
-    }
     run_operation(
         operation,
         input,
@@ -1583,12 +938,6 @@ fn run_lifecycle(
         options,
         inherited,
     )
-}
-
-fn plugin_event_input(operation: &str, serialized: &str) -> Result<serde_json::Value, String> {
-    let hook_event = env::var("HERDR_PLUGIN_EVENT")
-        .map_err(|_| "HERDR_PLUGIN_EVENT is required for an event hook".to_owned())?;
-    namedrop::mux::herdr::plugin_event_data(operation, serialized, &hook_event)
 }
 
 #[derive(Clone, Copy)]
@@ -1610,34 +959,15 @@ fn run_operation(
     options: &RuntimeOptions,
     inherited: &dyn Inherited,
 ) -> Result<serde_json::Value, String> {
-    with_runtime_options(options, inherited, |runtime| {
-        let result = match kind {
-            OperationKind::Reminder => {
-                namedrop::execute_reminder_operation(operation, input, runtime)
-            }
-            OperationKind::Handoff => execute_handoff_operation(operation, input, runtime),
-            OperationKind::Group => execute_group_operation(operation, input, runtime),
-            OperationKind::Context => execute_context_operation(operation, input, runtime),
-            OperationKind::Control => execute_control_operation(operation, input, runtime),
-            OperationKind::Lifecycle => execute_lifecycle_operation(operation, input, runtime),
-            OperationKind::Message => execute_message_operation(operation, input, runtime),
-            OperationKind::Integration => execute_integration_operation(operation, input, runtime),
-        };
-        if matches!(
-            operation,
-            "activate"
-                | "name"
-                | "register"
-                | "reconcile"
-                | "event.pane-lifecycle"
-                | "event.agent-status-changed"
-        ) {
-            let _ = namedrop::deferred_commands::ensure_worker(
-                runtime.state_directory,
-                runtime.session_socket_id,
-            );
-        }
-        result
+    with_runtime_options(options, inherited, |runtime| match kind {
+        OperationKind::Reminder => namedrop::execute_reminder_operation(operation, input, runtime),
+        OperationKind::Handoff => execute_handoff_operation(operation, input, runtime),
+        OperationKind::Group => execute_group_operation(operation, input, runtime),
+        OperationKind::Context => execute_context_operation(operation, input, runtime),
+        OperationKind::Control => execute_control_operation(operation, input, runtime),
+        OperationKind::Lifecycle => execute_lifecycle_operation(operation, input, runtime),
+        OperationKind::Message => execute_message_operation(operation, input, runtime),
+        OperationKind::Integration => execute_integration_operation(operation, input, runtime),
     })
 }
 
@@ -1656,47 +986,20 @@ fn with_runtime_at<T>(
     )
 }
 
-/// The host whose words this process's result is written in: the home its
-/// runtime resolved, or for a command that built no runtime, the home
-/// resolved when it writes its result.
-static WORDING_HOST: std::sync::OnceLock<namedrop::mux::MuxKind> = std::sync::OnceLock::new();
-
-/// The runtime of the multiplexer this process runs in: the Herdr body as it
-/// always ran, or a Rex place from the home.
+/// The runtime of the Rex session this process runs in.
 fn with_runtime_options<T>(
     options: &RuntimeOptions,
     inherited: &dyn Inherited,
     action: impl FnOnce(&Runtime<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let home = home::resolve(&options.flags(), inherited)?;
-    let _ = WORDING_HOST.set(home.kind());
-    let state_directory =
-        locator::state_directory(options.plugin_state.clone(), home.kind(), |name| {
-            inherited.var(name)
-        })
-        .ok_or_else(state_required)?;
-    let place = match home {
-        Home::Herdr => {
-            let location = home
-                .location(inherited)
-                .expect("a Herdr home has a location");
-            return with_herdr_runtime(options, &location, &state_directory, action);
-        }
-        Home::Rex(place) | Home::Hc(place) => place,
-        Home::RexDeferred(_) => {
-            return Err("a deferred Rex place runs no command of its own".to_owned());
-        }
-    };
-    if let Some(marker) = namedrop::retirement(&state_directory)? {
-        return Err(marker.message());
-    }
-    match place.endpoint.kind {
-        namedrop::mux::MuxKind::Rex => {
-            let _ = namedrop::rex_bridge::ensure(&state_directory, &place.endpoint);
-        }
-        namedrop::mux::MuxKind::Hc => {}
-        namedrop::mux::MuxKind::Herdr => {}
-    }
+    let Home::Rex(place) = home::resolve(&options.flags(), inherited)?;
+    let state_directory = locator::state_directory(
+        options.plugin_state.clone(),
+        namedrop::mux::MuxKind::Rex,
+        |name| inherited.var(name),
+    )
+    .ok_or_else(state_required)?;
+    let _ = namedrop::rex_bridge::ensure(&state_directory, &place.endpoint);
     let directories = namedrop::InheritedDirectories::from_environment();
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let mux = namedrop::mux::connect_inherited(
@@ -1707,20 +1010,8 @@ fn with_runtime_options<T>(
         inherited,
     )
     .map_err(|error| error.to_string())?;
-    match place.endpoint.kind {
-        namedrop::mux::MuxKind::Hc => {
-            if state_directory.join("runtime/namedrop").is_file() {
-                let _ = namedrop::hc_bridge::ensure(&state_directory, mux.as_ref());
-            }
-        }
-        namedrop::mux::MuxKind::Herdr | namedrop::mux::MuxKind::Rex => {}
-    }
     let clock = SystemClock;
     let ids = ProcessIds::default();
-    let session_endpoint = match place.endpoint.kind {
-        namedrop::mux::MuxKind::Hc => &mux.endpoint().key,
-        namedrop::mux::MuxKind::Herdr | namedrop::mux::MuxKind::Rex => &place.endpoint.key,
-    };
     action(&LifecycleRuntime {
         state_directory: &state_directory,
         home_directory: directories.home(),
@@ -1728,98 +1019,20 @@ fn with_runtime_options<T>(
         cwd: &cwd,
         workspace_id: place.space.as_ref().map(namedrop::SpaceId::as_str),
         current_pane_id: place.pane.as_ref().map(namedrop::mux::PaneId::as_str),
-        session_socket_id: session_endpoint,
+        session_socket_id: &place.endpoint.key,
         mux: &mux,
         clock: &clock,
         ids: &ids,
     })
 }
 
-/// The state directory of the home this process runs in. A home that cannot
-/// be resolved reads Herdr's order, and the command reports the home's error
-/// when it builds its runtime.
+/// The state directory for this process.
 fn state_directory(options: &RuntimeOptions, inherited: &dyn Inherited) -> Option<PathBuf> {
-    let kind = home::resolve(&options.flags(), inherited)
-        .map_or(namedrop::mux::MuxKind::Herdr, |home| home.kind());
-    locator::state_directory(options.plugin_state.clone(), kind, |name| {
-        inherited.var(name)
-    })
-}
-
-fn with_herdr_runtime<T>(
-    options: &RuntimeOptions,
-    location: &Location,
-    state_directory: &Path,
-    action: impl FnOnce(&Runtime<'_>) -> Result<T, String>,
-) -> Result<T, String> {
-    let directories = namedrop::InheritedDirectories::from_environment();
-    let cwd = env::current_dir().map_err(|error| error.to_string())?;
-    let herdr = namedrop::mux::herdr::connect(
-        connection_endpoint(options.endpoint.clone(), location).as_deref(),
-        Budget::ADAPTER_DEFAULT,
-        Arc::default(),
-    );
-    let mut workspace_id = options.space.clone().or_else(|| {
-        location
-            .space
-            .as_ref()
-            .map(|space| space.as_str().to_owned())
-    });
-    // An explicit --pane is the caller's assertion. An inherited pane ID can
-    // be stale: a daemon keeps the variables of the pane it started in, so it
-    // only counts when this process still runs under that pane's shell.
-    let mut pane_id = match options.pane.clone() {
-        Some(pane) => Some(pane),
-        None => match location
-            .pane
-            .as_ref()
-            .map(|pane| (location.names, pane.as_str()))
-        {
-            Some((name, pane)) => {
-                let sessions: Vec<String> = ["CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"]
-                    .into_iter()
-                    .filter_map(|key| env::var(key).ok())
-                    .filter(|session| !session.is_empty())
-                    .collect();
-                let sessions: Vec<&str> = sessions.iter().map(String::as_str).collect();
-                namedrop::verify_inherited_pane(&herdr, name, pane, &sessions)?;
-                Some(pane.to_owned())
-            }
-            None => None,
-        },
-    };
-    if workspace_id.is_none()
-        && let Some(pane) = pane_id.as_deref()
-    {
-        workspace_id = Some(namedrop::pane_workspace(&herdr, pane)?);
-    }
-    // An agent can run commands without the pane's Herdr variables (a shared
-    // Codex app-server keeps the environment it started with). The agent's
-    // own session ID still arrives, and Herdr knows which pane runs it.
-    if workspace_id.is_none()
-        && let Some((space, pane)) = ["CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"]
-            .into_iter()
-            .find_map(|key| env::var(key).ok().filter(|session| !session.is_empty()))
-            .and_then(|session| namedrop::locate_agent_session_pane(&herdr, &session))
-    {
-        workspace_id = Some(space);
-        pane_id = pane_id.or(Some(pane));
-    }
-    let socket_id = session_socket_id(options.endpoint.clone(), location);
-    let clock = SystemClock;
-    let ids = ProcessIds::default();
-    action(&LifecycleRuntime {
-        state_directory,
-        home_directory: directories.home(),
-        agent_config: directories.agent_config(),
-        cwd: &cwd,
-        workspace_id: workspace_id.as_deref(),
-        current_pane_id: pane_id.as_deref(),
-        session_socket_id: &socket_id,
-        mux: &herdr,
-        clock: &clock,
-        ids: &ids,
-    })
+    locator::state_directory(
+        options.plugin_state.clone(),
+        namedrop::mux::MuxKind::Rex,
+        |name| inherited.var(name),
+    )
 }
 
 /// Runs one hook that reads the host's event payload from stdin and may answer
@@ -1834,44 +1047,18 @@ fn run_context_hook(
     if io::stdin().read_to_string(&mut input).is_err() {
         return ExitCode::SUCCESS;
     }
-    let home::HookHome { kind, location } = home::context_hook(state_directory, &input, inherited);
-    let prompted = prompt_hook::record(
-        state_directory,
-        endpoint_of(location.clone()).as_deref(),
-        &input,
-    );
+    let home::HookHome { location, .. } = home::context_hook(state_directory, &input, inherited);
     namedrop::forget_shown_roster(&input, state_directory);
     namedrop::record_hook_run(
         &input,
         state_directory,
         env::var_os("PLUGIN_ROOT").as_deref().map(Path::new),
     );
-    let mut output = namedrop::execute_codex_app_server_hook(&input, kind).or_else(|| {
-        with_runtime_at(state_directory, inherited, |runtime| {
-            let _ = namedrop::deferred_commands::ensure_worker(
-                runtime.state_directory,
-                runtime.session_socket_id,
-            );
-            Ok(execute(&input, runtime))
-        })
-        .ok()
-        .flatten()
-    });
-    if serde_json::from_str::<serde_json::Value>(&input)
-        .is_ok_and(|input| input["hook_event_name"] == "SessionStart")
-    {
-        output = namedrop::update_check::session_notice(
-            &input,
-            state_directory,
-            SystemClock.now_unix_ms(),
-            output,
-        );
-    }
-    if let (Some(prompted), Some(output)) = (&prompted, &output)
-        && output["decision"] == "block"
-    {
-        prompted.blocked(state_directory);
-    }
+    let output = with_runtime_at(state_directory, inherited, |runtime| {
+        Ok(execute(&input, runtime))
+    })
+    .ok()
+    .flatten();
     if output.as_ref().is_some_and(|output| {
         output["decision"] == "block" && output["reason"] == namedrop::MESSAGE_SENT
     }) && let Err(error) = start_mailbox_wake(state_directory, location.as_ref())
@@ -1884,13 +1071,48 @@ fn run_context_hook(
     ExitCode::SUCCESS
 }
 
+/// Runs one strict protojson camelCase Antigravity CLI hook (`SessionStart`,
+/// `PreInvocation`, or `Stop`). Fail-open to `{}` on unexpected errors so a
+/// hook fault never blocks the user's `agy` turn.
+fn run_agy_hook(
+    event: AgyHookEvent,
+    state_directory: &Path,
+    inherited: &dyn Inherited,
+) -> ExitCode {
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() {
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
+    namedrop::agy_hook::bind_session_from_env(state_directory, &input);
+    let home::HookHome { location, .. } = home::context_hook(state_directory, &input, inherited);
+    if event == AgyHookEvent::Stop {
+        let _ = namedrop::reminder::ensure_clock(state_directory, None, Starter::StopHook);
+    }
+    let output = with_runtime_at(state_directory, inherited, |runtime| {
+        Ok(match event {
+            AgyHookEvent::SessionStart => namedrop::agy_hook::run_session_start(&input, runtime),
+            AgyHookEvent::PreInvocation => namedrop::agy_hook::run_pre_invocation(&input, runtime),
+            AgyHookEvent::Stop => namedrop::agy_hook::run_stop(&input, runtime),
+        })
+    })
+    .unwrap_or_else(|_| serde_json::json!({}));
+    if event == AgyHookEvent::PreInvocation
+        && namedrop::agy_hook::is_mention_terminated(&output)
+        && let Err(error) = start_mailbox_wake(state_directory, location.as_ref())
+    {
+        eprintln!("could not wake Namedrop delivery: {error}");
+    }
+    let _ = serde_json::to_writer(io::stdout().lock(), &output);
+    println!();
+    ExitCode::SUCCESS
+}
+
 /// The wake after a prompt sent a mention. It outlives the hook, so it gets
 /// the hook's endpoint and space through the daemon door rather than proving
-/// a block or pane of its own. Without a space it discovers one from its
-/// directory, and without an endpoint it uses Herdr's default socket, as the
-/// wake the wrapper backgrounded did.
+/// a block or pane of its own.
 fn start_mailbox_wake(state: &Path, location: Option<&Location>) -> Result<(), String> {
-    let executable = namedrop::runtime_executable()?;
+    let executable = PathBuf::from(namedrop::collaboration_executable()?);
     use namedrop::daemon::Scope;
     let endpoint = location.and_then(|location| location.endpoint.as_ref());
     let space = location.and_then(|location| location.space.as_ref());
@@ -1908,27 +1130,8 @@ fn start_mailbox_wake(state: &Path, location: Option<&Location>) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
-/// The socket that scopes this session's state: the caller's, the pane's, or
-/// the one the running Herdr server reports.
-fn session_socket_id(explicit: Option<String>, location: &Location) -> String {
-    explicit
-        .or_else(|| endpoint_of(Some(location.clone())))
-        .or_else(namedrop::mux::herdr::server_socket)
-        .unwrap_or_else(|| "default".to_owned())
-}
-
-/// The socket a Herdr connection names: the caller's, or `NAMEDROP_ENDPOINT`
-/// outside Herdr. Under Herdr each `herdr` command inherits
-/// `HERDR_SOCKET_PATH`, or Herdr's default, as it always has.
-fn connection_endpoint(explicit: Option<String>, location: &Location) -> Option<String> {
-    explicit.or_else(|| match location.names {
-        Name::Neutral => endpoint_of(Some(location.clone())),
-        Name::Herdr => None,
-    })
-}
-
 /// The location of the home `options` and this process name, or `None`
-/// when the home cannot be resolved or is a deferral.
+/// when the home cannot be resolved.
 fn location(options: &RuntimeOptions, inherited: &dyn Inherited) -> Option<Location> {
     home::resolve(&options.flags(), inherited)
         .ok()?
@@ -1940,57 +1143,24 @@ fn endpoint_of(location: Option<Location>) -> Option<String> {
 }
 
 fn state_required() -> String {
-    "--plugin-state, HERDR_PLUGIN_STATE_DIR or NAMEDROP_STATE_DIR is required".to_owned()
+    "--plugin-state or NAMEDROP_STATE_DIR is required".to_owned()
 }
 
 /// The wake the user-prompt-submit wrapper backgrounds once a mention was
 /// sent. Its hook shell has exited by the time it runs, so it is nobody's
-/// pane: it reconciles the whole space and takes no identity from the pane
-/// ID it inherited, which no session ID vouches for under Codex.
-fn run_mailbox_wake_hook(
-    state_directory: &Path,
-    inherited: &dyn Inherited,
-    gate: Option<fs::File>,
-) -> ExitCode {
+/// pane: it reconciles the whole space.
+fn run_mailbox_wake_hook(state_directory: &Path, inherited: &dyn Inherited) -> ExitCode {
     let wake = move || -> Result<(), String> {
-        let home = home::resolve(&home::Flags::default(), inherited)?;
-        match &home {
-            Home::Rex(place) => {
-                let space = place
-                    .space
-                    .as_ref()
-                    .ok_or("a Rex mailbox wake needs the space its starter gave it")?;
-                return schedule_mailbox_workers(
-                    state_directory,
-                    &place.endpoint.key,
-                    space.as_str(),
-                    AfterScheduling::Wait { gate },
-                );
-            }
-            Home::Hc(_) => return Ok(()),
-            Home::Herdr | Home::RexDeferred(_) => {}
-        }
-        let location = home
-            .location(inherited)
-            .ok_or("a deferred Rex place wakes no mailbox")?;
-        let herdr = namedrop::mux::herdr::connect(
-            connection_endpoint(None, &location).as_deref(),
-            Budget::ADAPTER_DEFAULT,
-            Arc::default(),
-        );
-        let socket_id = session_socket_id(None, &location);
-        let space_id = match location.space {
-            Some(space_id) => space_id.as_str().to_owned(),
-            None => {
-                let cwd = env::current_dir().map_err(|error| error.to_string())?;
-                namedrop::discover_worktree(&herdr, &cwd)?.workspace_id
-            }
-        };
+        let Home::Rex(place) = home::resolve(&home::Flags::default(), inherited)?;
+        let space = place
+            .space
+            .as_ref()
+            .ok_or("a Rex mailbox wake needs the space its starter gave it")?;
         schedule_mailbox_workers(
             state_directory,
-            &socket_id,
-            &space_id,
-            AfterScheduling::Wait { gate },
+            &place.endpoint.key,
+            space.as_str(),
+            AfterScheduling::Wait,
         )
     };
     match wake() {
@@ -2002,62 +1172,12 @@ fn run_mailbox_wake_hook(
     }
 }
 
-fn run_agent_status_changed_hook(inherited: &dyn Inherited) -> ExitCode {
-    let input = match env::var("HERDR_PLUGIN_EVENT_JSON")
-        .map_err(|_| "HERDR_PLUGIN_EVENT_JSON is required for an event hook".to_owned())
-        .and_then(|event| plugin_event_input("event.agent-status-changed", &event))
-    {
-        Ok(input) => input,
-        Err(error) => {
-            eprintln!("could not queue Namedrop reconciliation: {error}");
-            return ExitCode::from(65);
-        }
-    };
-    let (state_directory, socket_id, space_id) = match agent_status_reconciliation_scope(inherited)
-    {
-        Ok(scope) => scope,
-        Err(error) => {
-            eprintln!("could not queue Namedrop reconciliation: {error}");
-            return ExitCode::from(65);
-        }
-    };
-    // The hook takes no package lock: its worker's refresh does, and leaves
-    // the packages to the next activation when it may not write them.
-    if let Some(refusal) = namedrop::package_refusal(
-        namedrop::InheritedDirectories::from_environment().home(),
-        &state_directory,
-    ) {
-        eprintln!("{refusal}");
-    }
-    let endpoint = namedrop::mux::Endpoint::parse(&socket_id);
-    let space = namedrop::SpaceId::new(&space_id);
-    if let Err(error) =
-        status_queue::enqueue(&state_directory, &endpoint, &space, &Marker::Herdr(input))
-    {
-        eprintln!("could not queue Namedrop reconciliation: {error}");
-        return ExitCode::from(65);
-    }
-    match status_queue::spawn_worker(&state_directory, &endpoint, &space) {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("could not start Namedrop reconciliation: {error}");
-            ExitCode::from(65)
-        }
-    }
-}
-
-/// The state directory, endpoint, and space a status hook queues its event
-/// for, and its worker serves, from the home of the process.
+/// The state directory, endpoint, and space a status worker serves, from the
+/// home of the process.
 fn agent_status_reconciliation_scope(
     inherited: &dyn Inherited,
 ) -> Result<(PathBuf, String, String), String> {
-    let required = |locator: Locator| {
-        format!(
-            "{} or {} is required",
-            locator.herdr_var(),
-            locator.neutral_var()
-        )
-    };
+    let required = |locator: Locator| format!("{} is required", locator.neutral_var());
     let home = home::resolve(&home::Flags::default(), inherited)?;
     let state_directory = locator::state_directory(None, home.kind(), |name| inherited.var(name))
         .ok_or_else(|| required(Locator::StateDir))?;
@@ -2109,14 +1229,6 @@ fn retryable_queue_scan(error: &io::Error) -> bool {
 }
 
 fn run_agent_status_worker(inherited: &dyn Inherited) -> ExitCode {
-    let initial_gate = match locator::inherited_state_directory()
-        .as_deref()
-        .map(|state| namedrop::runtime_command_guard(state, None))
-        .transpose()
-    {
-        Ok(gate) => gate,
-        Err(_) => return ExitCode::SUCCESS,
-    };
     // The hook that starts the worker runs in a pane's directory, which can be
     // removed while the worker lives; every reconcile reads the current one.
     if let Some(state) = locator::inherited_state_directory()
@@ -2142,7 +1254,6 @@ fn run_agent_status_worker(inherited: &dyn Inherited) -> ExitCode {
     if lock.try_lock().is_err() {
         return ExitCode::SUCCESS;
     }
-    drop(initial_gate);
     run_agent_status_worker_queue(
         &directory,
         lock,
@@ -2168,7 +1279,7 @@ impl ReconciliationWork {
 }
 
 /// Prompt boxes whose drafts hold mail, and when the worker reads them again.
-/// Herdr sends no event when a prompt box changes, so this is how mail goes in
+/// Rex sends no event when a prompt box changes, so this is how mail goes in
 /// soon after the person sends or clears a draft.
 struct DraftRecheck {
     held: Vec<namedrop::DraftHold>,
@@ -2259,21 +1370,11 @@ fn run_agent_status_worker_queue(
     )
 }
 
-/// Runs one unit of a space's status queue. The worker can wait out retries
-/// for days, so it holds the command gate only while it runs a unit, and an
-/// update between units hands the queue to the runtime it selected.
+/// Runs one unit of a space's status queue.
 fn run_unit(
     input: serde_json::Value,
     inherited: &dyn Inherited,
 ) -> Result<serde_json::Value, namedrop::EventError> {
-    let _gate = match locator::inherited_state_directory() {
-        Some(state) => {
-            let gate = namedrop::runtime_command_guard(&state, None).map_err(judged)?;
-            namedrop::runtime_reexec_if_replaced(&state).map_err(judged)?;
-            gate
-        }
-        None => None,
-    };
     let options = RuntimeOptions::default();
     match Marker::parse(input).map_err(judged)? {
         Marker::Wake => with_runtime_options(&options, inherited, |runtime| {
@@ -2290,15 +1391,12 @@ fn run_unit(
             Ok(namedrop::handle_mux_event(runtime, &event))
         })
         .map_err(judged)?,
-        Marker::Herdr(data) => {
-            run_lifecycle("event.agent-status-changed", data, &options, inherited).map_err(judged)
-        }
     }
 }
 
 /// A drain's report for the queue. A space that is gone is definitive: a
-/// wake for a closed Herdr workspace or Rex session ends, so its worker
-/// finishes, rather than wait for the space to come back.
+/// wake for a closed Rex session ends, so its worker finishes, rather than
+/// wait for the space to come back.
 fn drained(
     result: Result<namedrop::DrainReport, namedrop::DrainError>,
 ) -> Result<serde_json::Value, namedrop::EventError> {
@@ -2310,7 +1408,7 @@ fn drained(
 }
 
 /// A failure that only its words describe stays for another try unless they
-/// say retrying cannot help, as Herdr's events have always been judged.
+/// say retrying cannot help.
 fn judged(text: String) -> namedrop::EventError {
     if retryable_agent_status_reconciliation(&text) {
         namedrop::EventError::Retry(text)
@@ -2401,22 +1499,8 @@ fn serve_queue<E: UnitFailure>(
     let mut blocked = std::collections::HashSet::new();
     let mut read_failures = std::collections::HashMap::<PathBuf, usize>::new();
     let mut drafts: Option<DraftRecheck> = None;
-    let retired = || {
-        directory
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|state| {
-                namedrop::retirement(state).map_or(true, |marker| marker.is_some())
-            })
-    };
-    if retired() {
-        return ExitCode::SUCCESS;
-    }
     let _ = prune_rejected_markers(directory);
     loop {
-        if retired() {
-            return ExitCode::SUCCESS;
-        }
         let mut scan_available = |directory: &Path| {
             scan(directory).map(|mut pending| {
                 pending.retain(|marker| !blocked.contains(marker));
@@ -2514,9 +1598,6 @@ fn serve_queue<E: UnitFailure>(
         };
         let event = input.clone();
         let outcome = reconcile(input);
-        if retired() {
-            return ExitCode::SUCCESS;
-        }
         if let ReconciliationWork::Marker(marker) = &work
             && !matches!(&outcome, Err(error) if error.retryable())
         {
@@ -2636,8 +1717,8 @@ fn wait_for_marker_or_deadline(
 mod worker_shutdown_tests {
     use super::*;
 
-    /// A process with no location names, which resolves the Herdr home
-    /// without reading the real environment or any socket.
+    /// A process with no location names, without reading the real environment
+    /// or any socket.
     struct Unclaimed;
 
     impl Inherited for Unclaimed {
@@ -2856,7 +1937,7 @@ mod worker_shutdown_tests {
         namedrop::DraftHold {
             address_id: namedrop::PaneAddressId::new("address-1"),
             pane_id: "pane-1".to_owned(),
-            agent: namedrop::AgentRuntime::ClaudeCode,
+            agent: namedrop::AgentRuntime::Pi,
             session: None,
         }
     }
@@ -3203,7 +2284,7 @@ mod worker_shutdown_tests {
         let queue = QueueFixture::new("keeps-failing");
         let stuck = queue.0.join("pending-0-stuck");
         let later = queue.0.join("pending-1-later");
-        fs::write(&stuck, br#"{"type":"pane_agent_detected","pane_id":"w5F:p1","workspace_id":"w5F","agent":"claude"}"#).unwrap();
+        fs::write(&stuck, br#"{"type":"pane_agent_detected","pane_id":"w5F:p1","workspace_id":"w5F","agent":"pi"}"#).unwrap();
         fs::write(
             &later,
             br#"{"type":"pane_agent_status_changed","pane_id":"w5F:p2","workspace_id":"w5F"}"#,
@@ -3270,7 +2351,7 @@ mod worker_shutdown_tests {
                 |_| {
                     attempts += 1;
                     if attempts <= 6 {
-                        Err("Herdr did not answer".to_owned())
+                        Err("Rex did not answer".to_owned())
                     } else {
                         Ok(serde_json::json!({"drain": namedrop::DrainReport::default()}))
                     }
@@ -3408,24 +2489,27 @@ mod worker_shutdown_tests {
             )
             .unwrap();
             let mut calls = 0;
-            serve_queue(
-                &queue.0,
-                queue.lock(),
-                None,
-                pending_agent_status_reconciliations,
-                |path| fs::read(path),
-                |_| {
-                    calls += 1;
-                    if calls == 1 {
-                        return Err(failure.clone());
-                    }
-                    assert!(
-                        namedrop::status_queue::health(&queue.0).0.is_some(),
-                        "a retried failure is recorded"
-                    );
-                    Ok(serde_json::json!({"handled": true}))
-                },
-                namedrop::status_queue::GIVE_UP_AFTER,
+            assert_eq!(
+                serve_queue(
+                    &queue.0,
+                    queue.lock(),
+                    None,
+                    pending_agent_status_reconciliations,
+                    |path| fs::read(path),
+                    |_| {
+                        calls += 1;
+                        if calls == 1 {
+                            return Err(failure.clone());
+                        }
+                        assert!(
+                            namedrop::status_queue::health(&queue.0).0.is_some(),
+                            "a retried failure is recorded"
+                        );
+                        Ok(serde_json::json!({"handled": true}))
+                    },
+                    namedrop::status_queue::GIVE_UP_AFTER,
+                ),
+                ExitCode::SUCCESS
             );
             assert_eq!(calls, tries, "{failure:?}");
             assert!(!marker.exists());
@@ -3755,7 +2839,7 @@ fn reader_columns(output: &impl std::os::fd::AsRawFd) -> Option<usize> {
 }
 
 fn write_result(result: &CommandResult, exit_code: u8, format: ResultFormat) -> ExitCode {
-    write_result_for(result, exit_code, format, namedrop::mux::MuxKind::Herdr)
+    write_result_for(result, exit_code, format, namedrop::mux::MuxKind::Rex)
 }
 
 fn write_result_for(

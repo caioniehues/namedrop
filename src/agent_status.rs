@@ -1,19 +1,19 @@
-//! A bounded, read-only snapshot of one Herdr Space for the agent status panel.
+//! A bounded, read-only snapshot of one Rex session for the agent status panel.
 //!
-//! Every field here is an observed fact. Herdr reports pane identities and
+//! Every field here is an observed fact. Rex reports pane identities and
 //! statuses, the Namedrop state store reports outstanding requests, and pane
 //! text travels as quoted, redacted evidence. Nothing in this module is written
-//! by a model, and nothing here mutates Herdr or Namedrop state.
+//! by a model, and nothing here mutates Rex or Namedrop state.
 //!
 //! Three properties the caller depends on:
 //!
 //! * **Bound origin.** The snapshot is refused unless the invoking pane's
 //!   physical terminal and Agent Session are the ones the panel was opened for,
 //!   checked before the first read *and* again before returning.
-//! * **Verified panes.** A Herdr pane id is a short reusable handle, so a pane
-//!   read under one identity can belong to another pane by the time it is
-//!   shown. Every pane is re-checked after its excerpt is read, and a pane
-//!   whose space, terminal or session moved is dropped rather than described.
+//! * **Verified panes.** A pane id may be reused, so a pane read under one
+//!   identity can belong to another pane by the time it is shown. Every pane is
+//!   re-checked after its excerpt is read, and a pane whose space, terminal or
+//!   session moved is dropped rather than described.
 //! * **Dependency truth.** `waits` comes from Delivery state, never from pane
 //!   text, and an unreadable store is reported as unavailable evidence rather
 //!   than as an empty list of outstanding requests. Delivery wording keeps the
@@ -32,7 +32,7 @@ use std::{
     time::Duration,
 };
 
-/// Total wall-clock budget one collection may spend, shared by every Herdr read
+/// Total wall-clock budget one collection may spend, shared by every Rex read
 /// and by the state store read. The panel paints before this runs, so the
 /// budget bounds how late facts arrive, not how long the first frame waits.
 const COLLECTION_BUDGET_MS: u64 = 2_000;
@@ -77,13 +77,12 @@ const CANCELLED: &str = "The agent status snapshot was cancelled.";
 const REQUESTS_UNKNOWN: &str =
     "Outstanding requests could not be read, so this snapshot cannot say whether any are waiting:";
 
-/// Collect the origin-bound snapshot the agent status panel renders and the
-/// model worker summarizes.
+/// Collect the origin-bound snapshot the agent status panel renders.
 ///
 /// `expected_terminal` and `expected_session` are the identities captured when
 /// the panel opened: the physical terminal of the invoking pane, and its Agent
 /// Session (`None`, or an empty string, when the pane held none). Both are
-/// checked against live Herdr state before anything is read and again before
+/// checked against live Rex state before anything is read and again before
 /// this returns, so a collection can never be attributed to a replacement
 /// session that appeared while it ran.
 ///
@@ -141,20 +140,21 @@ where
         read_state(runtime, &discovered, origin, &collection, &mut warnings);
     let handoffs_available = handoffs.is_some();
     let waits = handoffs.map_or_else(Vec::new, |reports| {
-        collect_waits(
-            &reports,
-            &addresses,
-            &visible,
-            &mut warnings,
-            runtime.mux.endpoint().kind,
-        )
+        collect_waits(&reports, &addresses, &visible, &mut warnings)
     });
 
     let ordered = wait_first_order(&visible, origin, &waits);
+    let live_ipc = crate::ipc::query_live_sessions(runtime.state_directory);
+    let row_context = PaneRowContext {
+        addresses: &addresses,
+        live_ipc: &live_ipc,
+        home_directory: runtime.home_directory,
+        agent_config: runtime.agent_config,
+    };
     let rows = pane_rows(
         runtime.mux,
         &ordered,
-        &addresses,
+        &row_context,
         &collection,
         &mut warnings,
     );
@@ -345,7 +345,7 @@ where
     };
     // The store read shares the collection budget: lock waits and a long page
     // of reports are interruptible here, instead of running unbounded after
-    // the Herdr reads were carefully bounded.
+    // the Rex reads were carefully bounded.
     let read = StateStore::with_read_only_timeout(
         runtime.state_directory,
         budget,
@@ -441,7 +441,6 @@ fn collect_waits(
     addresses: &[PaneAddressRecord],
     visible: &[&DiscoveredPane],
     warnings: &mut Vec<String>,
-    kind: crate::mux::MuxKind,
 ) -> Vec<Value> {
     let mut waits = Vec::new();
     for report in reports {
@@ -478,7 +477,7 @@ fn collect_waits(
                 "alias": alias,
                 "description": format!("@{alias} · {request}"),
                 "state": recipient["state"],
-                "reason": wait_reason(state, result_status, recipient, kind),
+                "reason": wait_reason(state, result_status, recipient),
             }));
         }
     }
@@ -508,12 +507,7 @@ fn wait_rank(wait: &Value) -> u8 {
 /// recorded receipt, which is not proof it acted on it. Held can follow a
 /// submission whose outcome was never established, so it is described as
 /// uncertain rather than as undelivered.
-fn wait_reason(
-    state: DeliveryState,
-    result_status: Option<&str>,
-    recipient: &Value,
-    kind: crate::mux::MuxKind,
-) -> String {
+fn wait_reason(state: DeliveryState, result_status: Option<&str>, recipient: &Value) -> String {
     match state {
         DeliveryState::Held => {
             "held; whether it reached the recipient was never established, so it needs a decision \
@@ -536,7 +530,7 @@ fn wait_reason(
                 .and_then(Value::as_str);
             match constraint {
                 Some(constraint) => {
-                    format!("not submitted yet: {}", constraint_reason(constraint, kind))
+                    format!("not submitted yet: {}", constraint_reason(constraint))
                 }
                 None => "queued; not submitted to the recipient yet".to_owned(),
             }
@@ -547,7 +541,7 @@ fn wait_reason(
 
 /// The store's outlook vocabulary, in the panel's words. An unrecognized
 /// constraint is shown verbatim rather than dropped.
-fn constraint_reason(constraint: &str, kind: crate::mux::MuxKind) -> String {
+fn constraint_reason(constraint: &str) -> String {
     match constraint {
         "earlier_delivery_pending" => "an earlier delivery to that recipient is still ahead of it",
         "recipient_busy_or_unknown" => "the recipient is not idle",
@@ -558,21 +552,9 @@ fn constraint_reason(constraint: &str, kind: crate::mux::MuxKind) -> String {
         "registration_required" => "the recipient has no active Namedrop registration",
         "integration_repair_required" => "the recipient's Namedrop integration needs repair",
         "terminal_contains_agent" => "that terminal now holds an agent",
-        "space_paused" => kind.text(
-            "this space is paused",
-            "this Rex session is paused",
-            "this Herdr app space is paused",
-        ),
-        "space_inactive" => kind.text(
-            "Namedrop is not active in this space",
-            "Namedrop is not active in this Rex session",
-            "Namedrop is not active in this Herdr app space",
-        ),
-        "reconciliation_required" => kind.text(
-            "this space needs reconciliation",
-            "this Rex session needs reconciliation",
-            "this Herdr app space needs reconciliation",
-        ),
+        "space_paused" => "this Rex session is paused",
+        "space_inactive" => "Namedrop is not active in this Rex session",
+        "reconciliation_required" => "this Rex session needs reconciliation",
         "thread_paused" => "the thread is paused",
         "thread_stopped" => "the thread is stopped",
         other => return other.to_owned(),
@@ -608,6 +590,13 @@ fn wait_first_order<'a>(
     ordered
 }
 
+struct PaneRowContext<'a> {
+    addresses: &'a [PaneAddressRecord],
+    live_ipc: &'a [crate::ipc::LiveSessionInfo],
+    home_directory: Option<&'a std::path::Path>,
+    agent_config: crate::AgentConfigDirectories<'a>,
+}
+
 /// One metadata row per pane, with a bounded terminal excerpt for as many as
 /// the excerpt cap and the remaining budget allow. Each row carries the exact
 /// identity its excerpt was read under, which is what [`verified_rows`] checks
@@ -615,7 +604,7 @@ fn wait_first_order<'a>(
 fn pane_rows<C>(
     mux: &impl MuxRead,
     ordered: &[&DiscoveredPane],
-    addresses: &[PaneAddressRecord],
+    context: &PaneRowContext<'_>,
     reads: &Collection<'_, C>,
     warnings: &mut Vec<String>,
 ) -> Vec<Value>
@@ -655,16 +644,40 @@ where
                 Err(_) => stopped_early = true,
             }
         }
-        rows.push(json!({
+        let ipc_match = context.live_ipc.iter().find(|live| {
+            live.pane_id == pane.pane_id
+                || pane
+                    .agent_session_id()
+                    .is_some_and(|session| live.session_id == session.as_str())
+        });
+        let context_tokens = ipc_match.and_then(|live| live.context_tokens).or_else(|| {
+            let runtime = crate::integration::pane_agent_runtime(pane)?;
+            let session = pane.agent_session_id()?;
+            crate::transcript_usage::context_tokens(
+                runtime,
+                session,
+                pane.cwd.as_deref(),
+                context.home_directory,
+                context.agent_config,
+            )
+        });
+        let mut row = json!({
             "pane_id": pane.pane_id,
             "terminal_id": pane.terminal_id,
             "session_id": pane.agent_session_id().map(|session| session.as_str()),
-            "label": label(pane, addresses),
-            "persona": persona(pane, addresses),
+            "label": label(pane, context.addresses),
+            "persona": persona(pane, context.addresses),
             "host": host(pane),
             "status": pane.agent_status,
             "excerpt": excerpt,
-        }));
+        });
+        if let Some(tokens) = context_tokens {
+            row["context_tokens"] = json!(tokens);
+        }
+        if let Some(model) = ipc_match.and_then(|live| live.model.as_deref()) {
+            row["model"] = json!(model);
+        }
+        rows.push(row);
     }
     if let Some(error) = read_error {
         warnings.push(format!("Some pane output could not be read: {error}"));
@@ -690,7 +703,7 @@ where
 }
 
 /// Keep only the rows whose pane still holds the exact space, terminal and
-/// Agent Session it was read under. A Herdr pane id is reused, so a row that
+/// Agent Session it was read under. A pane id may be reused, so a row that
 /// cannot be matched again describes output that may belong to a different
 /// pane; it is dropped rather than shown.
 fn verified_rows(
@@ -728,14 +741,10 @@ fn panes(count: usize) -> String {
     format!("{count} pane{}", if count == 1 { "" } else { "s" })
 }
 
-/// Codex and Claude Code are the hosts Namedrop drives. Anything else, a shell
+/// pi and Agy are the hosts Namedrop drives. Anything else, a shell
 /// included, has no host and gets facts without a description.
 fn host(pane: &DiscoveredPane) -> Option<&'static str> {
-    match crate::integration::pane_agent_runtime(pane) {
-        Some(AgentRuntime::Codex) => Some("codex"),
-        Some(AgentRuntime::ClaudeCode) => Some("claude"),
-        None => None,
-    }
+    crate::integration::pane_agent_runtime(pane).map(AgentRuntime::as_str)
 }
 
 /// The Namedrop name for a pane when it has one, because that is the identity

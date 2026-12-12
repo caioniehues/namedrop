@@ -106,19 +106,33 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Snapshots are taken only while the caller holds the package write lease.
-/// A released lease permits another installer to take ownership of these files;
-/// rollback restores only unchanged postimages. Settings and their journal stay paired.
+fn install_lock(home: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = home.join(".config/namedrop");
+    fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    let path = directory.join("install.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(file)
+}
+
+/// Snapshots install targets under the per-user install lock so a failed first
+/// install (or repair transaction) rolls back only unchanged postimages.
 pub(crate) struct Transaction {
     targets: Vec<PathBuf>,
     record: PathBuf,
-    settings: PathBuf,
-    home: PathBuf,
     before: Option<Vec<Contents>>,
     after: Option<Vec<Contents>>,
     started: bool,
     repair: bool,
-    permission_targets: Vec<PathBuf>,
 }
 
 impl Transaction {
@@ -137,24 +151,11 @@ impl Transaction {
 
     pub(crate) fn write<T>(
         &mut self,
-        lease: &crate::installed_runtime::PackageLease,
         write: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        lease.require_write()?;
         if !self.started {
             self.started = true;
             if !self.record.exists() || self.repair {
-                // Unsafe permission paths are skipped by the installer with its
-                // existing notice. They must not prevent other packages installing.
-                match super::claude_permissions::target(&self.settings, &self.home) {
-                    Ok(settings) if !settings.is_dir() => {
-                        self.permission_targets.push(settings.clone());
-                        self.targets.push(settings);
-                    }
-                    _ => self
-                        .targets
-                        .retain(|path| *path != self.settings.join("settings.json")),
-                }
                 self.targets.sort();
                 self.targets.dedup();
                 self.before = Some(self.snapshot()?);
@@ -181,14 +182,6 @@ impl Transaction {
             return Ok(());
         };
         let current = self.snapshot()?;
-        let permissions_changed =
-            self.targets
-                .iter()
-                .zip(after)
-                .zip(&current)
-                .any(|((path, after), current)| {
-                    self.permission_targets.contains(path) && current != after
-                });
         let mut failures = Vec::new();
         for (((path, before), after), current) in self
             .targets
@@ -198,7 +191,7 @@ impl Transaction {
             .zip(&current)
             .rev()
         {
-            if current != after || (permissions_changed && self.permission_targets.contains(path)) {
+            if current != after {
                 continue;
             }
             if let Err(error) = before.restore(path) {
@@ -216,66 +209,44 @@ impl Transaction {
 /// Explicit repairs converge on retry; secondary repairs also roll back on failure.
 pub(crate) fn first<T>(
     home: &Path,
-    state: &Path,
+    _state: &Path,
     config: AgentConfigDirectories<'_>,
     record: &Path,
     mut targets: Vec<PathBuf>,
     install: impl FnOnce(&mut Transaction) -> Result<T, String>,
 ) -> Result<T, String> {
-    let _install_lock = crate::installed_runtime::packages::install_lock(home)?;
+    let _install_lock = install_lock(home)?;
     targets.extend(
-        user_package_directories(home)
+        user_package_directories(home, config)
             .into_iter()
             .map(|(_, path)| path),
     );
     targets.extend(command::shell_startup_files(home));
     targets.extend([
         home.join(".local/bin/namedrop"),
-        config.codex(home).join("config.toml"),
-        config.codex(home).join("rules/namedrop.rules"),
-        config.claude(home).join("settings.json"),
         config.install_record(home),
         crate::locator::install_record(home),
-        state.join("runtime/owner"),
-        state.join("codex-sandbox.json"),
-        state.join("claude-permissions.json"),
         record.to_owned(),
     ]);
     let mut transaction = Transaction {
         targets,
         record: record.to_owned(),
-        settings: config.claude(home),
-        home: home.to_owned(),
         before: None,
         after: None,
         started: false,
         repair: std::env::var_os("NAMEDROP_REPAIR_TRANSACTION").is_some_and(|value| value == "1"),
-        permission_targets: vec![
-            config.claude(home).join("settings.json"),
-            state.join("claude-permissions.json"),
-        ],
     };
     let result = install(&mut transaction);
     if let Err(error) = &result
         && transaction.should_rollback()
+        && let Err(rollback) = transaction.rollback()
     {
-        let rollback = (|| {
-            let lease = crate::installed_runtime::packages::install_package_guard(
-                Some(home),
-                state,
-                crate::installed_runtime::Writer::Activation,
-            )?;
-            lease.require_write()?;
-            transaction.rollback()
-        })();
-        if let Err(rollback) = rollback {
-            let context = if transaction.repair {
-                "secondary-repair"
-            } else {
-                "first-install"
-            };
-            return Err(format!("{error}; {context} rollback failed: {rollback}"));
-        }
+        let context = if transaction.repair {
+            "secondary-repair"
+        } else {
+            "first-install"
+        };
+        return Err(format!("{error}; {context} rollback failed: {rollback}"));
     }
     result
 }
@@ -323,7 +294,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&staged).unwrap(), "another writer");
         fs::remove_file(path).unwrap();
         fs::remove_file(staged).unwrap();
-        for name in [".zshrc", "settings.json", "config.toml"] {
+        for name in [".zshrc", "init.lua", "namedrop.lua"] {
             let path = home.join(name);
             fs::write(&path, "original").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -368,7 +339,7 @@ mod tests {
             &record,
             vec![module.clone()],
             |tx| {
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
+                tx.write(|| {
                     fs::write(&record, "attempt registration").unwrap();
                     fs::write(&module, "attempt module").unwrap();
                     Err("secondary repair failed".into())
@@ -404,7 +375,7 @@ mod tests {
             &home.join("membership.json"),
             vec![home.join("module")],
             |tx| {
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
+                tx.write(|| {
                     fs::write(home.join("membership.json"), "identical registration").unwrap();
                     fs::write(home.join("module"), "identical module").unwrap();
                     Ok(())
@@ -427,7 +398,7 @@ mod tests {
             &record,
             vec![home.join("module")],
             |tx| {
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
+                tx.write(|| {
                     fs::write(&record, "identical registration").unwrap();
                     fs::write(home.join("module"), "identical module").unwrap();
                     Ok(())
@@ -481,9 +452,8 @@ mod tests {
                 &home.join("membership.json"),
                 vec![],
                 |tx| {
-                    let lease = crate::installed_runtime::test_package_lease();
-                    tx.write(&lease, || {
-                        crate::locator::write_install_record(&lease, &locator, &home.join("state"))
+                    tx.write(|| {
+                        crate::locator::write_install_record(&locator, &home.join("state"))
                             .unwrap();
                         Err("installation failed".into())
                     })
@@ -507,7 +477,7 @@ mod tests {
             &record,
             vec![package.clone()],
             |tx| {
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
+                tx.write(|| {
                     fs::write(&record, "attempt").unwrap();
                     fs::write(&package, "attempt").unwrap();
                     Ok(())
@@ -536,7 +506,7 @@ mod tests {
             &record,
             vec![],
             |tx| {
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
+                tx.write(|| {
                     fs::write(&record, "attempt").unwrap();
                     Ok(())
                 })?;
@@ -553,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_created_before_write_lease_uses_reinstall_path() {
+    fn registration_created_before_write_uses_reinstall_path() {
         let home = root();
         let record = home.join("membership.json");
         let result: Result<(), String> = first(
@@ -564,7 +534,7 @@ mod tests {
             vec![],
             |tx| {
                 fs::write(&record, "concurrent install").unwrap();
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
+                tx.write(|| {
                     fs::write(&record, "reinstall progress").unwrap();
                     Err("installation failed".into())
                 })
@@ -572,37 +542,6 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&record).unwrap(), "reinstall progress");
-        fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn restores_settings_referent_and_its_journal() {
-        let home = root();
-        let settings = home.join("account-settings.json");
-        let link = home.join(".claude/settings.json");
-        let journal = home.join("state/claude-permissions.json");
-        fs::create_dir_all(link.parent().unwrap()).unwrap();
-        fs::create_dir_all(journal.parent().unwrap()).unwrap();
-        fs::write(&settings, "original settings").unwrap();
-        std::os::unix::fs::symlink(&settings, &link).unwrap();
-        let result: Result<(), String> = first(
-            &home,
-            &home.join("state"),
-            AgentConfigDirectories::default(),
-            &home.join("membership.json"),
-            vec![],
-            |tx| {
-                tx.write(&crate::installed_runtime::test_package_lease(), || {
-                    fs::write(&settings, "added permissions").unwrap();
-                    fs::write(&journal, "ownership").unwrap();
-                    Err("installation failed".into())
-                })
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(fs::read_to_string(&settings).unwrap(), "original settings");
-        assert!(link.is_symlink());
-        assert!(!journal.exists());
         fs::remove_dir_all(home).unwrap();
     }
 }

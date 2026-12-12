@@ -2,23 +2,16 @@ use super::*;
 use std::collections::BTreeMap;
 use std::{fs, process::Command};
 
-#[path = "../tests/support/bash_rules.rs"]
-mod bash_rules;
-use bash_rules::bash_rule_matches;
-
 fn guidance_of(control: &Value) -> Option<String> {
     delivery_command_guidance(control, usize::MAX)
 }
 
 #[test]
-fn claude_delivery_guidance_matches_managed_rules_for_every_automatic_operation() {
+fn delivery_guidance_renders_every_automatic_operation_with_neutral_flags() {
     let root = std::env::temp_dir().join(format!("namedrop-guidance-{}", std::process::id()));
-    let home = root.join("home");
     let executable = root.join("runtime with spaces/namedrop");
     let state = root.join("plugin state");
     fs::create_dir_all(&state).unwrap();
-    crate::install_integration_package(&home, AgentRuntime::ClaudeCode, &executable, &state)
-        .unwrap();
     let catalog = operation_catalog();
     let operations = catalog
         .operations
@@ -30,51 +23,35 @@ fn claude_delivery_guidance_matches_managed_rules_for_every_automatic_operation(
                 .filter(|op| op.automatic_permission),
         )
         .collect::<Vec<_>>();
-    let settings: Value =
-        serde_json::from_slice(&fs::read(home.join(".claude/settings.json")).unwrap()).unwrap();
-    let rules = settings["permissions"]["allow"].as_array().unwrap();
     assert_eq!(operations.len(), 22);
-    let herdr = json!({"HERDR_PLUGIN_STATE_DIR":state,"HERDR_SOCKET_PATH":"socket-a","HERDR_WORKSPACE_ID":"workspace-1","HERDR_PANE_ID":"pane-agent"});
-    let neutral = json!({"NAMEDROP_STATE_DIR":state,"NAMEDROP_ENDPOINT":"socket-a","NAMEDROP_SPACE_ID":"workspace-1","NAMEDROP_PANE_ID":"pane-agent"});
-    for (environment, location) in [
-        (
-            herdr,
-            " --herdr-socket 'socket-a' --herdr-workspace 'workspace-1' --herdr-pane 'pane-agent' ",
-        ),
-        (
-            neutral,
-            " --endpoint 'socket-a' --space 'workspace-1' --pane 'pane-agent' ",
-        ),
-    ] {
-        let tool = json!({
-            "executable":executable,
-            "environment":environment,
-            "input_flag":"--input-json",
-            "operations":operations.iter().map(|op| json!({"token":op.token,"argv":op.argv,"input":{}})).collect::<Vec<_>>()
-        });
-        // A context reference is what gives context.inspect a line.
-        let guidance = guidance_of(&json!({"context_references":[{}], "tool": tool})).unwrap();
-        for operation in &operations {
-            let prefix = format!("{}: ", operation.token);
-            let command = guidance.lines().find_map(|line| line.strip_prefix(&prefix));
-            if ["reminder.set", "handoff.preview"].contains(&operation.token.as_str()) {
-                assert!(
-                    command.is_none(),
-                    "{} was rendered: {guidance}",
-                    operation.token
-                );
-                continue;
-            }
-            let command = command.unwrap();
-            assert!(command.contains(location), "{command}");
+    let environment = json!({
+        "NAMEDROP_STATE_DIR": state,
+        "NAMEDROP_ENDPOINT": "rex:/tmp/r.sock",
+        "NAMEDROP_SPACE_ID": "workspace-1",
+        "NAMEDROP_PANE_ID": "pane-agent",
+    });
+    let location = " --endpoint 'rex:/tmp/r.sock' --space 'workspace-1' --pane 'pane-agent' ";
+    let tool = json!({
+        "executable": executable,
+        "environment": environment,
+        "input_flag": "--input-json",
+        "operations": operations.iter().map(|op| json!({"token":op.token,"argv":op.argv,"input":{}})).collect::<Vec<_>>()
+    });
+    // A context reference is what gives context.inspect a line.
+    let guidance = guidance_of(&json!({"context_references":[{}], "tool": tool})).unwrap();
+    for operation in &operations {
+        let prefix = format!("{}: ", operation.token);
+        let command = guidance.lines().find_map(|line| line.strip_prefix(&prefix));
+        if ["reminder.set", "handoff.preview"].contains(&operation.token.as_str()) {
             assert!(
-                rules
-                    .iter()
-                    .any(|rule| bash_rule_matches(rule.as_str().unwrap(), command)),
-                "{} guidance has no managed permission: {command}",
+                command.is_none(),
+                "{} was rendered: {guidance}",
                 operation.token
             );
+            continue;
         }
+        let command = command.unwrap();
+        assert!(command.contains(location), "{command}");
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -261,9 +238,9 @@ fn the_unrendered_sentence_says_how_to_build_a_line_in_rendered_order() {
         "executable",
         "`--plugin-state`",
         "argv",
-        "`--herdr-socket`",
-        "`--herdr-workspace`",
-        "`--herdr-pane`",
+        "`--endpoint`",
+        "`--space`",
+        "`--pane`",
         "input flag",
         "JSON",
     ]
@@ -320,8 +297,8 @@ fn final_reply_control(tracked: bool) -> Value {
     }
     json!({"attempt_id":"attempt-1","message_id":"message-1","context_references":[],"tool":{
     "executable":"/state/runtime/namedrop","input_flag":"--input-json",
-    "environment":{"HERDR_PLUGIN_STATE_DIR":"/state","HERDR_SOCKET_PATH":"/tmp/herdr.sock",
-                   "HERDR_WORKSPACE_ID":"w1","HERDR_PANE_ID":"w1:p3"},
+    "environment":{"NAMEDROP_STATE_DIR":"/state","NAMEDROP_ENDPOINT":"rex:/tmp/rex.sock",
+                   "NAMEDROP_SPACE_ID":"w1","NAMEDROP_PANE_ID":"w1:p3"},
     "operations":[
         operation("reply", json!(["reply"]), reply),
         operation("complete.no-reply", json!(["complete","--no-reply"]), json!({"attempt_id":"attempt-1"})),
@@ -339,17 +316,17 @@ fn a_final_reply_delivery_says_what_the_stop_does_and_shows_only_the_other_line(
         template: Value::Null,
         tracked: false,
     };
-    let claude = final_reply_guidance(&control, &reply, None).unwrap();
+    let reply_guidance = final_reply_guidance(&control, &reply, None).unwrap();
     assert!(
-        claude.starts_with(
+        reply_guidance.starts_with(
             "Namedrop commands: your final message is your reply to @lead. Namedrop sends it when your turn ends, so run no settle command and write no status line. If your turn ends while you wait on a helper, Namedrop sends nothing, and your final message in the turn that the helper's answer starts is the reply. If it ends while background work you started this turn runs, Namedrop holds your final message, and your final message in the turn that work's notice starts is the reply. Whenever a later turn shows a line to answer this delivery, answer with that line. For no reply, run this line first."
         ),
-        "{claude}"
+        "{reply_guidance}"
     );
-    assert_eq!(rendered_tokens(&claude), ["complete.no-reply"]);
+    assert_eq!(rendered_tokens(&reply_guidance), ["complete.no-reply"]);
     assert!(
-        claude.contains(SANDBOX_SENTENCE) && !claude.contains("work_outcome"),
-        "{claude}"
+        reply_guidance.contains(SANDBOX_SENTENCE) && !reply_guidance.contains("work_outcome"),
+        "{reply_guidance}"
     );
 
     let tracked = final_reply_guidance(
@@ -447,7 +424,7 @@ fn a_final_reply_delivery_says_what_the_stop_does_and_shows_only_the_other_line(
         "{channel}"
     );
     assert_eq!(rendered_tokens(&channel), ["reply"]);
-    for guidance in [&claude, &tracked, &own, &channel] {
+    for guidance in [&reply_guidance, &tracked, &own, &channel] {
         assert!(guidance.starts_with("Namedrop commands: "), "{guidance}");
         assert!(!guidance.contains("operator"), "{guidance}");
     }
@@ -470,8 +447,8 @@ fn nudge_control(assignments: usize) -> Value {
     }
     json!({"tool":{
         "executable":"/state/runtime/namedrop",
-        "environment":{"HERDR_PLUGIN_STATE_DIR":"/state","HERDR_SOCKET_PATH":"/socket",
-                       "HERDR_WORKSPACE_ID":"w1","HERDR_PANE_ID":"w1:p1"},
+        "environment":{"NAMEDROP_STATE_DIR":"/state","NAMEDROP_ENDPOINT":"rex:/socket",
+                       "NAMEDROP_SPACE_ID":"w1","NAMEDROP_PANE_ID":"w1:p1"},
         "input_flag":"--input-json",
         "operations":operations,
     }})
@@ -568,10 +545,10 @@ fn draft_control(
     let tool = IntegrationToolInvocation::new(
         "/state/runtime/namedrop",
         BTreeMap::from([
-            ("HERDR_PLUGIN_STATE_DIR".to_owned(), "/state".to_owned()),
-            ("HERDR_SOCKET_PATH".to_owned(), "/socket".to_owned()),
-            ("HERDR_WORKSPACE_ID".to_owned(), "w1".to_owned()),
-            ("HERDR_PANE_ID".to_owned(), "w1:p1".to_owned()),
+            ("NAMEDROP_STATE_DIR".to_owned(), "/state".to_owned()),
+            ("NAMEDROP_ENDPOINT".to_owned(), "rex:/socket".to_owned()),
+            ("NAMEDROP_SPACE_ID".to_owned(), "w1".to_owned()),
+            ("NAMEDROP_PANE_ID".to_owned(), "w1:p1".to_owned()),
         ]),
     );
     DeliveryControl::new(
@@ -643,22 +620,11 @@ fn an_armed_direct_message_or_channel_rule_never_asks_for_the_bound_reply() {
 }
 
 /// What Namedrop writes for a Rex endpoint uses the neutral names: the
-/// envelope's keys, the registration line and its Codex sentence, every
-/// rendered line, and the unrendered-line sentence. A Herdr endpoint keeps
-/// Herdr's, byte for byte.
+/// envelope's keys, the registration line and prompt, every rendered line,
+/// and the unrendered-line sentence.
 #[test]
 fn a_rex_endpoint_s_envelope_and_lines_use_the_neutral_names() {
     let state = Path::new("/state dir");
-    let herdr = tool_environment(state, "/tmp/h.sock", "w1", "w1:p1");
-    assert_eq!(
-        herdr,
-        BTreeMap::from([
-            ("HERDR_PANE_ID".to_owned(), "w1:p1".to_owned()),
-            ("HERDR_PLUGIN_STATE_DIR".to_owned(), "/state dir".to_owned()),
-            ("HERDR_SOCKET_PATH".to_owned(), "/tmp/h.sock".to_owned()),
-            ("HERDR_WORKSPACE_ID".to_owned(), "w1".to_owned()),
-        ])
-    );
     let rex = tool_environment(state, "rex:/tmp/r.sock", "s1", "b1");
     assert_eq!(
         rex,
@@ -671,75 +637,55 @@ fn a_rex_endpoint_s_envelope_and_lines_use_the_neutral_names() {
     );
 
     let executable = Path::new("/bin/namedrop");
-    let register = |endpoint, space, pane| {
-        registration_command(
+    for (runtime, expected_hint) in [
+        (AgentRuntime::Pi, "Use the pi Namedrop extension"),
+        (AgentRuntime::Agy, "Use the Namedrop MCP tools"),
+    ] {
+        let input = shell_single_quote(
+            &json!({
+                "runtime": runtime,
+                "protocol_version": INTEGRATION_PROTOCOL_VERSION,
+                "nonce": "n1",
+                "capabilities": complete_capability_profile(),
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            registration_command(
+                state,
+                "rex:/tmp/r.sock",
+                "s1",
+                "b1",
+                executable,
+                runtime,
+                "n1",
+            )
+            .unwrap(),
+            format!(
+                "'/bin/namedrop' --plugin-state '/state dir' register --endpoint 'rex:/tmp/r.sock' --space 's1' --pane 'b1' --input-json {input}"
+            )
+        );
+        let prompt = registration_prompt(
             state,
-            endpoint,
-            space,
-            pane,
-            executable,
-            AgentRuntime::Codex,
-            "n1",
-        )
-        .unwrap()
-    };
-    let input = shell_single_quote(
-        &json!({
-            "runtime": AgentRuntime::Codex,
-            "protocol_version": INTEGRATION_PROTOCOL_VERSION,
-            "nonce": "n1",
-            "capabilities": complete_capability_profile(),
-        })
-        .to_string(),
-    );
-    assert_eq!(
-        register("/tmp/h.sock", "w1", "w1:p1"),
-        format!(
-            "'/bin/namedrop' --plugin-state '/state dir' register --herdr-socket '/tmp/h.sock' --herdr-workspace 'w1' --herdr-pane 'w1:p1' --input-json {input}"
-        )
-    );
-    assert_eq!(
-        register("rex:/tmp/r.sock", "s1", "b1"),
-        format!(
-            "'/bin/namedrop' --plugin-state '/state dir' register --endpoint 'rex:/tmp/r.sock' --space 's1' --pane 'b1' --input-json {input}"
-        )
-    );
-    let sentence = |endpoint| {
-        registration_prompt(
-            state,
-            endpoint,
+            "rex:/tmp/r.sock",
             "s1",
             "b1",
             executable,
-            AgentRuntime::Codex,
+            runtime,
             "n1",
         )
-        .unwrap()
-    };
-    assert!(
-        sentence("/tmp/h.sock").contains(" This command writes to HERDR_PLUGIN_STATE_DIR outside")
-    );
-    assert!(
-        sentence("rex:/tmp/r.sock").contains(" This command writes to NAMEDROP_STATE_DIR outside")
-    );
+        .unwrap();
+        assert!(prompt.contains(expected_hint), "{prompt}");
+    }
 
-    let control = |environment: &BTreeMap<String, String>| {
-        json!({"tool":{
-            "executable":"/bin/namedrop","environment":environment,"input_flag":"--input-json",
-            "operations":[
-                {"token":"reply","argv":["reply"],"input":{}},
-                {"token":"reminder.set","argv":["reminder","set"],"input":{}}
-            ]
-        }})
-    };
-    let herdr_guidance = guidance_of(&control(&herdr)).unwrap();
-    assert!(herdr_guidance.contains(
-        "its argv, `--herdr-socket`, `--herdr-workspace`, `--herdr-pane`, then the input flag"
-    ));
-    assert!(herdr_guidance.contains(
-        "reply: '/bin/namedrop' --plugin-state '/state dir' reply --herdr-socket '/tmp/h.sock' --herdr-workspace 'w1' --herdr-pane 'w1:p1' --input-json '{}'"
-    ));
-    let rex_guidance = guidance_of(&control(&rex)).unwrap();
+    let control = json!({"tool":{
+        "executable":"/bin/namedrop","environment":rex,"input_flag":"--input-json",
+        "operations":[
+            {"token":"reply","argv":["reply"],"input":{}},
+            {"token":"reminder.set","argv":["reminder","set"],"input":{}}
+        ]
+    }});
+    let rex_guidance = guidance_of(&control).unwrap();
     assert!(
         rex_guidance.contains("its argv, `--endpoint`, `--space`, `--pane`, then the input flag"),
         "{rex_guidance}"

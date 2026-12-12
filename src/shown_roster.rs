@@ -125,10 +125,9 @@ struct SessionStartInput {
 
 /// Any SessionStart (startup, resume, clear, compaction, fork) gives the host
 /// a context that may no longer hold the roster, so the session's next turn
-/// shows all of it. It needs only the state directory, because under Codex's
-/// shared app-server the hook's runtime usually cannot be built. Without that
-/// runtime no inherited pane id can be trusted, so every pane's memory of the
-/// session is forgotten.
+/// shows all of it. It needs only the state directory; without a pane runtime
+/// no inherited pane id can be trusted, so every pane's memory of the session
+/// is forgotten.
 pub fn forget_shown_roster(input: &str, state: &Path) {
     let Ok(input) = serde_json::from_str::<SessionStartInput>(input) else {
         return;

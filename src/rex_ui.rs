@@ -1,13 +1,11 @@
 //! The Rex module's stable action names and its per-user registration.
 
-use crate::{installed_runtime::PackageLease, mux::Endpoint};
+use crate::mux::Endpoint;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-mod handoff;
 mod install;
 mod sessions;
-pub(crate) use handoff::{handoff, predecessor_warnings};
 pub use install::{confirm_remove, install, install_preview, remove};
 pub use sessions::sessions;
 
@@ -91,12 +89,7 @@ pub(crate) fn registration(home: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-pub(crate) fn refresh(
-    lease: &PackageLease,
-    home: &Path,
-    launcher: &Path,
-    state: &Path,
-) -> Result<(), String> {
+pub fn refresh(home: &Path, executable: &Path, state: &Path) -> Result<(), String> {
     let Some(mut record) = registration(home)? else {
         return Ok(());
     };
@@ -107,7 +100,6 @@ pub(crate) fn refresh(
     else {
         return Ok(());
     };
-    lease.require_write()?;
     if !module.is_absolute() {
         return Err("The registered namedrop.lua path is not absolute".into());
     }
@@ -118,17 +110,17 @@ pub(crate) fn refresh(
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
         _ => {}
     }
-    let text = module_text(launcher, state)?;
-    crate::install::replace_if_changed(lease, &module, &text, Some(0o600))?;
+    let text = module_text(executable, state)?;
+    crate::install::replace_if_changed(&module, &text, Some(0o600))?;
     reinspect_line(&mut record);
-    record["launcher"] = json!(launcher);
+    record["launcher"] = json!(executable);
     record["state"] = json!(state);
     crate::install::replace_if_changed(
-        lease,
         &crate::locator::rex_registration(home),
         &(serde_json::to_string_pretty(&record).map_err(|e| e.to_string())? + "\n"),
         Some(0o600),
-    )
+    )?;
+    Ok(())
 }
 
 /// The state of a line this install inserted, read from the file each time:
@@ -177,9 +169,9 @@ fn inspect_with(
 }
 
 /// Whether the server runs an older text of the registered module, so a
-/// reload is all it needs: About names the registered file, the eleven
-/// actions loaded, and the file now holds the text for the recorded
-/// launcher and state, as after a refresh rewrote it (the U6 review's F7).
+/// reload is all it needs: About names the registered file, all actions
+/// loaded, and the file now holds the text for the recorded launcher and
+/// state, as after a refresh rewrote it.
 fn stale(record: &Value, report: &Value) -> bool {
     let (Some(module), Some(launcher), Some(state)) = (
         record["module"].as_str(),

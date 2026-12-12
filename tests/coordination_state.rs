@@ -87,13 +87,10 @@ impl Fixture {
             .unwrap();
         for name in ["lead", "worker", "reviewer"] {
             let runtime = f.runtime(name);
-            let challenge = issue_registration_challenge(
-                &PaneAddressId::new(name),
-                AgentRuntime::Codex,
-                &runtime,
-            )
-            .unwrap();
-            execute_integration_operation("register",json!({"runtime":"codex","protocol_version":"collab/v1","nonce":challenge.nonce,"capabilities":complete_capability_profile()}),&runtime).unwrap();
+            let challenge =
+                issue_registration_challenge(&PaneAddressId::new(name), AgentRuntime::Pi, &runtime)
+                    .unwrap();
+            execute_integration_operation("register",json!({"runtime":"pi","protocol_version":"collab/v1","nonce":challenge.nonce,"capabilities":complete_capability_profile()}),&runtime).unwrap();
         }
         f
     }
@@ -148,21 +145,6 @@ impl Fixture {
         );
         error
     }
-    fn updater_state(&self) -> Value {
-        let script = "import json,sys;sys.path.insert(0,sys.argv[1]);import update;s=update.durable_state([]);s['other_servers']=[];s['ready']=update.ready(s,[]);print(json.dumps(s))";
-        let output = crate::binary::command("python3")
-            .args(["-B", "-c", script])
-            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts"))
-            .env("HERDR_PLUGIN_STATE_DIR", &self.state)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
-    }
     fn replace_session(&self, name: &'static str, session: &'static str) {
         self.override_session(Some((name, session)));
         StateStore::open(&self.state)
@@ -180,9 +162,9 @@ impl Fixture {
             .unwrap();
         let runtime = self.runtime(name);
         let challenge =
-            issue_registration_challenge(&PaneAddressId::new(name), AgentRuntime::Codex, &runtime)
+            issue_registration_challenge(&PaneAddressId::new(name), AgentRuntime::Pi, &runtime)
                 .unwrap();
-        execute_integration_operation("register",json!({"runtime":"codex","protocol_version":"collab/v1","nonce":challenge.nonce,"capabilities":complete_capability_profile()}),&runtime).unwrap();
+        execute_integration_operation("register",json!({"runtime":"pi","protocol_version":"collab/v1","nonce":challenge.nonce,"capabilities":complete_capability_profile()}),&runtime).unwrap();
     }
     fn handoff(&self, pane: &str, op: &str, input: Value) -> Result<Value, String> {
         execute_handoff_operation(op, input, &self.runtime(pane))
@@ -384,7 +366,6 @@ fn coordination_migration_and_reopen() {
         delivery_states.contains(&"queued".to_owned())
             && delivery_states.contains(&"held".to_owned())
     );
-    assert_eq!(f.updater_state()["ready"], false);
     assert_eq!(
         StateStore::open(&f.state)
             .unwrap()
@@ -447,20 +428,6 @@ fn coordination_migration_and_reopen() {
     );
     drop(StateStore::open(&f.state).unwrap());
     assert_eq!(f.report(id)["assignments"].as_array().unwrap().len(), 2);
-    // The updater must keep the obligation even when the lead session is gone
-    // and all legacy mailboxes are terminal.
-    f.db()
-        .execute_batch("UPDATE mailbox_deliveries SET state='cancelled'")
-        .unwrap();
-    let state = f.updater_state();
-    assert_eq!(state["ready"], false);
-    assert!(
-        state["details"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|detail| detail[4] == "coordination:open")
-    );
 }
 
 #[test]
@@ -870,17 +837,6 @@ fn coordination_work_is_not_delivery() {
                 .contains("already resolved with a different report")
         );
     }
-    // Report text alone is not update work. Its pending delivery is, even when
-    // the updater sees no owner session. A disposition permits a later update.
-    let pending = f.updater_state();
-    assert_eq!(pending["ready"], false);
-    assert!(
-        pending["details"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d[2] == *id && d[4] == "coordination:completed")
-    );
     drain_mailboxes(&f.runtime("lead")).unwrap();
     let report_attempt = DeliveryAttemptId::new(f.attempt(&resolved["report_message_id"], "lead"));
     StateStore::open(&f.state)
@@ -895,17 +851,7 @@ fn coordination_work_is_not_delivery() {
         })
         .unwrap();
     assert_eq!(f.report(id)["report_delivery_settled"], true);
-    assert_eq!(
-        f.updater_state()["ready"],
-        false,
-        "settled without disposition is still pending report work"
-    );
     f.complete(&resolved["report_message_id"], "lead");
-    assert_eq!(
-        f.updater_state()["ready"],
-        true,
-        "a disposed saved report must not permanently block updates"
-    );
     let saved = f.report(id);
     assert_eq!(saved["report_delivery_settled"], true);
     assert_eq!(saved["presentation"], "unknown");
@@ -924,7 +870,6 @@ fn coordination_work_is_not_delivery() {
         assert_eq!(recovered["outcome"], outcome);
         assert_eq!(recovered["report"], report);
         assert_eq!(recovered["presentation"], "unknown");
-        assert_eq!(f.updater_state()["ready"], false);
         // Failed/cancelled report delivery is terminal transport, still with
         // retrievable saved text and unknown presentation.
         f.db()
@@ -940,7 +885,6 @@ fn coordination_work_is_not_delivery() {
                 ],
             )
             .unwrap();
-        assert_eq!(f.updater_state()["ready"], true);
         assert_eq!(f.report(empty_id)["report"], report);
     }
     // complete.no-reply settles transport but cannot complete an assignment.
@@ -1491,74 +1435,11 @@ fn adoption_refusals_change_nothing() {
     let f = Fixture::new();
     f.replace_session("lead", "replacement-lead");
     let error = f.rejects_unchanged(|| adopt(&f, "lead", &json!("missing")));
-    refusals.push(("unknown id", "does not exist in this workspace", error));
+    refusals.push(("unknown id", "does not exist in this Rex session", error));
 
     let wrong = refusals
         .iter()
         .filter(|(_, expected, error)| !error.contains(expected))
         .collect::<Vec<_>>();
     assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-#[test]
-fn adopted_then_resolved_coordination_releases_the_updater() {
-    let f = Fixture::new();
-    let id = f.begin("adopt-gate")["coordination_id"].clone();
-    let request = f.send(&id, "gate-work", "@worker synthetic gated work");
-    let reply = f.reply(&request, "worker", "gate-result", Some("completed"));
-    f.replace_session("lead", "replacement-lead");
-    assert_eq!(f.delivery_state(&reply["message_id"], "lead"), "held");
-    let names = |state: &Value, outcome: &str| {
-        state["details"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d[2] == id && d[4] == outcome)
-    };
-
-    let open = f.updater_state();
-    assert_eq!(open["ready"], false);
-    assert!(names(&open, "coordination:open"), "{open}");
-    f.handoff(
-        "lead",
-        "handoff.adopt",
-        json!({"request_id":"adopt-1","coordination_id":id}),
-    )
-    .unwrap();
-    assert_eq!(f.delivery_state(&reply["message_id"], "lead"), "held");
-    let adopted = f.updater_state();
-    assert_eq!(adopted["ready"], false);
-    assert!(names(&adopted, "coordination:open"), "{adopted}");
-
-    let resolved = f
-        .handoff(
-            "lead",
-            "handoff.resolve",
-            json!({"request_id":"adopted-resolve","coordination_id":id,"outcome":"completed",
-                "report":"Synthetic adopted report.",
-                "reconciled_assignments":[{"assignment_id":request["coordination"][0]["assignment_id"],"revision":1}]}),
-        )
-        .unwrap();
-    let pending = f.updater_state();
-    assert_eq!(pending["ready"], false);
-    assert!(names(&pending, "coordination:completed"), "{pending}");
-    let cancelled = execute_control_operation(
-        "delivery.cancel-held",
-        json!({"attempt_id":f.attempt(&reply["message_id"],"lead"),"confirmed":true}),
-        &f.runtime("lead"),
-    )
-    .unwrap();
-    assert_eq!(cancelled["state"], "cancelled");
-    drain_mailboxes(&f.runtime("lead")).unwrap();
-    f.complete(&resolved["report_message_id"], "lead");
-    let released = f.updater_state();
-    assert_eq!(released["ready"], true, "{released}");
-    assert!(
-        !released["details"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d[2] == id),
-        "{released}"
-    );
 }

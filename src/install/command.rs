@@ -1,5 +1,4 @@
 use super::{conflict, replace_if_changed, shell_single_quote};
-use crate::installed_runtime::PackageLease;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -12,31 +11,26 @@ const OWNER: &str = "#!/bin/sh\n# Managed by Namedrop: shell command.\n";
 const PATH_SETUP: &str = "# Namedrop CLI\ncase \":$PATH:\" in\n  *:\"$HOME/.local/bin\":*) ;;\n  *) export PATH=\"$HOME/.local/bin:$PATH\" ;;\nesac\n";
 
 /// The launcher supplies installation state while preserving the invoking pane's
-/// Herdr context. Runtime permissions continue to use the real executable.
+/// Rex context.
 pub(crate) fn install_shell_command(
-    lease: &PackageLease,
     home: &Path,
-    executable: &Path,
+    launcher: &Path,
     state: &Path,
 ) -> Result<Value, String> {
-    // A runtime an update replaced leaves the command to the selected one.
-    if !lease.writable()? {
-        return Ok(Value::Null);
-    }
-    if !home.is_absolute() || !executable.is_absolute() || !state.is_absolute() {
+    if !home.is_absolute() || !launcher.is_absolute() || !state.is_absolute() {
         return Err(
             "shell command installation requires absolute home, executable and state paths".into(),
         );
     }
     let bin = home.join(".local/bin");
-    let launcher = bin.join("namedrop");
-    let existing = read_target(home, &launcher)?;
+    let target = bin.join("namedrop");
+    let existing = read_target(home, &target)?;
     if existing
         .as_ref()
         .is_some_and(|(text, _)| !text.starts_with(OWNER))
     {
         return Err(conflict(
-            &launcher,
+            &target,
             "already exists and is not owned by Namedrop; move it before activating",
         ));
     }
@@ -57,20 +51,20 @@ pub(crate) fn install_shell_command(
             Ok((path, text, mode))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    fs::create_dir_all(&bin).map_err(|e| conflict(&bin, &e.to_string()))?;
+    fs::create_dir_all(&bin).map_err(|error| conflict(&bin, &error.to_string()))?;
     let script = format!(
         "{OWNER}exec {} --plugin-state {} \"$@\"\n",
-        shell_single_quote(executable.to_str().ok_or("executable path is not UTF-8")?),
+        shell_single_quote(launcher.to_str().ok_or("executable path is not UTF-8")?),
         shell_single_quote(state.to_str().ok_or("state path is not UTF-8")?)
     );
-    replace_if_changed(lease, &launcher, &script, Some(0o755))?;
+    replace_if_changed(&target, &script, Some(0o755))?;
     for (path, text, mode) in &updates {
         fs::create_dir_all(path.parent().expect("startup file has a parent"))
-            .map_err(|e| conflict(path, &e.to_string()))?;
-        replace_if_changed(lease, path, text, Some(*mode))?;
+            .map_err(|error| conflict(path, &error.to_string()))?;
+        replace_if_changed(path, text, Some(*mode))?;
     }
     Ok(json!({
-        "path": launcher,
+        "path": target,
         "shell_startup_files": startup_files,
         "path_configured": !startup_files.is_empty(),
         "current_shell": "export PATH=\"$HOME/.local/bin:$PATH\"",
@@ -90,7 +84,7 @@ pub(crate) fn shell_startup_files(home: &Path) -> Vec<PathBuf> {
     match Path::new(&shell).file_name().and_then(|name| name.to_str()) {
         Some("zsh") => {
             let directory = env::var_os("ZDOTDIR")
-                .filter(|s| !s.is_empty())
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.to_path_buf());
             // A custom startup directory outside HOME needs manual PATH setup.
@@ -132,23 +126,18 @@ fn read_target(home: &Path, target: &Path) -> Result<Option<(String, u32)>, Stri
             Ok(metadata) if path == target && metadata.is_file() => {
                 return fs::read_to_string(&path)
                     .map(|text| Some((text, metadata.permissions().mode() & 0o777)))
-                    .map_err(|e| conflict(&path, &e.to_string()));
+                    .map_err(|error| conflict(&path, &error.to_string()));
             }
             Ok(metadata) if path != target && metadata.is_dir() => {}
             Ok(_) => return Err(conflict(&path, "has an unexpected file type")),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(conflict(&path, &e.to_string())),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(conflict(&path, &error.to_string())),
         }
     }
     Err(conflict(target, "is not a file path"))
 }
 
-pub(super) fn remove_shell_command(
-    lease: &PackageLease,
-    home: &Path,
-    state: &Path,
-) -> Result<(), String> {
-    lease.require_write()?;
+pub(super) fn remove_shell_command(home: &Path, state: &Path) -> Result<bool, String> {
     let path = home.join(".local/bin/namedrop");
     if let Some((text, _)) = read_target(home, &path)?
         && text.starts_with(OWNER)
@@ -157,7 +146,8 @@ pub(super) fn remove_shell_command(
             shell_single_quote(state.to_str().ok_or("state path is not UTF-8")?)
         ))
     {
-        fs::remove_file(path).map_err(|e| e.to_string())?;
+        fs::remove_file(path).map_err(|error| error.to_string())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }

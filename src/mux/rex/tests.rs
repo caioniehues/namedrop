@@ -209,7 +209,6 @@ impl Wire for Script {
 pub(super) struct Local {
     pub reads: Mutex<HashMap<u32, LocalRead>>,
     pub groups: Mutex<HashMap<u32, Vec<u32>>>,
-    pub executables: Mutex<HashMap<u32, PathBuf>>,
     /// A remote block's pids name nothing here, so reading one fails the test.
     pub forbidden: bool,
 }
@@ -233,13 +232,6 @@ impl Local {
 
     pub fn set(&self, pid: u32, read: LocalRead) {
         self.reads.lock().unwrap().insert(pid, read);
-    }
-
-    pub fn runs(&self, pid: u32, executable: &str) {
-        self.executables
-            .lock()
-            .unwrap()
-            .insert(pid, PathBuf::from(executable));
     }
 
     /// The fixture's local facts: a live pid starts at `<pid>000`, a zombie
@@ -294,8 +286,8 @@ impl LocalProcesses for Local {
         None
     }
 
-    fn executable(&self, pid: u32) -> Option<PathBuf> {
-        self.executables.lock().unwrap().get(&pid).cloned()
+    fn executable(&self, _pid: u32) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -312,7 +304,7 @@ pub(super) fn fixture(name: &str) -> Value {
         "zombie-launcher" => include_str!("fixtures/process/zombie-launcher.json"),
         other => panic!("no fixture {other}"),
     };
-    serde_json::from_str(text).unwrap()
+    serde_json::from_str(&text.replace("\"claude-code\"", "\"pi\"")).unwrap()
 }
 
 pub(super) fn status(pid: u32) -> Value {
@@ -417,12 +409,12 @@ pub(super) fn binding(foreground: &str, agent: &str, runtime: &str) -> Binding {
     }
 }
 
-fn claude(session: SessionClaim, state: &str) -> PaneAgent {
+fn pi(session: SessionClaim, state: &str) -> PaneAgent {
     PaneAgent {
         reports_session: matches!(session, SessionClaim::Reported(_)),
         agent: Some(AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::ClaudeCode),
-            label: Some("claude-code".into()),
+            kind: AgentKind::Known(AgentRuntime::Pi),
+            label: Some("pi".into()),
             session,
         }),
         state: Some(AgentState::parse(state)),
@@ -470,10 +462,10 @@ fn observe(
 fn a_record_whose_owner_is_the_live_foreground_bound_to_its_session_reports_it() {
     let fixture = fixture("stale-before");
     let local = Local::from_fixture(&fixture);
-    let bound = binding("75361@75361000", "75361@75361000", "claude-code");
+    let bound = binding("75361@75361000", "75361@75361000", "pi");
     assert_eq!(
         observe(&fixture, Some(&bound), &local, Some(HOST)),
-        claude(reported(), "idle")
+        pi(reported(), "idle")
     );
 }
 
@@ -481,14 +473,14 @@ fn a_record_whose_owner_is_the_live_foreground_bound_to_its_session_reports_it()
 fn an_unbound_agent_or_one_bound_to_another_incarnation_is_unreported() {
     let fixture = fixture("stale-before");
     let local = Local::from_fixture(&fixture);
-    let unreported = claude(
+    let unreported = pi(
         SessionClaim::Unreported {
             incarnation: Incarnation("75361@75361000".into()),
         },
         "idle",
     );
     assert_eq!(observe(&fixture, None, &local, Some(HOST)), unreported);
-    let older = binding("75361@1", "75361@1", "claude-code");
+    let older = binding("75361@1", "75361@1", "pi");
     assert_eq!(
         observe(&fixture, Some(&older), &local, Some(HOST)),
         unreported
@@ -498,11 +490,11 @@ fn an_unbound_agent_or_one_bound_to_another_incarnation_is_unreported() {
 #[test]
 fn a_launcher_speaks_for_its_bound_agent_only_while_the_agent_lives_in_its_group() {
     let before = fixture("wrapper-before");
-    let bound = binding("70962@70962000", "70969@70969000", "claude-code");
+    let bound = binding("70962@70962000", "70969@70969000", "pi");
     let local = Local::from_fixture(&before);
     assert_eq!(
         observe(&before, Some(&bound), &local, Some(HOST)),
-        claude(reported(), "idle"),
+        pi(reported(), "idle"),
         "the agent behind the wrapper lives"
     );
 
@@ -516,7 +508,7 @@ fn a_launcher_speaks_for_its_bound_agent_only_while_the_agent_lives_in_its_group
 
     let zombie = fixture("zombie-launcher");
     let local = Local::from_fixture(&zombie);
-    let behind = binding("71017@71017000", "71031@71031000", "claude-code");
+    let behind = binding("71017@71017000", "71031@71031000", "pi");
     assert_eq!(
         observe(&zombie, Some(&behind), &local, Some(HOST)),
         free(),
@@ -549,19 +541,19 @@ fn a_launcher_speaks_for_its_bound_agent_only_while_the_agent_lives_in_its_group
 fn a_binding_whose_runtime_is_not_the_records_app_is_a_free_terminal() {
     let fixture = fixture("stale-before");
     let local = Local::from_fixture(&fixture);
-    let codex = binding("75361@75361000", "75361@75361000", "codex");
-    assert_eq!(observe(&fixture, Some(&codex), &local, Some(HOST)), free());
+    let agy = binding("75361@75361000", "75361@75361000", "agy");
+    assert_eq!(observe(&fixture, Some(&agy), &local, Some(HOST)), free());
 }
 
 #[test]
 fn an_unreadable_foreground_or_a_remote_block_has_a_kind_and_no_session() {
     let fixture = fixture("stale-before");
-    let bound = binding("75361@75361000", "75361@75361000", "claude-code");
+    let bound = binding("75361@75361000", "75361@75361000", "pi");
     let local = Local::from_fixture(&fixture);
     local.set(75361, LocalRead::Unreadable);
     assert_eq!(
         observe(&fixture, Some(&bound), &local, Some(HOST)),
-        claude(SessionClaim::None, "idle")
+        pi(SessionClaim::None, "idle")
     );
     let remote = Local {
         forbidden: true,
@@ -569,11 +561,11 @@ fn an_unreadable_foreground_or_a_remote_block_has_a_kind_and_no_session() {
     };
     assert_eq!(
         observe(&fixture, Some(&bound), &remote, Some("another-host")),
-        claude(SessionClaim::None, "idle")
+        pi(SessionClaim::None, "idle")
     );
     assert_eq!(
         observe(&fixture, Some(&bound), &remote, None),
-        claude(SessionClaim::None, "idle"),
+        pi(SessionClaim::None, "idle"),
         "a block with no host_id is not known to be here"
     );
 }
@@ -582,7 +574,7 @@ fn an_unreadable_foreground_or_a_remote_block_has_a_kind_and_no_session() {
 fn a_stale_record_or_a_gone_foreground_is_a_free_terminal() {
     let after = fixture("stale-after");
     let local = Local::from_fixture(&after);
-    let bound = binding("75361@75361000", "75361@75361000", "claude-code");
+    let bound = binding("75361@75361000", "75361@75361000", "pi");
     assert_eq!(
         observe(&after, Some(&bound), &local, Some(HOST)),
         free(),
@@ -618,7 +610,7 @@ fn a_bound_agent_with_no_record_yet_reports_its_session_and_no_kind() {
     let mut fixture = fixture("stale-before");
     fixture["program_status"] = json!({"records": []});
     let local = Local::from_fixture(&fixture);
-    let bound = binding("75361@75361000", "75361@75361000", "claude-code");
+    let bound = binding("75361@75361000", "75361@75361000", "pi");
     assert_eq!(
         observe(&fixture, Some(&bound), &local, Some(HOST)),
         PaneAgent {
@@ -802,7 +794,7 @@ fn every_survey_pins_its_requests() {
 fn a_survey_maps_a_block_to_a_pane_and_a_session_to_a_space() {
     let state = State::new();
     let fixture = fixture("stale-before");
-    state.bind(&binding("75361@75361000", "75361@75361000", "claude-code"));
+    state.bind(&binding("75361@75361000", "75361@75361000", "pi"));
     let rex = rex(
         one_block(fixture.clone()),
         &state,
@@ -831,7 +823,7 @@ fn a_survey_maps_a_block_to_a_pane_and_a_session_to_a_space() {
             space: SpaceId::new("session:s"),
             cwd: Some("/private/tmp".into()),
             title: Some("agent".into()),
-            agent: claude(reported(), "idle").agent,
+            agent: pi(reported(), "idle").agent,
             state: Some(AgentState::Idle),
             idle_label: None,
             viewport_rows: None,
@@ -863,7 +855,7 @@ fn a_survey_never_reads_the_processes_of_a_block_on_another_machine() {
         .survey(Scope::PanesOf(&SpaceId::new("session:s")), Depth::Panes)
         .unwrap();
     let pane = &survey.spaces[0].panes[0];
-    assert_eq!(pane.agent, claude(SessionClaim::None, "idle").agent);
+    assert_eq!(pane.agent, pi(SessionClaim::None, "idle").agent);
     assert!(!pane.reports_session);
 }
 
@@ -1347,7 +1339,7 @@ fn a_claimed_block_is_read_on_one_proved_connection() {
                 record: Some(StatusRecord {
                     id: None,
                     state: "idle".into(),
-                    app: Some("claude-code".into()),
+                    app: Some("pi".into()),
                     owner: Some(wire::Owner {
                         pid: 70962,
                         name: "bash".into(),

@@ -1,10 +1,9 @@
-use crate::mux::{self, AgentKind, Budget, Depth, Endpoint, MuxKind, Scope, home::Inherited};
+use crate::mux::{self, AgentKind, Budget, Depth, Endpoint, Scope, home::Inherited};
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// The incoming executable's read-only adapter survey, before publication.
-/// Taking the selected runtime's command gate or re-execing it here would
-/// survey with the old adapter during an upgrade.
+/// Read-only survey of every Rex block's agent and session without activating
+/// or changing state.
 pub fn sessions(
     state: &Path,
     endpoint: Option<&str>,
@@ -19,13 +18,6 @@ pub fn sessions(
                 .display()
         )),
     };
-    if match endpoint.kind {
-        MuxKind::Herdr => true,
-        MuxKind::Rex => false,
-        MuxKind::Hc => true,
-    } {
-        return Err("namedrop rex sessions needs a rex: endpoint".into());
-    }
     let mux = mux::connect(
         state,
         &endpoint,
@@ -59,12 +51,18 @@ fn report(endpoint: &Endpoint, survey: mux::Survey) -> Value {
                 }
                 None => (None, None),
             };
-            json!({"endpoint":endpoint.key,"space":pane.space.as_str(),"block":pane.id.as_str(),
-               "agent":agent,"session":session,"status":pane.state,
-               "reports_session":pane.reports_session})
+            json!({
+                "endpoint": endpoint.key,
+                "space": pane.space.as_str(),
+                "block": pane.id.as_str(),
+                "agent": agent,
+                "session": session,
+                "status": pane.state,
+                "reports_session": pane.reports_session,
+            })
         })
         .collect();
-    json!({"endpoint":endpoint.key,"panes":panes})
+    json!({"endpoint": endpoint.key, "panes": panes})
 }
 
 #[cfg(test)]
@@ -84,7 +82,7 @@ mod tests {
         let mut survey = mux.survey(Scope::All, Depth::Panes).unwrap();
         let agent = &mut survey.spaces[0].panes[1];
         agent.agent = Some(mux::AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::Codex),
+            kind: AgentKind::Known(AgentRuntime::Pi),
             label: None,
             session: mux::SessionClaim::Reported(crate::AgentSessionId::new("session-1")),
         });
@@ -98,8 +96,15 @@ mod tests {
         assert_eq!(value["panes"][0]["session"], Value::Null);
         assert_eq!(
             value["panes"][1],
-            json!({"endpoint":"rex:/tmp/u8.sock", "space":"s1", "block":"agent",
-                   "agent":"codex", "session":"session-1", "status":"working", "reports_session":true})
+            json!({
+                "endpoint": "rex:/tmp/u8.sock",
+                "space": "s1",
+                "block": "agent",
+                "agent": "pi",
+                "session": "session-1",
+                "status": "working",
+                "reports_session": true,
+            })
         );
     }
 }

@@ -12,7 +12,7 @@ use std::{
 const PROTOCOL: &str = "rex.control.v1";
 /// The control API revisions this client accepts.
 const API_MIN_REVISION: u64 = 12;
-const API_REVISION: u64 = 14;
+const API_REVISION: u64 = 41;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_CALL_BYTES: usize = 4 * 1024 * 1024;
@@ -89,6 +89,10 @@ pub(super) trait Control {
     /// A buffered event, or the next to arrive within `within`. A zero wait
     /// still reads what the socket already holds.
     fn next_event(&mut self, within: Duration) -> Result<Option<Event>, Fault>;
+    /// The Rex control API revision negotiated in the `welcome` handshake.
+    fn api_revision(&self) -> u64 {
+        14
+    }
 }
 
 impl<S: Timed> Control for Connection<'_, S> {
@@ -102,6 +106,10 @@ impl<S: Timed> Control for Connection<'_, S> {
     fn next_event(&mut self, within: Duration) -> Result<Option<Event>, Fault> {
         let next = self.try_next_event(within);
         self.settle(next)
+    }
+
+    fn api_revision(&self) -> u64 {
+        self.api_revision
     }
 }
 
@@ -141,6 +149,7 @@ pub(super) struct Connection<'a, S: Timed> {
     timeout_limit: Duration,
     events: VecDeque<Event>,
     next_id: u64,
+    api_revision: u64,
     max_request: usize,
     /// Set by any fault but a Rex error, after which the stream may hold half
     /// a frame in either direction, so no later request or read runs on it.
@@ -166,6 +175,7 @@ impl<'a, S: Timed> Connection<'a, S> {
             timeout_limit,
             events: VecDeque::new(),
             next_id: 0,
+            api_revision: API_MIN_REVISION,
             max_request: usize::MAX,
             broken: false,
         };
@@ -181,9 +191,10 @@ impl<'a, S: Timed> Connection<'a, S> {
             (
                 Some("welcome"),
                 Some(PROTOCOL),
-                Some(API_MIN_REVISION..=API_REVISION),
+                Some(revision @ API_MIN_REVISION..=API_REVISION),
                 Some(limit),
             ) => {
+                connection.api_revision = revision;
                 connection.max_request = usize::try_from(limit).unwrap_or(usize::MAX);
                 Ok(connection)
             }

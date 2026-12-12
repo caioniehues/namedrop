@@ -1,22 +1,15 @@
-use crate::{
-    Clock, LifecycleRuntime, ProcessIds, StateStore, SystemClock, installed_runtime, mux::Budget,
-};
+use crate::{Clock, LifecycleRuntime, ProcessIds, StateStore, SystemClock, mux::Budget};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     fs,
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
-    path::Path,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     thread,
     time::Duration,
 };
 
-fn selected_executable(state: &Path) -> Result<std::path::PathBuf, String> {
-    let launcher = state.join("runtime/current/namedrop");
-    if launcher.is_file() {
-        Ok(launcher)
-    } else {
-        crate::runtime_executable()
-    }
+fn selected_executable() -> Result<PathBuf, String> {
+    crate::collaboration_executable().map(PathBuf::from)
 }
 
 #[derive(Default)]
@@ -140,9 +133,6 @@ pub fn ensure_clock(
     socket: Option<&str>,
     starter: crate::daemon::Starter,
 ) -> Result<(), String> {
-    if crate::installed_runtime::retirement::check(state, false).is_err() {
-        return Ok(());
-    }
     let pending = pending(state, 0, false);
     if pending.as_ref().is_ok_and(|pending| pending.count == 0) || clock_running(state) {
         return Ok(());
@@ -154,9 +144,9 @@ pub fn ensure_clock(
     };
     let socket = socket
         .or(persisted_socket.as_deref())
-        .ok_or("pending reminders have no Herdr socket")?;
+        .ok_or("pending reminders have no Rex endpoint")?;
     crate::daemon::command(
-        &selected_executable(state)?,
+        &selected_executable()?,
         crate::daemon::Scope::Endpoint(&crate::mux::Endpoint::parse(socket)),
         starter,
     )
@@ -174,13 +164,6 @@ pub(super) fn signal_clock(state: &Path, socket: &str) -> Result<(), String> {
 }
 
 pub fn run_clock(state: &Path, socket: &str) -> Result<(), String> {
-    let initial_gate = match crate::runtime_command_guard(state, None) {
-        Ok(gate) => gate,
-        Err(_) => return Ok(()),
-    };
-    if crate::installed_runtime::retirement::check(state, false).is_err() {
-        return Ok(());
-    }
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -194,17 +177,8 @@ pub fn run_clock(state: &Path, socket: &str) -> Result<(), String> {
         return Ok(());
     }
     let mut catch_up = CatchUp::default();
-    drop(initial_gate);
     loop {
-        if crate::installed_runtime::retirement::check(state, false).is_err() {
-            return Ok(());
-        }
-        let wake_gate = match crate::runtime_command_guard(state, None) {
-            Ok(gate) => gate,
-            Err(_) => return Ok(()),
-        };
         let _ = fs::remove_file(state.join("reminder-clock.wake"));
-        drop(wake_gate);
         let plan = match pending(state, SystemClock.now_unix_ms(), catch_up.0.is_none()) {
             Ok(plan) => plan,
             Err(error) if transient(&error) => {
@@ -217,27 +191,13 @@ pub fn run_clock(state: &Path, socket: &str) -> Result<(), String> {
             lock.unlock().map_err(|e| e.to_string())?;
             return ensure_clock(state, Some(socket), crate::daemon::Starter::Caller);
         }
-        let selected = selected_executable(state)?;
-        let changed = !installed_runtime::running_executable_matches(&selected).unwrap_or(false);
-        if !changed {
-            installed_runtime::forget_reexec_attempt();
-        }
-        if changed
-            || !plan.due.is_empty()
+        if !plan.due.is_empty()
             || !plan.catch_up.is_empty()
             || catch_up
                 .0
                 .as_ref()
                 .is_some_and(|namespaces| !namespaces.is_empty())
         {
-            let gate = crate::runtime_command_guard(state, None)?;
-            let selected = selected_executable(state)?;
-            if let Some(mut command) = installed_runtime::reexec_command(&selected, &selected)? {
-                drop(gate);
-                lock.unlock().map_err(|e| e.to_string())?;
-                let error = command.arg("reminder-clock").arg(state).arg(socket).exec();
-                return Err(error.to_string());
-            }
             match cycle_with(
                 state,
                 &SystemClock,
@@ -254,7 +214,6 @@ pub fn run_clock(state: &Path, socket: &str) -> Result<(), String> {
             ) {
                 Ok(_) => {}
                 Err(error) if transient(&error) => {
-                    drop(gate);
                     thread::sleep(Duration::from_millis(250));
                     continue;
                 }
@@ -277,9 +236,6 @@ pub fn run_clock(state: &Path, socket: &str) -> Result<(), String> {
         let wait_ms = wait_ms(&plan, SystemClock.now_unix_ms());
         let mut waited = 0;
         while waited < wait_ms && !state.join("reminder-clock.wake").exists() {
-            if crate::installed_runtime::retirement::check(state, false).is_err() {
-                return Ok(());
-            }
             let step = (wait_ms - waited).min(100);
             thread::sleep(Duration::from_millis(step));
             waited += step;
@@ -295,7 +251,7 @@ pub(crate) fn cycle_with<E, C, I>(
     state: &Path,
     clock: &C,
     ids: &I,
-    mut herdr_for: impl FnMut(&crate::StateNamespace) -> Result<E, crate::mux::MuxError>,
+    mut mux_for: impl FnMut(&crate::StateNamespace) -> Result<E, crate::mux::MuxError>,
     catch_up: &mut CatchUp,
 ) -> Result<bool, String>
 where
@@ -308,20 +264,17 @@ where
     let remaining = catch_up.0.get_or_insert(plan.catch_up);
     let mut drains = remaining.clone();
     for ns in plan.due {
-        let Ok(herdr) = herdr_for(&ns) else {
+        let Ok(mux) = mux_for(&ns) else {
             continue;
         };
-        let live = match crate::lifecycle::discover_reminder_workspace(state, &ns, &herdr) {
+        let live = match crate::lifecycle::discover_drained_space(state, &ns, &mux) {
             Ok(live) => live,
-            Err(error)
-                if crate::lifecycle::herdr_error_code(&error).as_deref()
-                    == Some("workspace_not_found") =>
-            {
+            Err(crate::DrainError::SpaceGone(_)) => {
                 drains.retain(|candidate| candidate != &ns);
                 remaining.retain(|candidate| candidate != &ns);
                 continue;
             }
-            Err(_) => continue,
+            Err(crate::DrainError::Failed(_)) => continue,
         };
         let now = clock.now_unix_ms();
         let enqueued = StateStore::open(state)
@@ -339,10 +292,10 @@ where
         }
     }
     for ns in drains {
-        let result = herdr_for(&ns)
-            .map_err(|error| error.to_string())
-            .and_then(|herdr| {
-                crate::drain_mailboxes(&LifecycleRuntime {
+        let result = mux_for(&ns)
+            .map_err(crate::DrainError::from)
+            .and_then(|mux| {
+                crate::drain_space_mailboxes(&LifecycleRuntime {
                     state_directory: state,
                     home_directory: None,
                     agent_config: crate::AgentConfigDirectories::default(),
@@ -350,16 +303,14 @@ where
                     workspace_id: Some(ns.space_id.as_str()),
                     current_pane_id: None,
                     session_socket_id: &ns.session_socket_id,
-                    mux: &herdr,
+                    mux: &mux,
                     clock,
                     ids,
                 })
             });
         #[cfg(test)]
-        crate::work_counters::drain_result(&result);
-        if result.as_ref().err().is_none_or(|error| {
-            crate::lifecycle::herdr_error_code(error).as_deref() == Some("workspace_not_found")
-        }) {
+        crate::work_counters::drain_result(&result.clone().map_err(String::from));
+        if matches!(result, Ok(_) | Err(crate::DrainError::SpaceGone(_))) {
             remaining.retain(|candidate| candidate != &ns);
         } else if initializing && !remaining.contains(&ns) {
             remaining.push(ns);

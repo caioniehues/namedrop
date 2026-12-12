@@ -624,7 +624,7 @@ fn envoys_never_appear_where_a_workspace_lists_its_own_names() {
 
     let output = fixture.hook("w2", "pane-2-tester", "hello");
     let roster = additional_context(&output);
-    let this_workspace = &roster[..roster.find("Other workspaces:").unwrap()];
+    let this_workspace = &roster[..roster.find("Other Rex sessions:").unwrap()];
     assert!(this_workspace.contains("@tester"), "{roster}");
     assert!(!this_workspace.contains("planner"), "{roster}");
     assert!(!roster.contains("envoy"), "{roster}");
@@ -655,19 +655,14 @@ fn envoys_never_appear_where_a_workspace_lists_its_own_names() {
     let mut store = StateStore::open(&fixture.state).unwrap();
     for workspace in ["w1", "w2"] {
         let namespace = StateNamespace::for_space("socket-a", workspace);
-        let snapshot = namedrop::dashboard::snapshot::build(
-            &store.dashboard_rows(&namespace).unwrap(),
-            None,
-            1,
-        );
-        let lanes: Vec<&str> = snapshot
-            .participants
-            .iter()
-            .map(|lane| lane.address_id.as_str())
-            .collect();
+        let addresses = store
+            .transaction(|tx| tx.list_pane_addresses(&namespace))
+            .unwrap();
         assert!(
-            lanes.iter().all(|lane| !lane.starts_with("envoy:")),
-            "{workspace} dashboard lanes: {lanes:?}"
+            addresses
+                .iter()
+                .all(|address| !address.id.as_str().starts_with("envoy:")),
+            "{workspace} addresses: {addresses:?}"
         );
     }
 }
@@ -2144,21 +2139,35 @@ fn the_installed_wrappers_pass_the_workspace_picker_through_unchanged() {
     executable::write_executable(
         &executable,
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'hook user-prompt-submit') cat '{}' ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1 $2 $3\" in\n  'hook user-prompt-submit '*|'hook agy pre-invocation') cat '{}' ;;\nesac\n",
             output_file.display()
         ),
     );
-    for host in [AgentRuntime::ClaudeCode, AgentRuntime::Codex] {
-        let package = install_integration_package(
+    for host in [AgentRuntime::Pi, AgentRuntime::Agy] {
+        let installed = install_integration_package(
             &fixture.root.join("home"),
             host,
             &executable,
             &fixture.state,
         )
         .unwrap();
-        let output = crate::binary::command(package.join("scripts/user-prompt-submit"))
-            .output()
-            .unwrap();
+        let package = std::path::PathBuf::from(installed["path"].as_str().unwrap());
+        let output = match host {
+            AgentRuntime::Pi => crate::binary::command(package.join("scripts/user-prompt-submit"))
+                .output()
+                .unwrap(),
+            AgentRuntime::Agy => {
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(package.join("hooks.json")).unwrap()).unwrap();
+                let command = manifest["hooks"]["PreInvocation"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap();
+                crate::binary::command("/bin/sh")
+                    .args(["-c", command])
+                    .output()
+                    .unwrap()
+            }
+        };
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
@@ -2207,11 +2216,11 @@ fn the_roster_mentions_other_workspaces_without_reading_herdr_labels() {
         (additional_context(&output).to_owned(), commands)
     };
     let (single, single_commands) = roster(&Fixture::with_activated(1));
-    assert!(!single.contains("Other workspaces"), "{single}");
+    assert!(!single.contains("Other Rex sessions"), "{single}");
     let (several, several_commands) = roster(&Fixture::new());
     assert!(
         several.contains(
-            "Other workspaces: 2 other Herdr workspaces have named agents (@lead, @scout, @tester)."
+            "Other Rex sessions: 2 other Rex sessions have named agents (@lead, @scout, @tester)."
         ),
         "{several}"
     );
@@ -2248,7 +2257,7 @@ fn the_other_workspaces_line_comes_again_only_when_it_changes() {
     assert!(first.contains("- @lead (you)"), "{first}");
     assert!(
         first.contains(
-            "Other workspaces: 2 other Herdr workspaces have named agents (@lead, @scout, @tester)."
+            "Other Rex sessions: 2 other Rex sessions have named agents (@lead, @scout, @tester)."
         ),
         "{first}"
     );
@@ -2263,7 +2272,7 @@ fn the_other_workspaces_line_comes_again_only_when_it_changes() {
     );
     assert!(
         renamed.contains(
-            "Other workspaces: 2 other Herdr workspaces have named agents (@lead, @ranger, @scout, \
+            "Other Rex sessions: 2 other Rex sessions have named agents (@lead, @ranger, @scout, \
              @tester)."
         ),
         "{renamed}"
@@ -2281,7 +2290,7 @@ fn the_other_workspaces_line_comes_again_only_when_it_changes() {
     assert!(refused.starts_with(ROSTER_MARKER), "{refused}");
     assert!(refused.contains("do not retry automatically"), "{refused}");
     assert!(
-        !refused.contains("- @") && !refused.contains("Other workspaces"),
+        !refused.contains("- @") && !refused.contains("Other Rex sessions"),
         "{refused}"
     );
 
@@ -2308,7 +2317,7 @@ fn the_roster_leaves_out_workspaces_with_no_live_agents() {
     let roster = partly.hook("w1", "pane-1-lead", prompt);
     assert!(
         additional_context(&roster).contains(
-            "Other workspaces: 1 other Herdr workspace has named agents (@lead, @scout, @tester)."
+            "Other Rex sessions: 1 other Rex session has named agents (@lead, @scout, @tester)."
         ),
         "{roster:?}"
     );
@@ -2570,7 +2579,7 @@ fn a_terminal_cannot_allow_remote_commands_for_itself_or_from_an_unknown_pane() 
     let error = fixture
         .remote_control("address.allow-remote", "w2", "pane-none", "build")
         .unwrap_err();
-    assert!(error.contains("Herdr pane"), "{error}");
+    assert!(error.contains("Rex pane"), "{error}");
     let error = fixture
         .remote_control("address.allow-remote", "w2", "pane-2-lead", "tester")
         .unwrap_err();
@@ -3070,8 +3079,7 @@ fn a_single_workspace_terminal_issues_the_same_herdr_commands_as_before() {
         "badges pane-1-planner [Awaiting(1), Attention(0)]",
     ];
     let shell = "process pane-1-build";
-    // Before typing into the idle agent, each check reads its prompt box.
-    let prompt_box = "screen pane-1-lead AsDrawn Ansi 60";
+    // Pi bypasses PTY prompt-box screen scraping before typing into an idle pane.
     let expected: Vec<&str> = [
         &discover[..],
         &discover,
@@ -3082,9 +3090,8 @@ fn a_single_workspace_terminal_issues_the_same_herdr_commands_as_before() {
         &discover,
         &[shell],
         &discover,
-        &[prompt_box],
         &discover,
-        &[prompt_box, "prompt pane-1-lead"],
+        &["prompt pane-1-lead"],
         &metadata,
     ]
     .concat();
@@ -3163,104 +3170,6 @@ fn a_result_for_an_author_that_became_a_terminal_is_saved_without_wedging_the_sh
         ),
         ["settled"],
         "the result is kept in the author's workspace and never typed into its shell"
-    );
-}
-
-/// Where a cross-workspace ask was made, an answer the agent holds for its
-/// background work reads as worked on, as it does in the agent's own
-/// workspace, rather than as ended without an answer.
-#[test]
-fn a_held_answer_to_a_cross_workspace_ask_shows_as_worked_on_where_it_was_asked() {
-    use namedrop::final_reply::{FinalText, HostTurn, StopFacts, settle_at_stop};
-    let fixture = Fixture::new();
-    fixture.register_all();
-    let sent = fixture.agent_send(
-        "w1",
-        "pane-1-lead",
-        "build-1",
-        "#ws2 @tester Run the build.",
-    );
-    fixture.drain("w2");
-    let delivered = fixture.herdr.last_envelope("pane-2-tester");
-    fixture.delivered_in_turn("w2", "pane-2-tester", "tester-turn", &delivered);
-    let running = vec!["build".to_owned()];
-    let stop = StopFacts {
-        session: session("pane-2-tester"),
-        turn: HostTurn::from_ids(None, Some("tester-turn")),
-        running_tasks: running.clone(),
-        started_tasks: running,
-        notified_tasks: Vec::new(),
-        paused_tasks: Vec::new(),
-        ended_tasks: Vec::new(),
-        read_turn: true,
-        text: FinalText::bounded("The build is running."),
-    };
-    settle_at_stop(&fixture.state, "socket-a", &stop, 50, &mut |_| {
-        Err("nothing settles while the answer is held".to_owned())
-    });
-    StateStore::open(&fixture.state)
-        .unwrap()
-        .transaction(|transaction| {
-            transaction.transition_delivery_attempt(
-                &StateNamespace::for_space("socket-a", "w2"),
-                &namedrop::DeliveryAttemptId::new(
-                    delivered["control"]["attempt_id"].as_str().unwrap(),
-                ),
-                namedrop::DeliveryState::Settled,
-                &namedrop::MutationAttribution::new(namedrop::ActorKind::Plugin, "test", 60),
-            )
-        })
-        .unwrap();
-
-    let stage = |workspace: &str, message: &Value| {
-        let rows = StateStore::open(&fixture.state)
-            .unwrap()
-            .dashboard_rows(&StateNamespace::for_space("socket-a", workspace))
-            .unwrap();
-        let snapshot = serde_json::to_value(namedrop::dashboard::snapshot::build(
-            &rows,
-            Some("namedrop/dashboard"),
-            1,
-        ))
-        .unwrap();
-        snapshot["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["message_id"] == *message)
-            .unwrap_or_else(|| panic!("{message} is not in {workspace}: {snapshot}"))["legs"][0]
-            ["stage"]
-            .clone()
-    };
-    let held = |stage: Value| (stage["stage"].clone(), stage["answer_held"].clone());
-    assert_eq!(
-        held(stage("w2", &delivered["control"]["message_id"])),
-        (json!("working"), json!(true)),
-        "the agent's own workspace holds the answer"
-    );
-    assert_eq!(
-        held(stage("w1", &sent["message_id"])),
-        (json!("working"), json!(true)),
-        "the asking workspace says the ask ended without an answer"
-    );
-
-    StateStore::open(&fixture.state)
-        .unwrap()
-        .transaction(|transaction| {
-            transaction.observe_agent_session(
-                &StateNamespace::for_space("socket-a", "w2"),
-                "observation-tester-gone",
-                &namedrop::PaneAddressId::new(address_id("w2", "tester")),
-                &namedrop::AgentSessionId::new(""),
-                "empty",
-                &namedrop::MutationAttribution::new(namedrop::ActorKind::Plugin, "test", 70),
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        stage("w1", &sent["message_id"])["stage"],
-        "completed",
-        "the asking workspace still says the agent works on an answer that can't arrive"
     );
 }
 

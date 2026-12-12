@@ -28,7 +28,7 @@ fn status(state: &str) -> Value {
     json!({"type": "session_event", "payload": {"session_id": "session:s", "event": {
         "type": "block_event", "payload": {"block_id": "block:b", "creator_name": TERMINAL,
         "name": "program_status_changed", "payload": {"id": "", "reason": "report",
-        "record": {"state": state, "app": "claude-code", "updated_at": "2026-11-13T00:00:00Z",
+        "record": {"state": state, "app": "pi", "updated_at": "2026-11-13T00:00:00Z",
                    "owner": {"pid": 75361, "name": "Python"}}}}}}})
 }
 
@@ -102,7 +102,7 @@ fn set_up(
 ) -> Gate {
     let state = State::new();
     let fixture = fixture(name);
-    state.bind(&binding(foreground, agent, "claude-code"));
+    state.bind(&binding(foreground, agent, "pi"));
     let local = Arc::new(Local::from_fixture(&fixture));
     let rex = rex_shared(script(fixture, Arc::clone(&local)), &state, local);
     Gate { _state: state, rex }
@@ -118,16 +118,16 @@ fn launched(script: impl FnOnce(Value, Arc<Local>) -> Script) -> Gate {
     set_up("wrapper-before", "70962@70962000", "70969@70969000", script)
 }
 
-fn claude() -> AgentIdentity {
+fn pi() -> AgentIdentity {
     AgentIdentity {
-        kind: AgentKind::Known(AgentRuntime::ClaudeCode),
-        label: Some("claude-code".into()),
+        kind: AgentKind::Known(AgentRuntime::Pi),
+        label: Some("pi".into()),
         session: SessionClaim::Reported(AgentSessionId::new("session-1")),
     }
 }
 
 fn prompt(rex: &RexMux<Script>, text: &str) -> InputOutcome {
-    let expect = claude();
+    let expect = pi();
     rex.send(
         &PaneId::new("block:b"),
         InputKind::Prompt(PromptRequest {
@@ -480,7 +480,7 @@ fn only_a_set_rex_timeout_counts_in_the_confirm_check() {
         };
         let endpoint = Endpoint::parse(&format!("rex:{}", path.display()));
         let rex = RexMux::new(socket, endpoint, &state.0, Arc::new(Local::default()));
-        let expect = claude();
+        let expect = pi();
         rex.send(
             &PaneId::new("block:b"),
             InputKind::Prompt(PromptRequest {
@@ -547,7 +547,7 @@ fn an_agent_with_no_live_local_process_takes_no_prompt() {
     );
     let expect = AgentIdentity {
         session: SessionClaim::None,
-        ..claude()
+        ..pi()
     };
     let outcome = gate.rex.send(
         &PaneId::new("block:b"),
@@ -951,11 +951,9 @@ fn reads_as(mut fixture: Value, state: &str) -> Value {
     fixture
 }
 
-/// Codex 0.169.0 turns `done` into `idle` when its own paste arrives, and
-/// Rex reports that as a root status change. Two of about ten Rex lane runs
-/// on 2026-11-25 held a delivery this way, with no Enter, each to a Codex
-/// that had just finished a turn. A move between two statuses that take a
-/// prompt says nothing about the paste, so the Enter goes, and only
+/// Some agents turn `done` into `idle` when their own paste arrives, and
+/// Rex reports that as a root status change. A move between two statuses that
+/// take a prompt says nothing about the paste, so the Enter goes, and only
 /// `working` after it confirms.
 #[test]
 fn a_move_between_settled_statuses_around_the_paste_still_takes_the_enter() {
@@ -1021,7 +1019,7 @@ fn a_settled_status_queued_before_the_enter_and_read_after_it_neither_confirms_n
     ));
 }
 
-/// Before the paste, a move between settled statuses is Codex taking input:
+/// Before the paste, a move between settled statuses is the agent taking input:
 /// a person's key, which the facts did not see. The prompt waits.
 #[test]
 fn a_settled_status_change_after_the_facts_still_declines_before_any_input() {

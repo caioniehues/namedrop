@@ -96,7 +96,7 @@ fn naming_detects_terminal_preserves_type_on_rename_and_allows_override() {
     );
     host.set_process("p1", Some(shell(Some(42), 42)));
     assert_eq!(name(json!({"alias":"build"}))["pane_type"], "terminal");
-    host.set_agent("p1", Some(AgentKind::Known(AgentRuntime::Codex)));
+    host.set_agent("p1", Some(AgentKind::Known(AgentRuntime::Pi)));
     assert_eq!(
         namedrop::detect_pane_type(&runtime).unwrap(),
         Some(namedrop::PaneType::Agent)

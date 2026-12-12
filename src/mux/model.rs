@@ -10,126 +10,85 @@ string_id!(PaneId);
 string_id!(TabId);
 string_id!(TerminalId);
 
-/// The multiplexer server a port talks to. For Herdr, `key` is the socket a
-/// connection gives each command, byte for byte: the stored
-/// `session_socket_id` for a connection made from one. A connection with no
-/// socket of its own, such as the CLI's without `--herdr-socket`, has an
-/// empty key.
-#[derive(Clone, Debug)]
+/// The multiplexer server a port talks to. For Rex, `key` is `rex:<path>`
+/// where `<path>` is the server's primary Unix socket.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Endpoint {
     pub kind: MuxKind,
     pub key: String,
 }
 
-/// Host dispatch must enumerate every host; equality and membership would hide new hosts.
-#[derive(Clone, Copy, Debug)]
+/// Namedrop targets Rex exclusively.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MuxKind {
-    Herdr,
     Rex,
-    Hc,
-}
-
-impl PartialEq for Endpoint {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind.same_kind(other.kind) && self.key == other.key
-    }
-}
-
-impl Eq for Endpoint {}
-
-impl std::hash::Hash for Endpoint {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&std::mem::discriminant(&self.kind), state);
-        std::hash::Hash::hash(&self.key, state);
-    }
 }
 
 /// What starts a Rex endpoint's key: `rex:` and the absolute path of the
-/// server's primary Unix socket, as the server reports it. No Herdr value
-/// starts so, because Herdr values are absolute paths, `default`, or empty.
+/// server's primary Unix socket, as the server reports it.
 pub const REX_SCHEME: &str = "rex:";
-/// Herdr app endpoint prefix; core IDs need not name a Unix socket.
-pub const HC_SCHEME: &str = "hc:";
 
 impl MuxKind {
     pub(crate) fn same_kind(self, other: Self) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+        self == other
     }
 
-    pub fn text<'a>(self, herdr: &'a str, rex: &'a str, hc: &'a str) -> &'a str {
-        match self {
-            Self::Herdr => herdr,
-            Self::Rex => rex,
-            Self::Hc => hc,
-        }
+    pub fn text<'a>(self, _legacy_herdr: &'a str, rex: &'a str, _legacy_hc: &'a str) -> &'a str {
+        let Self::Rex = self;
+        rex
     }
 
-    /// Translate only complete authored errors, preserving user data and protocol keys.
+    /// Translate legacy space wording to Rex session wording.
     pub fn authored_error(self, error: String) -> String {
-        match self {
-            Self::Herdr => return error,
-            Self::Rex | Self::Hc => {}
-        }
         match error.as_str() {
-            "Namedrop is not activated for this space" => self.text("Namedrop is not activated for this space", "Namedrop is not activated for this Rex session", "Namedrop is not activated for this Herdr app space").to_owned(),
-            "the current pane is not live in this space" => self.text("the current pane is not live in this space", "the current pane is not live in this Rex session", "the current pane is not live in this Herdr app space").to_owned(),
-            "delivery attempt does not exist in this workspace" => self.text("delivery attempt does not exist in this workspace", "delivery attempt does not exist in this Rex session", "delivery attempt does not exist in this Herdr app space").to_owned(),
-            "coordination does not exist in this workspace" => self.text("coordination does not exist in this workspace", "coordination does not exist in this Rex session", "coordination does not exist in this Herdr app space").to_owned(),
-            "coordination requires its original workspace, address, and exact owner session" => self.text("coordination requires its original workspace, address, and exact owner session", "coordination requires its original Rex session, address, and exact owner session", "coordination requires its original Herdr app space, address, and exact owner session").to_owned(),
-            "allow-remote cannot run from a named terminal; run it from another pane in this workspace" => self.text("allow-remote cannot run from a named terminal; run it from another pane in this workspace", "allow-remote cannot run from a named terminal; run it from another pane in this Rex session", "allow-remote cannot run from a named terminal; run it from another pane in this Herdr app space").to_owned(),
+            "Namedrop is not activated for this space" => {
+                "Namedrop is not activated for this Rex session".to_owned()
+            }
+            "the current pane is not live in this space" => {
+                "the current pane is not live in this Rex session".to_owned()
+            }
+            "delivery attempt does not exist in this workspace" => {
+                "delivery attempt does not exist in this Rex session".to_owned()
+            }
+            "coordination does not exist in this workspace" => {
+                "coordination does not exist in this Rex session".to_owned()
+            }
+            "coordination requires its original workspace, address, and exact owner session" => {
+                "coordination requires its original Rex session, address, and exact owner session"
+                    .to_owned()
+            }
+            "allow-remote cannot run from a named terminal; run it from another pane in this workspace" => {
+                "allow-remote cannot run from a named terminal; run it from another pane in this Rex session"
+                    .to_owned()
+            }
             _ => error,
         }
     }
 
     pub fn title(self) -> &'static str {
-        self.text("Herdr", "Rex", "Herdr app")
+        "Rex"
     }
 
-    /// The multiplexer's name, as Namedrop records it for the changes its
-    /// events make.
     pub fn word(self) -> &'static str {
-        match self {
-            Self::Herdr => "herdr",
-            Self::Rex => "rex",
-            Self::Hc => "hc",
-        }
+        "rex"
     }
 }
 
 impl Endpoint {
-    /// The one reader of an endpoint value: a `session_socket_id`, an
-    /// envelope's `NAMEDROP_ENDPOINT` or `HERDR_SOCKET_PATH`, or the
-    /// `--endpoint` field, which `--herdr-socket` also fills. The name that
-    /// carried the value never decides its kind.
     pub fn parse(value: &str) -> Self {
-        let kind = if value.starts_with(REX_SCHEME) {
-            MuxKind::Rex
-        } else if value.starts_with(HC_SCHEME) {
-            MuxKind::Hc
-        } else {
-            MuxKind::Herdr
-        };
         Self {
-            kind,
+            kind: MuxKind::Rex,
             key: value.to_owned(),
         }
     }
 
-    /// The socket a liveness probe connects to: a Herdr key as it is, or an
-    /// absolute path after `rex:` or `hc:`. Non-path IDs have no socket.
     pub fn unix_socket(&self) -> Option<&Path> {
-        match self.kind {
-            MuxKind::Herdr => Some(Path::new(&self.key)),
-            MuxKind::Hc => self
-                .key
-                .strip_prefix(HC_SCHEME)
-                .map(Path::new)
-                .filter(|path| path.is_absolute()),
-            MuxKind::Rex => self
-                .key
-                .strip_prefix(REX_SCHEME)
-                .map(Path::new)
-                .filter(|path| path.is_absolute()),
+        if let Some(path) = self.key.strip_prefix(REX_SCHEME) {
+            let path = Path::new(path);
+            path.is_absolute().then_some(path)
+        } else {
+            let path = Path::new(&self.key);
+            path.is_absolute().then_some(path)
         }
     }
 }
@@ -422,116 +381,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endpoint_identity_compares_every_host_and_its_key() {
-        let kinds = [MuxKind::Herdr, MuxKind::Rex, MuxKind::Hc];
-        for (left_index, left) in kinds.iter().enumerate() {
-            for (right_index, right) in kinds.iter().enumerate() {
-                let endpoint = |kind, key: &str| Endpoint {
-                    kind,
-                    key: key.into(),
-                };
-                assert_eq!(
-                    endpoint(*left, "same") == endpoint(*right, "same"),
-                    left_index == right_index
-                );
-                assert_ne!(endpoint(*left, "first"), endpoint(*right, "second"));
-            }
-        }
-    }
-
-    #[test]
-    fn agent_state_reads_the_multiplexer_status_and_prints_it_back() {
-        for (status, state) in [
-            ("idle", AgentState::Idle),
-            ("working", AgentState::Working),
-            ("done", AgentState::Done),
-            ("blocked", AgentState::Blocked),
-            ("busy", AgentState::Unknown("busy".into())),
-            ("Idle", AgentState::Unknown("Idle".into())),
-            ("", AgentState::Unknown(String::new())),
-        ] {
-            let parsed = AgentState::parse(status);
-            assert_eq!(parsed, state, "{status:?}");
-            assert_eq!(parsed.as_str(), status);
-        }
-    }
-
-    #[test]
-    fn only_a_reported_session_resolves() {
-        let session = AgentSessionId::new("session-1");
-        assert_eq!(
-            resolve_session(&SessionClaim::Reported(session.clone())),
-            Some(&session)
-        );
-        let unreported = SessionClaim::Unreported {
-            incarnation: Incarnation("pid-1".into()),
-        };
-        assert_eq!(resolve_session(&unreported), None);
-        assert_eq!(resolve_session(&SessionClaim::None), None);
-    }
-
-    #[test]
-    fn agent_state_serializes_as_the_multiplexer_word() {
-        assert_eq!(
-            serde_json::to_value([AgentState::Done, AgentState::Unknown("unknown".into())])
-                .unwrap(),
-            serde_json::json!(["done", "unknown"])
-        );
-    }
-
-    #[test]
-    fn only_idle_and_done_accept_a_prompt() {
-        let accepting: Vec<_> = ["idle", "working", "done", "blocked", "ready"]
-            .into_iter()
-            .filter(|status| AgentState::parse(status).accepts_prompt())
-            .collect();
-        assert_eq!(accepting, ["idle", "done"]);
-    }
-
-    #[test]
-    fn endpoint_identity_includes_host_and_key() {
-        use std::collections::HashSet;
-
-        let endpoints: HashSet<_> = [MuxKind::Herdr, MuxKind::Rex, MuxKind::Hc]
-            .into_iter()
-            .flat_map(|kind| {
-                ["same", "other"].map(|key| Endpoint {
-                    kind,
-                    key: key.into(),
-                })
-            })
-            .collect();
-        assert_eq!(endpoints.len(), 6);
-        for endpoint in &endpoints {
-            assert!(endpoints.contains(&endpoint.clone()));
-        }
-    }
-
-    #[test]
-    fn endpoint_prefixes_select_the_host_and_preserve_herdr_keys() {
-        for (value, kind, socket) in [
-            ("", MuxKind::Herdr, Some("")),
-            ("default", MuxKind::Herdr, Some("default")),
-            ("/tmp/h.sock", MuxKind::Herdr, Some("/tmp/h.sock")),
-            ("/tmp/rex:h.sock", MuxKind::Herdr, Some("/tmp/rex:h.sock")),
-            ("rex:/tmp/r.sock", MuxKind::Rex, Some("/tmp/r.sock")),
-            ("rex:tmp/r.sock", MuxKind::Rex, None),
-            ("rex:", MuxKind::Rex, None),
-            ("hc:/tmp/core.sock", MuxKind::Hc, Some("/tmp/core.sock")),
-            ("hc:core-id", MuxKind::Hc, None),
-            ("hc:", MuxKind::Hc, None),
-            (
-                "/tmp/hc:herdr.sock",
-                MuxKind::Herdr,
-                Some("/tmp/hc:herdr.sock"),
-            ),
+    fn endpoint_prefixes_resolve_rex_sockets() {
+        for (value, socket) in [
+            ("rex:/tmp/r.sock", Some("/tmp/r.sock")),
+            ("/tmp/r.sock", Some("/tmp/r.sock")),
+            ("rex:tmp/r.sock", None),
+            ("rex:", None),
+            ("", None),
+            ("default", None),
         ] {
             let endpoint = Endpoint::parse(value);
             assert_eq!(
                 endpoint,
                 Endpoint {
-                    kind,
-                    key: value.to_owned()
+                    kind: MuxKind::Rex,
+                    key: value.to_owned(),
                 }
             );
             assert_eq!(endpoint.unix_socket(), socket.map(Path::new), "{value:?}");

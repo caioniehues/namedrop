@@ -7,44 +7,28 @@ fn a_claim_s_location_comes_from_one_key_set() {
     let location = |environment: Value| Location::from_envelope(environment.as_object().unwrap());
     let expected = Location {
         state: "/state".to_owned(),
-        socket: "/run/h.sock".to_owned(),
+        socket: "rex:/run/rex.sock".to_owned(),
         workspace: "w1".to_owned(),
         pane: "w1:p3".to_owned(),
     };
     assert_eq!(
         location(
-            json!({"HERDR_PLUGIN_STATE_DIR":"/state","HERDR_SOCKET_PATH":"/run/h.sock",
-                        "HERDR_WORKSPACE_ID":"w1","HERDR_PANE_ID":"w1:p3"})
-        ),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        location(
-            json!({"NAMEDROP_STATE_DIR":"/state","NAMEDROP_ENDPOINT":"/run/h.sock",
+            json!({"NAMEDROP_STATE_DIR":"/state","NAMEDROP_ENDPOINT":"rex:/run/rex.sock",
                         "NAMEDROP_SPACE_ID":"w1","NAMEDROP_PANE_ID":"w1:p3"})
-        ),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        location(
-            json!({"HERDR_PLUGIN_STATE_DIR":"/state","NAMEDROP_STATE_DIR":"/other",
-                        "HERDR_SOCKET_PATH":"/run/h.sock","NAMEDROP_ENDPOINT":"/other.sock",
-                        "HERDR_WORKSPACE_ID":"w1","NAMEDROP_SPACE_ID":"w2",
-                        "HERDR_PANE_ID":"w1:p3","NAMEDROP_PANE_ID":"w2:p9"})
         ),
         Some(expected)
     );
     assert_eq!(
         location(
-            json!({"HERDR_PLUGIN_STATE_DIR":"/state","HERDR_WORKSPACE_ID":"w1",
-                        "NAMEDROP_ENDPOINT":"/run/h.sock","NAMEDROP_PANE_ID":"w1:p3"})
+            json!({"NAMEDROP_STATE_DIR":"/state","NAMEDROP_ENDPOINT":"rex:/run/rex.sock",
+                        "NAMEDROP_SPACE_ID":"w1"})
         ),
         None
     );
     assert_eq!(
         location(
             json!({"HERDR_PLUGIN_STATE_DIR":"/state","HERDR_SOCKET_PATH":"/run/h.sock",
-                        "HERDR_WORKSPACE_ID":"w1"})
+                        "HERDR_WORKSPACE_ID":"w1","HERDR_PANE_ID":"w1:p3"})
         ),
         None
     );
@@ -240,25 +224,6 @@ fn claim(plan: Armed, state: ClaimState) -> Claim {
         helpers: Vec::new(),
         answered_turn: None,
     }
-}
-
-/// Leaves `session`'s answer to `attempt` held, as its Stop does when its
-/// background work still runs, judging nothing.
-pub(crate) fn hold_answer(
-    state: &Path,
-    namespace: &crate::StateNamespace,
-    session: &str,
-    attempt: &str,
-) {
-    let directory = session_directory(state, &namespace.session_socket_id, session);
-    let mut claims = Claims::lock(directory, STOP_LOCK_WAIT).unwrap();
-    claims.claims.push(Claim {
-        attempt_id: crate::DeliveryAttemptId::new(attempt),
-        namespace: namespace.clone(),
-        awaits: vec!["task".to_owned()],
-        ..claim(reply_plan(), ClaimState::Left(LeaveReason::Held))
-    });
-    claims.save(1);
 }
 
 fn stop(prompt: &str, text: &str) -> StopFacts {

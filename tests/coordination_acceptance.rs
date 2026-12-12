@@ -118,9 +118,9 @@ impl Fixture {
     }
     fn register(&self, pane: &str, profile: &[String]) {
         let r = self.runtime(pane);
-        let c = issue_registration_challenge(&PaneAddressId::new(pane), AgentRuntime::Codex, &r)
-            .unwrap();
-        execute_integration_operation("register",json!({"runtime":"codex","protocol_version":"collab/v1","nonce":c.nonce,"capabilities":profile}),&r).unwrap();
+        let c =
+            issue_registration_challenge(&PaneAddressId::new(pane), AgentRuntime::Pi, &r).unwrap();
+        execute_integration_operation("register",json!({"runtime":"pi","protocol_version":"collab/v1","nonce":c.nonce,"capabilities":profile}),&r).unwrap();
     }
     fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.state.join("namedrop.sqlite3")).unwrap()

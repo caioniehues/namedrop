@@ -283,15 +283,14 @@ pub fn execute_reminder_operation<M: crate::mux::Mux, C: crate::Clock, I: crate:
     input: Value,
     runtime: &crate::LifecycleRuntime<'_, M, C, I>,
 ) -> Result<Value, String> {
-    execute_with_caller(operation, input, runtime, None)
+    execute_reminder_operation_inner(operation, input, runtime)
         .map_err(|error| runtime.mux.endpoint().kind.authored_error(error))
 }
 
-pub(crate) fn execute_with_caller<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGenerator>(
+fn execute_reminder_operation_inner<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGenerator>(
     operation: &str,
     input: Value,
     runtime: &crate::LifecycleRuntime<'_, M, C, I>,
-    caller: Option<&crate::deferred_commands::Caller>,
 ) -> Result<Value, String> {
     let discovered = match runtime.workspace_id {
         Some(w) => crate::discover_worktree_for_workspace(runtime.mux, w)?,
@@ -305,9 +304,6 @@ pub(crate) fn execute_with_caller<M: crate::mux::Mux, C: crate::Clock, I: crate:
     let mut store = crate::StateStore::open(runtime.state_directory).map_err(|e| e.to_string())?;
     let mut result = store
         .transaction(|tx| {
-            if let Some(caller) = caller {
-                caller.check(tx, &ns)?;
-            }
             let owner = crate::context::registered_current_address(tx, &ns, pane, &discovered)?;
             let owner = ReminderOwner {
                 address: owner.address_id,

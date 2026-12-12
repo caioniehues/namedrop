@@ -52,17 +52,17 @@ fn world(endpoint: &str) -> FakeMux {
         .space(SPACE)
         .checkout("/repo")
         .pane("pane-a")
-        .claude()
+        .pi()
         .session("session-a")
         .working()
         .pane("pane-b")
-        .codex()
+        .agy()
         .session("session-b")
         .working()
         .space(OTHER)
         .checkout("/other")
         .pane("pane-c")
-        .claude()
+        .pi()
         .session("session-c")
         .working()
         .build()
@@ -406,51 +406,45 @@ fn a_gone_space_is_definitive_and_a_timeout_retries() {
 
 #[test]
 fn an_event_s_changes_are_recorded_as_its_endpoint_s_multiplexer() {
-    for (endpoint, actor) in [(REX, "rex"), ("/tmp/herdr.sock", "herdr")] {
-        let fixture = Fixture::new(endpoint);
-        fixture.mux.close_pane("pane-a");
-        fixture
-            .handle(MuxEvent::PaneClosed(slot(SPACE, "pane-a")))
-            .unwrap();
-        assert_eq!(
-            fixture.query(
-                "SELECT actor_kind || ':' || actor_id FROM transition_facts
-                 WHERE entity_id = ?1 ORDER BY rowid DESC LIMIT 1",
-                "attempt-a",
-            ),
-            format!("plugin:{actor}")
-        );
-    }
+    let fixture = Fixture::new(REX);
+    fixture.mux.close_pane("pane-a");
+    fixture
+        .handle(MuxEvent::PaneClosed(slot(SPACE, "pane-a")))
+        .unwrap();
+    assert_eq!(
+        fixture.query(
+            "SELECT actor_kind || ':' || actor_id FROM transition_facts
+             WHERE entity_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            "attempt-a",
+        ),
+        "plugin:rex"
+    );
 }
 
 /// Another pane's status change surveys the space after a block closed and
 /// before its close is handled. A Rex block ID is never reused, so once Rex
 /// says the block is gone the survey retires the name and cancels its mail,
-/// as the close would. Herdr reuses pane IDs, and its survey only unbinds
-/// the name, as it always has, with no lookup of the pane.
+/// as the close would.
 #[test]
 fn a_rex_survey_retires_the_name_of_a_bound_block_it_no_longer_lists() {
-    for (endpoint, left) in [(REX, vec!["b"]), ("/tmp/herdr.sock", vec!["a", "b"])] {
-        let fixture = Fixture::new(endpoint);
-        fixture.mux.close_pane("pane-a");
+    let fixture = Fixture::new(REX);
+    fixture.mux.close_pane("pane-a");
+    fixture
+        .handle(MuxEvent::AgentStatusChanged(slot(SPACE, "pane-b")))
+        .unwrap();
+    assert_eq!(fixture.names(SPACE), ["b"]);
+    assert!(
         fixture
-            .handle(MuxEvent::AgentStatusChanged(slot(SPACE, "pane-b")))
-            .unwrap();
-        assert_eq!(fixture.names(SPACE), left, "{endpoint}");
-        let looked_up = fixture
             .mux
             .reads()
-            .contains(&Read::Process(PaneId::new("pane-a")));
-        assert_eq!(looked_up, endpoint == REX, "{endpoint}");
-        if endpoint == REX {
-            assert_eq!(fixture.attempt("a"), DeliveryState::Cancelled);
-        }
-        fixture
-            .handle(MuxEvent::PaneClosed(slot(SPACE, "pane-a")))
-            .unwrap();
-        assert_eq!(fixture.names(SPACE), left, "{endpoint}");
-        assert_eq!(fixture.attempt("b"), DeliveryState::Submitted);
-    }
+            .contains(&Read::Process(PaneId::new("pane-a")))
+    );
+    assert_eq!(fixture.attempt("a"), DeliveryState::Cancelled);
+    fixture
+        .handle(MuxEvent::PaneClosed(slot(SPACE, "pane-a")))
+        .unwrap();
+    assert_eq!(fixture.names(SPACE), ["b"]);
+    assert_eq!(fixture.attempt("b"), DeliveryState::Submitted);
 }
 
 /// A survey that leaves out a live block, as an incomplete listing does,
@@ -584,30 +578,6 @@ fn a_rex_close_and_survey_keep_every_name_not_bound_to_the_gone_block() {
             assert_ne!(fixture.attempt("a"), DeliveryState::Cancelled, "{case}");
         }
     }
-}
-
-/// The person's own address has no pane, so a closed space keeps it.
-#[test]
-fn a_space_closed_keeps_the_person_s_own_address() {
-    let fixture = Fixture::new(REX);
-    let operator = StateStore::open(&fixture.state)
-        .unwrap()
-        .transaction(|transaction| {
-            transaction.ensure_operator_author(&fixture.namespace(SPACE), &attribution())
-        })
-        .unwrap()
-        .address_id;
-    fixture
-        .handle(MuxEvent::SpaceClosed(SpaceId::new(SPACE)))
-        .unwrap();
-    fixture.assert_space_closed();
-    let kept = StateStore::open(&fixture.state)
-        .unwrap()
-        .transaction(|transaction| {
-            transaction.is_operator_address(&fixture.namespace(SPACE), &operator)
-        })
-        .unwrap();
-    assert!(kept);
 }
 
 /// Only a gone space or pane is definitive. A server that is down, too

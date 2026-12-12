@@ -28,7 +28,7 @@ use super::{
 use crate::{SpaceId, WorktreeId};
 use agent::{Locality, Observed, pane_agent, shell_of};
 use binding::Bindings;
-pub(crate) use binding::{Caller, bound, refusal};
+pub(crate) use binding::{Caller, refusal};
 use control::{Connection, Control, Fault, Limits, Narrower, Wire};
 use serde_json::{Value, json};
 use std::{
@@ -39,6 +39,74 @@ use std::{
 };
 use wire::{BlockEntry, ProcessReply, TERMINAL, block_call, mux_error, terminal_method};
 
+/// Direct Rex control handle for rev 41 pane and session operations.
+pub struct Rex(RexMux<Socket>);
+
+impl Rex {
+    /// Prepares a handle for `endpoint` using the default adapter budget.
+    pub fn connect(state: &Path, endpoint: &Endpoint) -> Result<Self, MuxError> {
+        Self::connect_with(state, endpoint, Budget::ADAPTER_DEFAULT, Arc::default())
+    }
+
+    /// Prepares a handle for `endpoint` bound to `budget` and `cancelled`.
+    pub fn connect_with(
+        state: &Path,
+        endpoint: &Endpoint,
+        budget: Budget,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, MuxError> {
+        let path = endpoint.unix_socket().ok_or_else(|| {
+            MuxError::Unavailable(format!(
+                "{} names no Rex server's Unix socket",
+                endpoint.key
+            ))
+        })?;
+        let socket = Socket::new(path.to_owned(), budget, cancelled);
+        let local = Arc::new(super::processes::ThisMachine);
+        Ok(Self(RexMux::new(socket, endpoint.clone(), state, local)))
+    }
+
+    pub fn focus_block(&self, session_id: &str, block_id: &str) -> Result<(), MuxError> {
+        self.0.focus_block(session_id, block_id)
+    }
+
+    pub fn new_split(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        direction: &str,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+        label: Option<&str>,
+    ) -> Result<String, MuxError> {
+        self.0
+            .new_split(session_id, block_id, direction, cwd, command, label)
+    }
+
+    pub fn open_tab(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+        label: Option<&str>,
+    ) -> Result<String, MuxError> {
+        self.0.open_window(session_id, cwd, command, label)
+    }
+
+    pub fn close_block(&self, session_id: &str, block_id: &str) -> Result<(), MuxError> {
+        self.0.close_block(session_id, block_id)
+    }
+
+    pub fn set_block_label(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        label: &str,
+    ) -> Result<(), MuxError> {
+        self.0.set_block_label(session_id, block_id, label)
+    }
+}
+
 /// Opens nothing. Each port call of the connection dials the endpoint's
 /// socket, proves the server local, runs, and closes, and reads session
 /// bindings from `state`.
@@ -48,20 +116,8 @@ pub(super) fn connect(
     budget: Budget,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Arc<dyn super::Mux>, MuxError> {
-    let path = endpoint.unix_socket().ok_or_else(|| {
-        MuxError::Unavailable(format!(
-            "{} names no Rex server's Unix socket",
-            endpoint.key
-        ))
-    })?;
-    let socket = Socket::new(path.to_owned(), budget, cancelled);
-    let local = Arc::new(super::processes::ThisMachine);
-    Ok(Arc::new(RexMux::new(
-        socket,
-        endpoint.clone(),
-        state,
-        local,
-    )))
+    let rex = Rex::connect_with(state, endpoint, budget, cancelled)?;
+    Ok(Arc::new(rex.0))
 }
 
 /// One non-blocking connect to `socket` that reads its peer pid and closes,
@@ -218,8 +274,7 @@ struct Within<'a, W> {
 }
 
 impl<W: Wire> Wire for Within<'_, W> {
-    /// The allowance's budget is asked for first, so its error wins, as it
-    /// does on Herdr.
+    /// The allowance's budget is asked for first, so its error wins.
     fn open<'b>(&'b self, narrower: Narrower<'b>) -> Result<(Box<dyn Control + 'b>, u32), Fault> {
         let cancelled = narrowest(narrower.cancelled, self.allowance.cancelled())
             .map_err(|_| Fault::Cancelled)?;
@@ -493,6 +548,101 @@ impl<W: Wire> RexMux<W> {
                 space.as_str()
             ))),
         }
+    }
+
+    pub fn focus_block(&self, session_id: &str, block_id: &str) -> Result<(), MuxError> {
+        let mut call = self.call()?;
+        call.attach(session_id)?;
+        call.request(
+            "session.focus_block",
+            json!({"session_id": session_id, "block_id": block_id}),
+            Gone::Pane,
+        )?;
+        Ok(())
+    }
+
+    pub fn new_split(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        direction: &str,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+        label: Option<&str>,
+    ) -> Result<String, MuxError> {
+        let mut call = self.call()?;
+        call.attach(session_id)?;
+        let payload = json!({
+            "session_id": session_id,
+            "block_id": block_id,
+            "direction": direction,
+            "layout": wire::terminal_shell_layout(cwd, command),
+        });
+        let reply = call.request("session.new_split", payload, Gone::Pane)?;
+        let created = wire::created_block_id(&reply)?;
+        if let Some(label) = label.filter(|label| !label.is_empty()) {
+            call.request(
+                "session.set_block_label",
+                json!({"session_id": session_id, "block_id": created, "label": label}),
+                Gone::Pane,
+            )?;
+        }
+        Ok(created)
+    }
+
+    fn open_window(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+        command: Option<&[String]>,
+        label: Option<&str>,
+    ) -> Result<String, MuxError> {
+        let mut call = self.call()?;
+        call.attach(session_id)?;
+        let mut payload = json!({
+            "session_id": session_id,
+            "layout": wire::terminal_shell_layout(cwd, command),
+        });
+        if let Some(label) = label.filter(|label| !label.is_empty()) {
+            payload["label"] = Value::String(label.to_owned());
+        }
+        let reply = call.request("session.new_window", payload, Gone::Space)?;
+        let created = wire::created_block_id(&reply)?;
+        if let Some(label) = label.filter(|label| !label.is_empty()) {
+            call.request(
+                "session.set_block_label",
+                json!({"session_id": session_id, "block_id": created, "label": label}),
+                Gone::Pane,
+            )?;
+        }
+        Ok(created)
+    }
+
+    pub fn close_block(&self, session_id: &str, block_id: &str) -> Result<(), MuxError> {
+        let mut call = self.call()?;
+        call.attach(session_id)?;
+        call.request(
+            "block.close",
+            json!({"session_id": session_id, "block_id": block_id}),
+            Gone::Pane,
+        )?;
+        Ok(())
+    }
+
+    pub fn set_block_label(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        label: &str,
+    ) -> Result<(), MuxError> {
+        let mut call = self.call()?;
+        call.attach(session_id)?;
+        call.request(
+            "session.set_block_label",
+            json!({"session_id": session_id, "block_id": block_id, "label": label}),
+            Gone::Pane,
+        )?;
+        Ok(())
     }
 }
 
@@ -835,13 +985,9 @@ impl<W: Wire> MuxAct for RexMux<W> {
                 Ok(Applied::Done)
             }
             Effect::OpenPopup(popup) => {
-                let launcher =
-                    match crate::installed_runtime::directory().map_err(MuxError::Unavailable)? {
-                        Some(runtime) => runtime.join("namedrop"),
-                        None => PathBuf::from(
-                            crate::collaboration_executable().map_err(MuxError::Unavailable)?,
-                        ),
-                    };
+                let launcher = PathBuf::from(
+                    crate::collaboration_executable().map_err(MuxError::Unavailable)?,
+                );
                 self.open_popup(popup, &launcher)
             }
             Effect::Badges { .. } | Effect::Notify { .. } | Effect::ReloadKeybindings => {

@@ -57,7 +57,7 @@ fn host() -> StrictSpace {
         .pane("p1")
         .terminal("t1")
         .tab("tab1")
-        .codex()
+        .pi()
         .session("s1")
         .idle()
         .pane("p2")

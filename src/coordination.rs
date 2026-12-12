@@ -553,14 +553,14 @@ mod words_host_tests {
     fn unreadable_recipient_uses_the_origin_hosts_words() {
         for (label, endpoint, expected, forbidden) in [
             (
-                "herdr",
-                "/tmp/words-coordination.sock",
-                "workspace from Herdr",
-                "session from Rex",
-            ),
-            (
                 "rex",
                 "rex:/tmp/words-coordination.sock",
+                "session from Rex",
+                "workspace from Herdr",
+            ),
+            (
+                "rex-raw",
+                "/tmp/words-coordination.sock",
                 "session from Rex",
                 "workspace from Herdr",
             ),

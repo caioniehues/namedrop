@@ -178,8 +178,6 @@ impl Unanswered {
 pub(crate) enum LostSettle {
     FinalMessage,
     TurnEnd,
-    QueuedReply,
-    QueuedNoReply,
 }
 
 impl LostSettle {
@@ -187,8 +185,6 @@ impl LostSettle {
         match self {
             Self::FinalMessage => "The agent's final message could not be sent as its answer",
             Self::TurnEnd => "Namedrop could not close this delivery when the agent's turn ended",
-            Self::QueuedReply => "The agent's queued reply was refused",
-            Self::QueuedNoReply => "The agent's queued no-reply was refused",
         }
     }
 }
@@ -324,34 +320,6 @@ impl StateTransaction<'_> {
             .occurred_at_ms
             .saturating_sub(UNBOUND_GRACE_MS + UNBOUND_JUDGE_WINDOW_MS);
         self.judge_unbound_since(ns, since, by)
-    }
-
-    /// Judges the held answers of every address in every space whose pane
-    /// went, however long ago, for a machine that slept through the window
-    /// `judge_unbound_attempts` looks at.
-    pub(crate) fn judge_all_unbound_attempts(
-        &mut self,
-        by: &MutationAttribution,
-    ) -> Result<(), StoreError> {
-        let spaces = {
-            let mut statement = self.transaction.prepare(
-                "SELECT DISTINCT session_socket_id, worktree_id FROM pane_bindings
-                 WHERE active = 0 AND unbound_at_ms IS NOT NULL
-                 ORDER BY session_socket_id, worktree_id",
-            )?;
-            statement
-                .query_map([], |row| {
-                    Ok(StateNamespace::for_space(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for ns in spaces {
-            self.judge_unbound_since(&ns, 0, by)?;
-        }
-        Ok(())
     }
 
     fn judge_unbound_since(
@@ -557,63 +525,6 @@ impl StateTransaction<'_> {
             self.withdraw_open_warning(ns, attempt, by)?;
         }
         self.flag_missing_disposition(ns, attempt, by)
-    }
-
-    /// Judges afresh every open ND-DELIVERY-003 warning in every space, so
-    /// one an earlier release raised on a held answer is withdrawn while its
-    /// session can still answer, and says why when it can't.
-    pub(crate) fn judge_open_disposition_warnings(
-        &mut self,
-        by: &MutationAttribution,
-    ) -> Result<(), StoreError> {
-        let open = {
-            let mut statement = self.transaction.prepare(
-                "SELECT i.session_socket_id, i.worktree_id, i.source_id
-                 FROM attention_items i
-                 WHERE i.source_kind = ?1 AND i.resolved_at_ms IS NULL
-                   AND EXISTS (SELECT 1 FROM delivery_attempt_state s
-                       WHERE s.session_socket_id = i.session_socket_id
-                         AND s.worktree_id = i.worktree_id
-                         AND s.attempt_id = i.source_id AND s.state = 'settled')",
-            )?;
-            statement
-                .query_map(
-                    params![crate::AttentionSourceKind::AgentDisposition.as_str()],
-                    |row| {
-                        Ok((
-                            StateNamespace::for_space(
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                            ),
-                            crate::DeliveryAttemptId::new(row.get::<_, String>(2)?),
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for (ns, attempt) in open {
-            self.judge_afresh(&ns, &attempt, by)?;
-        }
-        Ok(())
-    }
-
-    /// Why a held answer to `attempt` can never arrive, as its open warning
-    /// says.
-    pub(super) fn held_answer_lost(
-        &self,
-        ns: &StateNamespace,
-        attempt: &crate::DeliveryAttemptId,
-    ) -> Result<Option<SessionGone>, StoreError> {
-        let Some(open) = self.open_warning(ns, attempt)? else {
-            return Ok(None);
-        };
-        Ok([
-            SessionGone::Retired,
-            SessionGone::Replaced,
-            SessionGone::Ended,
-        ]
-        .into_iter()
-        .find(|gone| Unanswered::HeldAnswerLost(*gone).summary() == open))
     }
 
     /// The summary of the attempt's open warning, if it has one.

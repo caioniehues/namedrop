@@ -24,7 +24,6 @@ pub enum PopupScreen {
     Manage,
     Doctor,
     Status,
-    Tour,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,7 +67,7 @@ pub enum Effect {
 pub enum Applied {
     Done,
     /// The popup opened. Carries the multiplexer's own reply, which
-    /// `namedrop ui` and the tour report print unchanged.
+    /// `namedrop ui` prints unchanged.
     Opened(serde_json::Value),
     /// The multiplexer cannot show this effect. Callers ignore it.
     Unsupported,

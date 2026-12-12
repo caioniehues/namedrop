@@ -179,7 +179,7 @@ fn ps_started(pid: u32) -> u64 {
 }
 
 /// The scratch server holds sessions labelled `nd-live-agent` (a program
-/// that reports `claude-code` with OSC 7501), `nd-live-shell` (zsh at its
+/// that reports `pi` with OSC 7501), `nd-live-shell` (zsh at its
 /// prompt), and `nd-live-python` (`-- python3 -i`).
 #[test]
 #[ignore = "run with NAMEDROP_REX_LIVE=unix://<scratch server socket> and -- --ignored --test-threads=1"]
@@ -188,10 +188,7 @@ fn a_survey_of_a_scratch_server_shows_the_agent_and_which_blocks_have_a_shell() 
     let rex = live_rex();
     let agent = panes(&rex, "nd-live-agent").remove(0);
     let identity = agent.agent.expect("the reporting program is an agent");
-    assert_eq!(
-        identity.kind,
-        AgentKind::Known(crate::AgentRuntime::ClaudeCode)
-    );
+    assert_eq!(identity.kind, AgentKind::Known(crate::AgentRuntime::Pi));
     let SessionClaim::Unreported { incarnation } = identity.session else {
         panic!("an unbound agent is unreported: {identity:?}");
     };
@@ -252,18 +249,17 @@ fn a_line_typed_into_a_scratch_shell_runs_there() {
     std::fs::remove_file(&marker).unwrap();
 }
 
-/// `NAMEDROP_REX_LIVE_CLAUDE` names a block running Claude Code, idle at its
-/// prompt. No hook binds it before commit 17, so the test writes the binding
-/// a hook would write.
+/// `NAMEDROP_REX_LIVE_PI` names a block running pi, idle at its
+/// prompt. The test writes the binding a hook would write.
 #[test]
-#[ignore = "run with NAMEDROP_REX_LIVE, NAMEDROP_REX_LIVE_CLAUDE, and -- --ignored --test-threads=1"]
-fn a_prompt_reaches_a_scratch_claude_code_through_the_gate() {
+#[ignore = "run with NAMEDROP_REX_LIVE, NAMEDROP_REX_LIVE_PI, and -- --ignored --test-threads=1"]
+fn a_prompt_reaches_a_scratch_pi_through_the_gate() {
     use crate::mux::{
         Depth, InputKind, InputOutcome, MuxRead, PromptRequest, Scope, ScreenRequest, SessionClaim,
         Style, Wrap,
     };
     let rex = live_rex();
-    let block = block_from("NAMEDROP_REX_LIVE_CLAUDE");
+    let block = block_from("NAMEDROP_REX_LIVE_PI");
     let pane = |rex: &super::RexMux<super::Socket>| {
         let spaces = rex.survey(Scope::All, Depth::Panes).unwrap().spaces;
         spaces
@@ -273,7 +269,7 @@ fn a_prompt_reaches_a_scratch_claude_code_through_the_gate() {
             .expect("the survey lists the block")
     };
     let found = pane(&rex);
-    let agent = found.agent.expect("Claude Code reports itself");
+    let agent = found.agent.expect("pi reports itself");
     let SessionClaim::Unreported { incarnation } = agent.session else {
         panic!("an unbound agent is unreported: {agent:?}");
     };
@@ -283,7 +279,7 @@ fn a_prompt_reaches_a_scratch_claude_code_through_the_gate() {
         space: found.space.as_str().to_owned(),
         foreground: incarnation.0.clone(),
         agent: incarnation.0,
-        runtime: "claude-code".into(),
+        runtime: "pi".into(),
         session: "live-session".into(),
         bound_at_ms: 0,
     };
@@ -307,7 +303,7 @@ fn a_prompt_reaches_a_scratch_claude_code_through_the_gate() {
         wrap: Wrap::AsDrawn,
         style: Style::Plain,
     };
-    wait_for("Claude Code's answer", || {
+    wait_for("pi's answer", || {
         rex.screen(&block, screen).is_ok_and(|screen| {
             screen
                 .text
@@ -319,7 +315,7 @@ fn a_prompt_reaches_a_scratch_claude_code_through_the_gate() {
 }
 
 /// The library's own door: `mux::connect` with a `rex:` endpoint surveys
-/// the scratch server, whose sessions hold at least one Claude Code block.
+/// the scratch server, whose sessions hold at least one pi block.
 #[test]
 #[ignore = "run with NAMEDROP_REX_LIVE=unix://<scratch server socket> and -- --ignored --test-threads=1"]
 fn mux_connect_surveys_a_scratch_server_through_a_rex_endpoint() {
@@ -351,11 +347,10 @@ fn mux_connect_surveys_a_scratch_server_through_a_rex_endpoint() {
         .flat_map(|space| space.panes)
         .collect();
     assert!(
-        panes
-            .iter()
-            .any(|pane| pane.agent.as_ref().is_some_and(|agent| {
-                agent.kind == AgentKind::Known(crate::AgentRuntime::ClaudeCode)
-            })),
+        panes.iter().any(|pane| pane
+            .agent
+            .as_ref()
+            .is_some_and(|agent| { agent.kind == AgentKind::Known(crate::AgentRuntime::Pi) })),
         "{panes:#?}"
     );
     for pane in &panes {

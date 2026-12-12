@@ -76,7 +76,11 @@ impl<'a, 'w> RexChannel<'a, 'w> {
     }
 
     fn block_method(&self, method: &str) -> Result<(u64, Value), ChannelError> {
-        let payload = block_call(&self.session, &self.block, json!({}));
+        self.block_method_with(method, json!({}))
+    }
+
+    fn block_method_with(&self, method: &str, args: Value) -> Result<(u64, Value), ChannelError> {
+        let payload = block_call(&self.session, &self.block, args);
         let reply = self
             .call
             .borrow_mut()
@@ -159,15 +163,21 @@ impl<'a, 'w> RawChannel for RexChannel<'a, 'w> {
         Ok((identity, agent.state))
     }
 
-    /// The one-line paste and its acknowledgement, `process` again, and one
-    /// read of what the connection holds. Each of these stops before the
-    /// Enter, so the gate holds the prompt: another foreground, a watched
-    /// process that is gone, a zombie, unreadable, restarted, or out of the
-    /// foreground's group, or any change for the block that Rex queued after
-    /// the facts, except a status that still takes a prompt. The read comes
-    /// last, just before the Enter, so the Enter follows it by one request.
-    /// No sleep.
+    /// On Rex control API revision 20 and newer, pastes the one-line text and
+    /// presses Enter atomically via `com.superlogical.terminal.input`.
+    /// On older revisions, falls back to separate `block.event` paste and Enter
+    /// requests with a `process` re-read, local liveness check, and pending-event
+    /// drain in between. No sleep.
     fn paste_submit(&self, _pane: &PaneId, text: &str) -> Result<(), ChannelError> {
+        let api_revision = self.call.borrow().control.api_revision();
+        if api_revision >= 20 {
+            let (entered, _) = self.block_method_with(
+                "input",
+                json!({"parts": [{"paste": one_line(text)}, {"key": "enter"}]}),
+            )?;
+            self.seen.borrow_mut().entered = Some(entered);
+            return Ok(());
+        }
         let block = self.block.clone();
         self.event(json!({"type": "paste", "payload": {"text": one_line(text)}}))?;
         let foreground = self.process()?.foreground.map(|foreground| foreground.pid);
@@ -238,9 +248,8 @@ fn watched(locality: &Locality, binding: Option<&Binding>) -> Option<Watched> {
     })
 }
 
-/// Codex 0.169.0 turns `done` into `idle` when it takes input, its own
-/// paste included (`app.rs` calls `acknowledge_program_status` on every key
-/// and non-empty paste), so a status that still takes a prompt says nothing
+/// Some agents turn `done` into `idle` when they take input, their own
+/// paste included, so a status that still takes a prompt says nothing
 /// about the paste or the Enter.
 fn still_settled(change: &TapChange) -> bool {
     matches!(change, TapChange::Status(state) if state.accepts_prompt())

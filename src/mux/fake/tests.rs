@@ -12,11 +12,11 @@ fn author_and_reviewer() -> FakeMux {
         .checkout("/repo")
         .branch("main")
         .pane("pane-author")
-        .claude()
+        .pi()
         .session("session-author")
         .idle()
         .pane("pane-reviewer")
-        .codex()
+        .agy()
         .session("session-reviewer")
         .working()
         .space("workspace-2")
@@ -77,8 +77,8 @@ fn a_space_survey_reports_its_checkout_and_each_pane_agent() {
     assert_eq!(
         author.agent,
         Some(AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::ClaudeCode),
-            label: Some("claude".into()),
+            kind: AgentKind::Known(AgentRuntime::Pi),
+            label: Some("pi".into()),
             session: SessionClaim::Reported(AgentSessionId::new("session-author")),
         })
     );
@@ -95,7 +95,7 @@ fn a_space_without_a_checkout_is_keyed_by_its_id_and_holds_free_panes() {
     assert_eq!(space.checkout, None);
     assert_eq!(
         space.worktree,
-        Some(WorktreeId::new("herdr-space:workspace-2"))
+        Some(WorktreeId::new("rex-space:workspace-2"))
     );
     assert_eq!(space.panes[0].agent, None, "a free terminal pane");
 }
@@ -137,8 +137,8 @@ fn a_new_session_keeps_the_agent_and_makes_a_free_pane_an_agent_like_the_builder
     assert_eq!(
         surveyed_agent(&mux, "workspace-1", "pane-author"),
         Some(AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::ClaudeCode),
-            label: Some("claude".into()),
+            kind: AgentKind::Known(AgentRuntime::Pi),
+            label: Some("pi".into()),
             session: SessionClaim::Reported(AgentSessionId::new("session-replacement")),
         })
     );
@@ -262,7 +262,7 @@ fn the_native_gate_declines_a_blocked_or_absent_agent_before_typing() {
 }
 
 #[test]
-fn the_native_gate_types_to_a_working_or_unknown_agent_like_herdr() {
+fn the_native_gate_types_to_a_working_or_unknown_agent() {
     let mux = author_and_reviewer();
     let reviewer = identity(&mux, "pane-reviewer");
     assert_eq!(
@@ -1080,7 +1080,7 @@ fn an_opened_pane_joins_the_end_of_its_space_as_described() {
             .pane("pane-elsewhere")
             .terminal("t2")
             .tab("tab-9")
-            .claude()
+            .pi()
             .session("session-reviewer")
             .working()
     });
@@ -1096,8 +1096,8 @@ fn an_opened_pane_joins_the_end_of_its_space_as_described() {
     assert_eq!(
         opened.agent,
         Some(AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::ClaudeCode),
-            label: Some("claude".into()),
+            kind: AgentKind::Known(AgentRuntime::Pi),
+            label: Some("pi".into()),
             session: SessionClaim::Reported(AgentSessionId::new("session-reviewer")),
         })
     );
@@ -1173,7 +1173,7 @@ fn a_checkout_can_be_removed_restored_and_moved_and_the_listing_follows_it() {
     assert_eq!(checkout_path(&mux, Scope::Space(&one), Depth::Panes), None);
     assert_eq!(
         mux.survey(Scope::Space(&one), Depth::Panes).unwrap().spaces[0].worktree,
-        Some(WorktreeId::new("herdr-space:workspace-1"))
+        Some(WorktreeId::new("rex-space:workspace-1"))
     );
     assert!(
         mux.survey(Scope::CheckoutOf(Path::new("/repo")), Depth::Panes)
@@ -1264,14 +1264,14 @@ fn a_stamp_and_an_unlisted_space_change_only_the_space_listings() {
 }
 
 #[test]
-fn an_agent_kind_and_a_session_come_and_go_as_herdr_reports_them() {
+fn an_agent_kind_and_a_session_come_and_go_as_reported() {
     let mux = author_and_reviewer();
-    mux.set_agent("pane-shell", Some(AgentKind::Known(AgentRuntime::Codex)));
+    mux.set_agent("pane-shell", Some(AgentKind::Known(AgentRuntime::Agy)));
     assert_eq!(
         mux.facts("pane-shell").agent,
         Some(AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::Codex),
-            label: Some("codex".into()),
+            kind: AgentKind::Known(AgentRuntime::Agy),
+            label: Some("agy".into()),
             session: SessionClaim::None,
         })
     );
@@ -1291,8 +1291,8 @@ fn an_agent_kind_and_a_session_come_and_go_as_herdr_reports_them() {
     assert_eq!(
         mux.facts("pane-reviewer").agent,
         Some(AgentIdentity {
-            kind: AgentKind::Known(AgentRuntime::Codex),
-            label: Some("codex".into()),
+            kind: AgentKind::Known(AgentRuntime::Agy),
+            label: Some("agy".into()),
             session: SessionClaim::None,
         }),
         "a pane that reports a kind is an agent"
@@ -1356,11 +1356,11 @@ fn a_pane_can_report_no_session_field_at_all() {
     let mux = FakeMux::world()
         .space("workspace-1")
         .pane("pane-quiet")
-        .claude()
+        .pi()
         .idle()
         .reports_session(false)
         .pane("pane-loud")
-        .claude()
+        .pi()
         .idle()
         .build();
     let survey = mux
@@ -1646,7 +1646,7 @@ fn a_narrowed_read_stops_once_its_flag_or_a_wider_one_is_set() {
         })
     };
     let narrow = AtomicBool::new(true);
-    let cancelled = Err(MuxError::Unavailable("Herdr read cancelled".into()));
+    let cancelled = Err(MuxError::Unavailable("Rex read cancelled".into()));
     assert_eq!(
         mux.within(Allowance::each(budget, &narrow))
             .integration_root(),
@@ -1772,7 +1772,7 @@ fn command_hooks_run_once_per_command_in_order_with_each_command_s_budget() {
         .space("workspace-1")
         .checkout("/repo")
         .pane("pane-author")
-        .claude()
+        .pi()
         .space("workspace-2")
         .unstamped()
         .space("workspace-3")
@@ -1848,7 +1848,7 @@ fn a_command_hook_error_fails_the_read_and_no_later_command_runs() {
         seen.lock().unwrap().push(command.listing);
         match command.listing {
             Some(Listing::CheckoutOf) => Err(MuxError::Timeout(
-                "Herdr command timed out after 900 ms".into(),
+                "Rex command timed out after 900 ms".into(),
             )),
             _ => Ok(()),
         }
@@ -1863,7 +1863,7 @@ fn a_command_hook_error_fails_the_read_and_no_later_command_runs() {
     assert_eq!(
         reads.survey(Scope::Space(&space), Depth::Panes),
         Err(MuxError::Timeout(
-            "Herdr command timed out after 900 ms".into()
+            "Rex command timed out after 900 ms".into()
         ))
     );
     assert_eq!(*ran.lock().unwrap(), [Some(Listing::CheckoutOf)]);
@@ -2074,13 +2074,13 @@ fn a_terminal_a_reported_space_a_status_and_an_agent_label_change_what_listings_
     );
     let labelled = FakeMux::world()
         .space("workspace-1")
-        .pane("pane-codex")
-        .codex()
-        .agent_label("Codex")
+        .pane("pane-agy")
+        .agy()
+        .agent_label("Agy")
         .build();
     assert_eq!(
-        labelled.facts("pane-codex").agent.unwrap().label.as_deref(),
-        Some("Codex")
+        labelled.facts("pane-agy").agent.unwrap().label.as_deref(),
+        Some("Agy")
     );
 }
 

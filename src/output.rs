@@ -1,23 +1,19 @@
 use crate::{
-    CommandResult, HealthReport, lifecycle::terminal_safe_text, qr, render_health_report_to_text,
+    CommandResult, HealthReport, lifecycle::terminal_safe_text, render_health_report_to_text,
 };
 use serde_json::Value;
-
-const QR_INDENT: &str = "  ";
 
 /// Presentation only: the original response and operation outcome remain intact.
 pub fn render_command_result_to_text(result: &CommandResult) -> String {
     render_command_result_to_text_within(result, None)
 }
 
-/// The same text for a person reading a terminal `columns` cells wide. `None`
-/// is any other reader: a file, a pipe, an agent, or a terminal that reports
-/// no width. What cannot wrap is drawn only for a width it fits.
+/// The same text for a person reading a terminal `columns` cells wide.
 pub fn render_command_result_to_text_within(
     result: &CommandResult,
     columns: Option<usize>,
 ) -> String {
-    render_command_result_to_text_for(result, columns, crate::mux::MuxKind::Herdr)
+    render_command_result_to_text_for(result, columns, crate::mux::MuxKind::Rex)
 }
 
 /// Render authored prose for the endpoint without changing response data.
@@ -61,70 +57,21 @@ pub fn render_command_result_to_text_for(
                 }
                 .into(),
             );
-            app_server_advice(&data["codex_app_server"], &mut lines);
+            let _ = &data["codex_app_server"];
             package_errors(&data["integration_packages"], &mut lines);
             if data["pane_type"] == "agent" && data["ready"] != true {
                 fields(&data["native_session_setup"], 0, &mut lines);
                 hook_steps(&data["hook_activation"], &mut lines);
             }
+            let _ = columns;
             if data["tab_label"]["status"] != "applied" {
                 field("Tab label", &data["tab_label"], 0, &mut lines);
-            }
-        }
-        "dashboard" if data["tailscale"] == "off" => {
-            lines.push(
-                "Channels Tailscale access is off. The owned Serve handler has been removed."
-                    .into(),
-            );
-            lines.extend(crate::dashboard::idle::sentence(&data["idle"]));
-        }
-        "dashboard" => {
-            lines.push(format!(
-                "Namedrop dashboard for {} {} is live:",
-                kind.text("workspace", "Rex session", "Herdr app space"),
-                text(&data["workspace_id"])
-            ));
-            // A link the browser on this machine already used is spent, and
-            // the local link works on this machine only, so neither is drawn.
-            // A wrapped code cannot be scanned, so it needs a width it fits.
-            let code = columns
-                .filter(|_| data["tailscale"] == true && data["opened"] != true)
-                .and_then(|_| data["url"].as_str().and_then(qr::terminal_code));
-            let too_narrow_for = code.as_ref().and_then(|code| {
-                let needed = QR_INDENT.len() + code.columns;
-                columns
-                    .is_some_and(|columns| columns < needed)
-                    .then_some(needed)
-            });
-            let code = code.filter(|_| too_narrow_for.is_none());
-            if let Some(code) = &code {
-                lines.extend(code.rows.iter().map(|row| format!("{QR_INDENT}{row}")));
-            }
-            lines.push(format!("  {}", text(&data["url"])));
-            let link = if data["opened"] == true {
-                "Opened in your browser."
-            } else if code.is_some() {
-                "Scan the code or open that URL on a device signed in to your Tailscale account within 10 minutes; it works once."
-            } else if data["tailscale"] == true {
-                "Open that URL on a device signed in to your Tailscale account within 10 minutes; it works once."
-            } else {
-                "Open that URL in a browser on this machine within 10 minutes; it works once."
-            };
-            lines.push(match crate::dashboard::idle::sentence(&data["idle"]) {
-                Some(idle) => format!("{link} {idle}"),
-                None => link.to_owned(),
-            });
-            if let Some(needed) = too_narrow_for {
-                lines.push(format!(
-                    "This terminal is too narrow for a QR code to scan. Widen it to {needed} columns and run the command again."
-                ));
             }
         }
         "activate" => {
             lines.push("Status".into());
             lines.push(format!(
-                "  Namedrop activated in {} {}.",
-                kind.text("space", "Rex session", "Herdr app space"),
+                "  Namedrop activated in Rex session {}.",
                 text(&data["space_id"])
             ));
             package_errors(&data["integration_packages"], &mut lines);
@@ -139,12 +86,6 @@ pub fn render_command_result_to_text_for(
             if shortcuts["status"] == "no_module" {
                 lines.push(format!(
                     "  Shortcuts: Namedrop's Rex module is not installed. {}",
-                    text(&shortcuts["repair"])
-                ));
-            }
-            if shortcuts["status"] == "hc_no_module" {
-                lines.push(format!(
-                    "  Shortcuts: Namedrop's Herdr app mod is not installed. {}",
                     text(&shortcuts["repair"])
                 ));
             }
@@ -173,21 +114,8 @@ pub fn render_command_result_to_text_for(
             }
             lines.push("\nNext steps — for the runtimes you use".into());
             hook_steps(&data["agent_integration_hook_activation"], &mut lines);
-            app_server_advice(
-                &data["agent_integration_hook_activation"]["codex"]["app_server"],
-                &mut lines,
-            );
-            let host = match data["host"].as_str() {
-                Some("rex") => crate::mux::MuxKind::Rex,
-                Some("hc") => crate::mux::MuxKind::Hc,
-                _ => crate::mux::MuxKind::Herdr,
-            };
-            match host {
-                crate::mux::MuxKind::Rex => lines.push("  Check Namedrop hooks with namedrop doctor. If setup is needed, run Activate Namedrop again.".into()),
-                crate::mux::MuxKind::Hc => lines.push("  Check Namedrop hooks with namedrop doctor. If setup is needed, run namedrop hc install again, then start fresh agents in Herdr app panes.".into()),
-                crate::mux::MuxKind::Herdr => lines.push("  Check native hooks: herdr integration status\n  If setup is needed, choose your runtime:\n    herdr integration install codex\n    herdr integration install claude".into()),
-            }
-            lines.push("  Start fresh agent sessions and confirm a request and reply to verify their hooks.".into());
+            lines.push("  Check Namedrop setup with `namedrop doctor`.".into());
+            lines.push("  Start pi or agy sessions in Rex panes and name them with Ctrl+Alt+N then i.".into());
             field("Shell", &data["shell_command"]["next_step"], 1, &mut lines);
             field(
                 "For this terminal",
@@ -366,20 +294,6 @@ fn hook_steps(hooks: &Value, lines: &mut Vec<String>) {
                 }
             }
         }
-    }
-}
-
-/// Codex's shared app-server advice, with each step on its own indented line
-/// so the commands stay copyable.
-fn app_server_advice(advice: &Value, lines: &mut Vec<String>) {
-    if !advice.is_object() {
-        return;
-    }
-    lines.push(format!("Warning: {}", text(&advice["summary"])));
-    lines.push(text(&advice["explanation"]));
-    lines.push(text(&advice["fix"]));
-    for step in advice["steps"].as_array().into_iter().flatten() {
-        lines.push(format!("  {}", text(step)));
     }
 }
 
@@ -733,78 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn naming_a_served_codex_pane_shows_the_shared_app_server_advice_whatever_its_readiness() {
-        let advice = crate::codex_app_server::advice(false, crate::mux::MuxKind::Herdr);
-        for ready in [true, false] {
-            let result = CommandResult::success(
-                "name",
-                json!({"alias":"@builder", "pane_type":"agent", "ready":ready,
-                       "codex_app_server":advice, "native_session_setup":null,
-                       "tab_label":{"status":"applied"}}),
-            );
-            let rendered = render_command_result_to_text(&result);
-            assert!(
-                rendered.contains(&format!("Warning: {}\n", crate::codex_app_server::SUMMARY)),
-                "{rendered}"
-            );
-            assert!(
-                rendered.contains(crate::codex_app_server::FIX),
-                "{rendered}"
-            );
-            for command in crate::codex_app_server::COMMANDS {
-                assert!(
-                    rendered.lines().any(|line| line == format!("  {command}")),
-                    "{command} is copyable on its own line: {rendered}"
-                );
-            }
-        }
-        let quiet = CommandResult::success(
-            "name",
-            json!({"alias":"@builder", "pane_type":"agent", "ready":true,
-                   "codex_app_server":null, "tab_label":{"status":"applied"}}),
-        );
-        assert!(!render_command_result_to_text(&quiet).contains("Warning"));
-    }
-
-    #[test]
-    fn activation_shows_the_shared_app_server_advice_only_when_codex_carries_it() {
-        let activated = |codex: Value| {
-            render_command_result_to_text(&CommandResult::success(
-                "activate",
-                json!({"space_id":"w1", "integration_packages":{},
-                       "agent_integration_hook_activation":{"codex":codex}}),
-            ))
-        };
-        let rendered = activated(
-            json!({"steps":["codex plugin add namedrop@namedrop --json"],
-                                        "app_server":crate::codex_app_server::advice(false, crate::mux::MuxKind::Herdr)}),
-        );
-        assert!(
-            rendered.contains(crate::codex_app_server::SUMMARY),
-            "{rendered}"
-        );
-        for command in crate::codex_app_server::COMMANDS {
-            assert!(
-                rendered.lines().any(|line| line == format!("  {command}")),
-                "{command}: {rendered}"
-            );
-        }
-        let quiet = activated(json!({"steps":["codex plugin add namedrop@namedrop --json"]}));
-        assert!(!quiet.contains("Warning"), "{quiet}");
-    }
-
-    #[test]
-    fn activation_on_hc_uses_app_hook_advice() {
-        let rendered = render_command_result_to_text(&CommandResult::success(
-            "activate",
-            serde_json::json!({"host":"hc"}),
-        ));
-        assert!(rendered.contains("namedrop hc install"));
-        assert!(!rendered.contains("herdr integration install"));
-        assert!(!rendered.contains("native hooks"));
-    }
-
-    #[test]
     fn activation_on_a_rex_home_without_its_module_says_how_to_install_it() {
         let rendered = render_command_result_to_text(&CommandResult::success(
             "activate",
@@ -902,122 +744,6 @@ mod tests {
                 && rendered.contains("Expected: 2")
                 && rendered.contains("unknown")
                 && rendered.contains("missing evidence")
-        );
-    }
-
-    fn channels(url: &str, tailscale: bool, opened: bool) -> CommandResult {
-        let idle = if tailscale {
-            json!({"stop_after_ms": null, "source": "tailscale"})
-        } else {
-            json!({"stop_after_ms": 600_000, "source": "default"})
-        };
-        CommandResult::success(
-            "dashboard",
-            json!({"url": url, "space_key": "0123456789abcdef0123", "workspace_id": "w1",
-                   "server": "running", "opened": opened, "tailscale": tailscale, "idle": idle}),
-        )
-    }
-
-    const TAILNET_LINK: &str =
-        "https://device.tail123.ts.net/w/0123456789abcdef0123?n=0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn a_tailnet_link_is_drawn_as_a_code_above_the_link_itself() {
-        use crate::scan::{Theme, scan};
-        let rendered =
-            render_command_result_to_text_within(&channels(TAILNET_LINK, true, false), Some(80));
-        assert_eq!(scan(&rendered, Theme::Dark).as_deref(), Some(TAILNET_LINK));
-        assert_eq!(scan(&rendered, Theme::Light).as_deref(), Some(TAILNET_LINK));
-        let lines: Vec<&str> = rendered.lines().collect();
-        let code_rows = lines.iter().filter(|line| line.contains('\u{1b}')).count();
-        assert_eq!(lines[0], "Namedrop dashboard for workspace w1 is live:");
-        assert!(
-            lines[1..=code_rows]
-                .iter()
-                .all(|line| line.contains('\u{1b}'))
-        );
-        assert_eq!(lines[code_rows + 1], format!("  {TAILNET_LINK}"));
-        assert!(lines[code_rows + 2].starts_with("Scan the code or open that URL"));
-        assert_eq!(lines.len(), code_rows + 3);
-    }
-
-    #[test]
-    fn only_an_unopened_tailnet_link_is_drawn_and_only_for_a_known_width() {
-        let plain = |rendered: &str| !rendered.contains('\u{1b}') && !rendered.contains('█');
-        let local =
-            "http://127.0.0.1:4000/w/0123456789abcdef0123?n=0123456789abcdef0123456789abcdef";
-        assert_eq!(
-            render_command_result_to_text_within(&channels(local, false, false), Some(200)),
-            format!(
-                "Namedrop dashboard for workspace w1 is live:\n  {local}\nOpen that URL in a browser on this machine within 10 minutes; it works once. The server stops 10 minutes after the last tab closes."
-            )
-        );
-        assert!(plain(&render_command_result_to_text_within(
-            &channels(TAILNET_LINK, true, true),
-            Some(200)
-        )));
-        let tailnet = channels(TAILNET_LINK, true, false);
-        // A file, a pipe, an agent, or a terminal that reports no width.
-        assert_eq!(
-            render_command_result_to_text(&tailnet),
-            format!(
-                "Namedrop dashboard for workspace w1 is live:\n  {TAILNET_LINK}\nOpen that URL on a device signed in to your Tailscale account within 10 minutes; it works once. The server keeps running while Tailscale access is on."
-            )
-        );
-        let full = serde_json::to_string(&tailnet).unwrap();
-        let agent = agent_result_view(&serde_json::to_value(&tailnet).unwrap()).to_string();
-        assert!(plain(&full) && plain(&agent), "{full}\n{agent}");
-    }
-
-    #[test]
-    fn channels_says_when_the_server_stops_under_the_rule_in_force() {
-        let said = |tailscale: Value, idle: Value| {
-            render_command_result_to_text(&CommandResult::success(
-                "dashboard",
-                json!({"url": "http://127.0.0.1:4000/w/k?n=1", "workspace_id": "w1",
-                       "opened": true, "tailscale": tailscale, "idle": idle}),
-            ))
-        };
-        assert!(
-            said(
-                json!(false),
-                json!({"stop_after_ms": null, "source": "tailscale"})
-            )
-            .ends_with(
-                "Opened in your browser. The server keeps running while Tailscale access is on."
-            ),
-            "a plain open reports Tailscale access that an earlier command turned on"
-        );
-        assert!(
-            said(
-                json!(false),
-                json!({"stop_after_ms": 1_800_000, "source": "setting"})
-            )
-            .ends_with(
-                "The server stops 30 minutes after the last tab closes, as set with `--idle`."
-            )
-        );
-        assert_eq!(
-            said(
-                json!("off"),
-                json!({"stop_after_ms": null, "source": "setting"})
-            ),
-            "Channels Tailscale access is off. The owned Serve handler has been removed.\nThe server keeps running with no tab open, as set with `--idle never`."
-        );
-        assert!(said(json!(false), json!(null)).ends_with("Opened in your browser."));
-    }
-
-    #[test]
-    fn a_terminal_too_narrow_for_the_code_gets_the_link_and_the_width_to_use() {
-        let tailnet = channels(TAILNET_LINK, true, false);
-        let width = crate::qr::terminal_code(TAILNET_LINK).unwrap().columns + QR_INDENT.len();
-        let fitting = render_command_result_to_text_within(&tailnet, Some(width));
-        assert!(fitting.contains('\u{1b}'), "{fitting}");
-        assert_eq!(
-            render_command_result_to_text_within(&tailnet, Some(width - 1)),
-            format!(
-                "Namedrop dashboard for workspace w1 is live:\n  {TAILNET_LINK}\nOpen that URL on a device signed in to your Tailscale account within 10 minutes; it works once. The server keeps running while Tailscale access is on.\nThis terminal is too narrow for a QR code to scan. Widen it to {width} columns and run the command again."
-            )
         );
     }
 

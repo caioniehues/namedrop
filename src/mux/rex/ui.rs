@@ -111,10 +111,18 @@ fn readback(record: &Value, keymap: &Value, about: Result<Value, Fault>) -> Valu
         .filter_map(|a| {
             let key = a.key?;
             let action = format!("namedrop_{}", a.name);
+            let (expected_mode, expected_key) = match key.split_once('/') {
+                Some((mode, chord)) => (Some(mode), chord),
+                None => (None, key),
+            };
             let on_key: Vec<_> = bindings
                 .iter()
                 .filter(|b| {
-                    b["keys"] == json!([key]) && b["mode"].as_str().is_none_or(str::is_empty)
+                    let mode_matches = match expected_mode {
+                        Some(mode) => b["mode"].as_str() == Some(mode),
+                        None => b["mode"].as_str().is_none_or(str::is_empty),
+                    };
+                    mode_matches && b["keys"] == json!([expected_key])
                 })
                 .collect();
             let bound = on_key.iter().any(|b| b["action"] == action);
@@ -172,12 +180,12 @@ mod tests {
             .collect();
         actions.extend([json!({"name":"namedrop_about"}), json!({"name":"mine"})]);
         json!({"config":{"path":"/cfg/init.lua", "exists":true}, "actions":actions, "bindings":[
-            {"keys":["alt+shift+cmd+i"], "action":"not_available", "source":"init.lua:9"},
-            {"keys":["alt+shift+cmd+i"], "action":"namedrop_name", "source":"namedrop.lua:39"},
-            {"keys":["alt+shift+cmd+m"], "action":"mine", "source":"init.lua:3"},
-            {"keys":["alt+shift+cmd+m"], "action":"namedrop_manage", "source":"namedrop.lua:39"},
-            {"keys":["alt+shift+cmd+h"], "mode":"resize", "action":"mine", "source":"init.lua:4"},
-            {"keys":["alt+shift+cmd+h"], "action":"namedrop_doctor", "source":"namedrop.lua:39"}
+            {"keys":["i"], "mode":"namedrop", "action":"not_available", "source":"init.lua:9"},
+            {"keys":["i"], "mode":"namedrop", "action":"namedrop_name", "source":"namedrop.lua:39"},
+            {"keys":["m"], "mode":"namedrop", "action":"mine", "source":"init.lua:3"},
+            {"keys":["m"], "mode":"namedrop", "action":"namedrop_manage", "source":"namedrop.lua:39"},
+            {"keys":["h"], "mode":"resize", "action":"mine", "source":"init.lua:4"},
+            {"keys":["h"], "mode":"namedrop", "action":"namedrop_doctor", "source":"namedrop.lua:39"}
         ], "diagnostics":[]})
     }
 
@@ -259,7 +267,7 @@ mod tests {
     fn ui_keys_distinguish_effective_shadowed_and_skipped_bindings() {
         let report = readback(&record(), &keymap(), Ok(about()));
         let keys = report["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 6);
         // A newer binding of an action no file defines shadows the key too.
         assert_eq!(keys[0]["status"], "shadowed");
         assert_eq!(keys[0]["source"], "init.lua:9");
@@ -267,9 +275,10 @@ mod tests {
         assert_eq!(keys[1]["status"], "shadowed");
         assert_eq!(keys[1]["source"], "init.lua:3");
         assert_eq!(keys[1]["effective_action"], "mine");
-        assert_eq!(keys[2]["status"], "in_effect");
-        assert_eq!(keys[3]["status"], "not_bound");
+        assert_eq!(keys[2]["status"], "not_bound");
+        assert_eq!(keys[3]["status"], "in_effect");
         assert_eq!(keys[4]["status"], "not_bound");
+        assert_eq!(keys[5]["status"], "not_bound");
         let mut map = keymap();
         map["bindings"].as_array_mut().unwrap().remove(0);
         let report = readback(&record(), &map, Ok(about()));
@@ -278,7 +287,7 @@ mod tests {
             let mut map = keymap();
             map["bindings"].as_array_mut().unwrap().insert(
                 0,
-                json!({"keys":["alt+shift+cmd+i"],"action":client_action,"source":"init.lua:20"}),
+                json!({"keys":["i"],"mode":"namedrop","action":client_action,"source":"init.lua:20"}),
             );
             let report = readback(&record(), &map, Ok(about()));
             assert_eq!(report["keys"][0]["status"], "shadowed");

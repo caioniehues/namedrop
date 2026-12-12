@@ -18,8 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// One host turn, by the id both of its hooks carry: Claude Code's
-/// `prompt_id` or Codex's `turn_id`.
+/// One host turn, by the id its hooks carry (`prompt_id` or `turn_id`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct HostTurn(String);
@@ -28,8 +27,8 @@ impl HostTurn {
     /// `None` unless exactly one of the two ids is present and non-blank.
     pub fn from_ids(prompt_id: Option<&str>, turn_id: Option<&str>) -> Option<Self> {
         let identity = match (prompt_id, turn_id) {
-            (Some(id), None) if !id.trim().is_empty() => format!("claude:{id}"),
-            (None, Some(id)) if !id.trim().is_empty() => format!("codex:{id}"),
+            (Some(id), None) if !id.trim().is_empty() => format!("prompt:{id}"),
+            (None, Some(id)) if !id.trim().is_empty() => format!("turn:{id}"),
             _ => return None,
         };
         Some(Self(crate::lower_hex(&Sha256::digest(identity))))
@@ -232,19 +231,19 @@ pub(crate) fn claim_for(
     })
 }
 
-/// What one Claude Code turn's transcript records say about its background
-/// work: those that carry its `promptId`.
+/// What one turn's transcript records say about its background work: those
+/// that carry its `promptId`.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct TurnTasks {
     /// The tasks the turn started, or `None` when its first record is not in
     /// what was read, so a start may be missing.
     pub started: Option<Vec<String>>,
-    /// The task the turn's own prompt says ended. A notice Claude Code
-    /// queued into a turn about something else never counts.
+    /// The task the turn's own prompt says ended. A notice the host queued
+    /// into a turn about something else never counts.
     pub notified: Vec<String>,
     /// The subagents whose latest notice in what was read, in any turn, says
-    /// they only paused. Claude Code's queue logs every notice and hand-back
-    /// as it arrives, also one that reaches no prompt before this Stop.
+    /// they only paused. The host's queue logs every notice and hand-back as
+    /// it arrives, also one that reaches no prompt before this Stop.
     pub paused: Vec<String>,
     /// The tasks whose latest notice or hand-back in what was read, in any
     /// turn, says they ended.
@@ -307,9 +306,9 @@ pub fn turn_tasks(transcript: &[u8], whole: bool, prompt_id: &str) -> TurnTasks 
 /// Whether the transcript at `path` shows that `prompt`, which says a task
 /// ended, opened turn `prompt_id`: reading back from its end, the first record
 /// that names a turn names an earlier one, with none of this turn's after it
-/// but the prompt's own and the meta companion Claude Code may write before
-/// it. It is false when the transcript can't show it. It reads a small tail
-/// first, and more only while no record names a turn.
+/// but the prompt's own and any meta companion the host may write before it.
+/// It is false when the transcript can't show it. It reads a small tail first,
+/// and more only while no record names a turn.
 pub fn notice_opens_turn(path: &Path, prompt_id: &str, prompt: &str) -> bool {
     let ended = task_news(prompt).and_then(TaskNews::ended);
     let Some(task) = ended.filter(|_| !prompt_id.is_empty()) else {
@@ -373,8 +372,8 @@ pub fn notice_opens_turn(path: &Path, prompt_id: &str, prompt: &str) -> bool {
     false
 }
 
-/// The task a Claude Code task notice is about: the `task-id` element that
-/// opens it, never one quoted in its result.
+/// The task a host task notice is about: the `task-id` element that opens it,
+/// never one quoted in its result.
 pub(crate) fn notice_task(text: &str) -> Option<&str> {
     let (id, _) = text
         .trim_start()
@@ -385,16 +384,16 @@ pub(crate) fn notice_task(text: &str) -> Option<&str> {
     Some(id.trim()).filter(|id| !id.is_empty())
 }
 
-/// How Claude Code 2.1.310 to 2.1.322 marks the notice of a subagent that
-/// stopped while background work of its own still ran: the summary's ending
-/// and the note's opening. The notice's status is `completed` all the same,
-/// and no field of its prompt or transcript record carries the mark.
+/// How the host marks the notice of a subagent that stopped while background
+/// work of its own still ran: the summary's ending and the note's opening. The
+/// notice's status is `completed` all the same, and no field of its prompt or
+/// transcript record carries the mark.
 const WAITING_SUMMARY: &str = " is waiting on its own background work</summary>";
 const WAITING_NOTE: &str =
     "<note>This agent stopped with background work of its own still running.";
 
 /// Whether a task notice says its subagent only paused: the task goes on, and
-/// the same task reports again. Only what Claude Code wrote ahead of the
+/// the same task reports again. Only what the host wrote ahead of the
 /// subagent's result counts, never the result's own words. The result
 /// element starts a line; the summary quotes the subagent's description, which
 /// may name one.
@@ -405,10 +404,9 @@ fn notice_is_interim(notice: &str) -> bool {
     ahead.contains(WAITING_SUMMARY) || ahead.contains(WAITING_NOTE)
 }
 
-/// How Claude Code 2.1.322 frames a subagent's final report in the prompt
-/// that hands it back to the session that started the subagent: the frame's
-/// first line opens with these words, and every line of the report after it
-/// is indented.
+/// How the host frames a subagent's final report in the prompt that hands it
+/// back to the session that started the subagent: the frame's first line opens
+/// with these words, and every line of the report after it is indented.
 const HAND_BACK: &str = "[Subagent hand-back] The text below is the final report of a subagent this session delegated to.";
 
 /// The subagent whose final report a prompt hands back: the sender its frame
@@ -427,15 +425,15 @@ fn hand_back_task(prompt: &str) -> Option<&str> {
     (framed && !id.is_empty()).then_some(id)
 }
 
-/// What a Claude Code prompt says about one background task.
+/// What a host prompt says about one background task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TaskNews<'a> {
     /// It ended: the prompt is its task notice, or hands back a subagent's
-    /// final report in Claude Code's own frame.
+    /// final report in the host's own frame.
     Ended(&'a str),
     /// A subagent stopped while background work of its own still ran. It has
-    /// not finished and reports again, though Claude Code no longer lists it
-    /// as running.
+    /// not finished and reports again, though the host no longer lists it as
+    /// running.
     Paused(&'a str),
 }
 
@@ -457,8 +455,8 @@ pub(crate) fn task_news(prompt: &str) -> Option<TaskNews<'_>> {
 }
 
 /// The task a transcript record's prompt says ended. A hand-back counts by
-/// the mark Claude Code puts in its record's `origin`, never by its text, so
-/// a prompt the person typed is never one.
+/// the mark the host puts in its record's `origin`, never by its text, so a
+/// prompt the person typed is never one.
 fn record_ended_task(record: &Value) -> Option<&str> {
     if record["type"] != "user" {
         return None;
@@ -518,9 +516,9 @@ pub(crate) struct Claim {
     /// The background tasks a held claim waits for.
     #[serde(default)]
     pub awaits: Vec<String>,
-    /// The subagents Claude Code said stopped with background work of their
-    /// own running. One this claim waits for counts as running until a prompt
-    /// says it ended.
+    /// The subagents the host said stopped with background work of their own
+    /// running. One this claim waits for counts as running until a prompt says
+    /// it ended.
     #[serde(default)]
     pub paused: Vec<String>,
     /// When a claim that a task's notice or a helper's answer woke was first
@@ -584,7 +582,7 @@ pub(crate) enum LeaveReason {
 pub struct StopFacts {
     pub session: String,
     pub turn: Option<HostTurn>,
-    /// The background tasks Claude Code listed as running or pending.
+    /// The background tasks the host listed as running or pending.
     pub running_tasks: Vec<String>,
     /// The tasks this turn put in the background, from its transcript.
     pub started_tasks: Vec<String>,
@@ -603,8 +601,8 @@ pub struct StopFacts {
 impl StopFacts {
     /// The running work a claim's final message may be waiting for: what its
     /// turn started, and what it was already held for. Work started earlier,
-    /// and Claude Code's own background tasks, never answer this delivery.
-    /// A paused subagent is running work Claude Code no longer lists, until
+    /// and the host's own background tasks, never answer this delivery.
+    /// A paused subagent is running work the host no longer lists, until
     /// this turn's own prompt says it ended.
     fn awaited(&self, claim: &Claim) -> Vec<String> {
         let paused = claim
@@ -874,20 +872,6 @@ pub(crate) enum AnswerClaim {
     Neither,
 }
 
-/// `session`'s claim on `attempt`, read without the lock.
-fn find_claim(
-    state: &Path,
-    namespace: &crate::StateNamespace,
-    session: &crate::AgentSessionId,
-    attempt: &crate::DeliveryAttemptId,
-) -> (PathBuf, Option<Claim>) {
-    let directory = session_directory(state, &namespace.session_socket_id, session.as_str());
-    let claim = read_claims(&directory)
-        .into_iter()
-        .find(|claim| claim.attempt_id == *attempt && claim.namespace == *namespace);
-    (directory, claim)
-}
-
 /// What `session`'s claim says at `now_ms` about its answer to `attempt`.
 /// An open claim is decided by its Stop's worker within `STOPPED_GRACE_MS`
 /// of the Stop, or by a Stop that arrives within `STOP_ARRIVAL_GRACE_MS` of
@@ -949,18 +933,6 @@ pub(crate) fn answer_claim<E>(
     } else {
         AnswerClaim::Neither
     })
-}
-
-/// Whether `session`'s claim holds its answer to `attempt`.
-pub(crate) fn answer_held(
-    state: &Path,
-    namespace: &crate::StateNamespace,
-    session: &crate::AgentSessionId,
-    attempt: &crate::DeliveryAttemptId,
-) -> bool {
-    find_claim(state, namespace, session, attempt)
-        .1
-        .is_some_and(|claim| claim.state == ClaimState::Left(LeaveReason::Held))
 }
 
 /// The attempts in `namespace` whose claims of `session` still wait for a
@@ -1301,7 +1273,7 @@ impl Claim {
         self.set(ClaimState::Open, at_ms);
     }
 
-    /// Records that Claude Code said subagent `task` only paused. Whether
+    /// Records that the host said subagent `task` only paused. Whether
     /// the claim waits for it is the Stop's to say: an open or woken claim's
     /// turn may have started it.
     fn note_paused(&mut self, task: &str) {
@@ -1839,7 +1811,7 @@ pub fn settle_at_stop(
         }
         let current = claim.state == ClaimState::Open && stop.turn.as_ref() == Some(&claim.turn);
         let (facts, helpers) = if current {
-            settle_facts(state, &stop.session, claim, now_ms)
+            settle_facts(state, claim, now_ms)
         } else {
             (SettleFacts::default(), Vec::new())
         };
@@ -1906,12 +1878,7 @@ impl Claim {
 /// session still waits to have answered: those its turn sent, and those it
 /// was held on before a notice or an answer woke it. A request another turn
 /// sent in between is that turn's, and its answer is that turn's too.
-fn settle_facts(
-    state: &Path,
-    session: &str,
-    claim: &Claim,
-    now_ms: u64,
-) -> (SettleFacts, Vec<crate::MessageId>) {
+fn settle_facts(state: &Path, claim: &Claim, now_ms: u64) -> (SettleFacts, Vec<crate::MessageId>) {
     let (disposition, helpers) = crate::StateStore::open_read_only(state)
         .ok()
         .flatten()
@@ -1946,12 +1913,7 @@ fn settle_facts(
         .unwrap_or_default();
     let facts = SettleFacts {
         disposition,
-        explicit_pending: crate::deferred_commands::settle_queued(
-            state,
-            &claim.namespace.session_socket_id,
-            session,
-            claim.attempt_id.as_str(),
-        ),
+        explicit_pending: false,
         waiting: !helpers.is_empty(),
     };
     (facts, helpers)
@@ -2057,5 +2019,3 @@ fn progress_note(
 #[cfg(test)]
 #[path = "final_reply_tests.rs"]
 mod tests;
-#[cfg(test)]
-pub(crate) use tests::hold_answer;

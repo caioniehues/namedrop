@@ -87,17 +87,12 @@ UPDATE pane_addresses SET persona = (
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum MessageAppendMode {
     Normal,
-    PendingChannel,
-    DirectMessage,
     Reminder,
 }
 
 mod bridge;
-pub(crate) mod channel_routing;
-mod deferred_commands;
 mod delivery_pointer;
 pub(crate) use delivery_pointer::DeliveryPointer;
-pub(crate) mod direct_messages;
 mod final_reply;
 mod reminders;
 pub(crate) use bridge::{EnvoyOrigin, ForwardedCopy};
@@ -105,25 +100,17 @@ pub(crate) use groups::addressed_recipients;
 mod coordination;
 mod coordination_bridge;
 mod coordination_ownership;
-pub(crate) mod coordination_review;
-pub mod dashboard;
 #[cfg(test)]
 mod dismissal_tests;
 mod missing_disposition;
-pub(crate) use missing_disposition::{LostSettle, SessionGone};
-mod operator;
-mod relay_author;
 pub(crate) use coordination::WakeReadiness;
 pub(crate) use coordination_bridge::TrackedMessage;
 pub(crate) use coordination_ownership::CoordinationRole;
-#[cfg(test)]
-pub(crate) use relay_author::TO_RELAY_AUTHORS;
-pub(crate) use relay_author::{RelayAuthor, RelayOrigin, RelayRecipient, Relayed, ToRelayAuthor};
+pub(crate) use missing_disposition::LostSettle;
 mod groups;
 mod handoff;
 mod terminal;
 mod terminal_relay;
-pub(crate) use terminal_relay::is_progress_note;
 #[cfg(test)]
 pub(crate) use terminal_relay::tests::{seed_flagged_relay, seed_unanswered};
 
@@ -131,6 +118,13 @@ pub struct StateStore {
     connection: Connection,
     state_directory: PathBuf,
     read_only: bool,
+}
+
+impl StateStore {
+    pub(crate) fn set_busy_timeout(&self, timeout: Duration) -> Result<(), StoreError> {
+        self.connection.busy_timeout(timeout)?;
+        Ok(())
+    }
 }
 
 /// What already holds an alias in one space. Every claim blocks a new address.
@@ -550,16 +544,6 @@ impl StateTransaction<'_> {
             .map_err(Into::into)
     }
 
-    pub(crate) fn any_activated_worktrees(&self) -> Result<bool, StoreError> {
-        self.transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM worktrees WHERE activated=1 AND deactivated=0)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
-    }
-
     pub fn worktree_state(
         &self,
         namespace: &StateNamespace,
@@ -693,7 +677,6 @@ impl StateTransaction<'_> {
         draft: &PaneAddressDraft,
         attribution: &MutationAttribution,
     ) -> Result<PaneAddressRecord, StoreError> {
-        operator::refuse_reserved_creation(draft)?;
         crate::validate_alias(&draft.alias).map_err(StoreError::invalid_input)?;
         self.refuse_claimed_alias(namespace, &draft.alias)?;
         self.transaction.execute(
@@ -881,7 +864,6 @@ impl StateTransaction<'_> {
         disabled: bool,
         attribution: &MutationAttribution,
     ) -> Result<PaneAddressRecord, StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let changed = self.transaction.execute(
             "UPDATE pane_addresses SET collaboration_disabled = ?4
              WHERE session_socket_id = ?1 AND worktree_id = ?2
@@ -1107,12 +1089,6 @@ impl StateTransaction<'_> {
         namespace: &StateNamespace,
         address_id: &PaneAddressId,
     ) -> Result<Option<RoutingAddressSnapshot>, StoreError> {
-        if let Some(operator) = self.operator_snapshot(namespace, address_id)? {
-            return Ok(Some(operator));
-        }
-        if let Some(relay_author) = self.relay_author_snapshot(namespace, address_id)? {
-            return Ok(Some(relay_author));
-        }
         let found = self
             .transaction
             .query_row(
@@ -1205,7 +1181,6 @@ impl StateTransaction<'_> {
         pane_id: &str,
         tab_id: &str,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         if pane_id.is_empty() || tab_id.is_empty() {
             return Err(StoreError::invalid_input(
                 "pane and tab identities are required for a binding location",
@@ -1239,7 +1214,6 @@ impl StateTransaction<'_> {
         pane_id: &str,
         attribution: &MutationAttribution,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         self.transaction.execute(
             "INSERT INTO pane_bindings (
                 session_socket_id, worktree_id, binding_id, address_id, pane_id,
@@ -1278,7 +1252,6 @@ impl StateTransaction<'_> {
         pane_id: &str,
         attribution: &MutationAttribution,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let pane_owner = self
             .transaction
             .query_row(
@@ -1395,7 +1368,6 @@ impl StateTransaction<'_> {
         address_id: &PaneAddressId,
         attribution: &MutationAttribution,
     ) -> Result<bool, StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let changed = self.transaction.execute(
             "UPDATE pane_bindings
              SET active = 0, unbound_at_ms = ?4
@@ -1432,7 +1404,6 @@ impl StateTransaction<'_> {
         status: &str,
         attribution: &MutationAttribution,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let bound = self
             .transaction
             .query_row(
@@ -1536,7 +1507,6 @@ impl StateTransaction<'_> {
         nonce: &str,
         attribution: &MutationAttribution,
     ) -> Result<IntegrationChallenge, StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         if registration_id.starts_with(crate::INTEGRATION_PACKAGE_ATTENTION_SOURCE_PREFIX) {
             return Err(StoreError::invalid_input(
                 "registration id uses the reserved integration-package Attention namespace",
@@ -1642,7 +1612,6 @@ impl StateTransaction<'_> {
         capabilities: &[String],
         attribution: &MutationAttribution,
     ) -> Result<IntegrationRegistration, StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let current_session = self.current_agent_session(namespace, address_id)?;
         if current_session != *agent_session_id {
             return Err(StoreError::invalid_input(
@@ -1806,111 +1775,6 @@ impl StateTransaction<'_> {
             .ok_or_else(|| {
                 StoreError::invalid_input("Integration Registration challenge does not exist")
             })
-    }
-
-    pub(crate) fn claim_integration_challenge_prompt(
-        &mut self,
-        namespace: &StateNamespace,
-        registration_id: &str,
-        attribution: &MutationAttribution,
-    ) -> Result<bool, StoreError> {
-        if self.integration_challenge_transition(namespace, registration_id)?
-            != TransitionKind::Challenged
-        {
-            return Ok(false);
-        }
-        self.append_transition(
-            namespace,
-            TransitionEntityKind::IntegrationRegistration,
-            registration_id,
-            TransitionKind::Dispatching,
-            attribution,
-        )?;
-        Ok(true)
-    }
-
-    pub(crate) fn mark_integration_challenge_invoked(
-        &mut self,
-        namespace: &StateNamespace,
-        address_id: &PaneAddressId,
-        agent_session_id: &crate::AgentSessionId,
-        attribution: &MutationAttribution,
-    ) -> Result<(), StoreError> {
-        let registration_id = self
-            .transaction
-            .query_row(
-                "SELECT r.registration_id
-                 FROM integration_registrations r
-                 WHERE r.session_socket_id = ?1 AND r.worktree_id = ?2
-                   AND r.address_id = ?3 AND r.agent_session_id = ?4 AND r.active = 0
-                   AND (
-                       SELECT t.transition_kind
-                       FROM transition_facts t
-                       WHERE t.session_socket_id = r.session_socket_id
-                         AND t.worktree_id = r.worktree_id
-                         AND t.entity_kind = 'integration_registration'
-                         AND t.entity_id = r.registration_id
-                       ORDER BY t.worktree_order DESC LIMIT 1
-                   ) IN ('dispatching', 'submitted')
-                 ORDER BY r.rowid DESC LIMIT 1",
-                params![
-                    namespace.session_socket_id,
-                    namespace.space_id.as_str(),
-                    address_id.as_str(),
-                    agent_session_id.as_str(),
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if let Some(registration_id) = registration_id {
-            self.append_transition(
-                namespace,
-                TransitionEntityKind::IntegrationRegistration,
-                &registration_id,
-                TransitionKind::Invoked,
-                attribution,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish_integration_challenge_prompt(
-        &mut self,
-        namespace: &StateNamespace,
-        registration_id: &str,
-        outcome: TransitionKind,
-        attribution: &MutationAttribution,
-    ) -> Result<(), StoreError> {
-        if !matches!(
-            outcome,
-            TransitionKind::Challenged | TransitionKind::Submitted
-        ) {
-            return Err(StoreError::invalid_input(
-                "invalid Integration Registration challenge prompt outcome",
-            ));
-        }
-        let current = self.integration_challenge_transition(namespace, registration_id)?;
-        if matches!(
-            current,
-            TransitionKind::Registered
-                | TransitionKind::Invoked
-                | TransitionKind::Failed
-                | TransitionKind::Expired
-        ) {
-            return Ok(());
-        }
-        if current != TransitionKind::Dispatching {
-            return Err(StoreError::invalid_input(
-                "Integration Registration challenge prompt is not dispatching",
-            ));
-        }
-        self.append_transition(
-            namespace,
-            TransitionEntityKind::IntegrationRegistration,
-            registration_id,
-            outcome,
-            attribution,
-        )
     }
 
     fn current_agent_session(
@@ -2159,7 +2023,6 @@ impl StateTransaction<'_> {
         replacement_alias: &str,
         attribution: &MutationAttribution,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         crate::validate_alias(replacement_alias).map_err(StoreError::invalid_input)?;
         self.refuse_claimed_alias(namespace, replacement_alias)?;
         let previous_alias = self.transaction.query_row(
@@ -2241,7 +2104,6 @@ impl StateTransaction<'_> {
         address_id: &PaneAddressId,
         alias: &str,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         crate::validate_alias(alias).map_err(StoreError::invalid_input)?;
         let changed = self.transaction.execute(
             "UPDATE pane_roles
@@ -2273,7 +2135,6 @@ impl StateTransaction<'_> {
         address_id: &PaneAddressId,
         persona: Option<&str>,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         if let Some(description) = persona {
             crate::validate_persona(description).map_err(StoreError::invalid_input)?;
             if self.pane_type(namespace, address_id)? == crate::PaneType::Terminal {
@@ -2365,7 +2226,6 @@ impl StateTransaction<'_> {
         address_id: &PaneAddressId,
         attribution: &MutationAttribution,
     ) -> Result<(), StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let outstanding: i64 = self.transaction.query_row(
             "SELECT COUNT(*) FROM mailbox_deliveries
              WHERE session_socket_id = ?1 AND worktree_id = ?2
@@ -2419,7 +2279,6 @@ impl StateTransaction<'_> {
         address_id: &PaneAddressId,
         attribution: &MutationAttribution,
     ) -> Result<Vec<String>, StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         self.retire_pane_address(namespace, address_id, attribution)?;
         let aliases = {
             let mut statement = self.transaction.prepare(
@@ -2454,7 +2313,6 @@ impl StateTransaction<'_> {
         address_id: &PaneAddressId,
         attribution: &MutationAttribution,
     ) -> Result<Vec<String>, StoreError> {
-        operator::refuse_pane_mutation(address_id)?;
         let attempt_ids = {
             let mut statement = self.transaction.prepare(
                 "SELECT a.attempt_id
@@ -2641,131 +2499,6 @@ impl StateTransaction<'_> {
             ],
             |row| row.get(0),
         )?)
-    }
-
-    pub(crate) fn preferred_router_host(&self) -> Result<Option<crate::AgentRuntime>, StoreError> {
-        let runtime = self
-            .transaction
-            .query_row(
-                "SELECT runtime FROM integration_registrations
-             WHERE active = 1 AND runtime IN ('claude-code', 'codex')
-             ORDER BY CASE runtime WHEN 'claude-code' THEN 0 ELSE 1 END LIMIT 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(runtime.map(|runtime| {
-            if runtime == "claude-code" {
-                crate::AgentRuntime::ClaudeCode
-            } else {
-                crate::AgentRuntime::Codex
-            }
-        }))
-    }
-
-    pub(crate) fn thread_agent_participants(
-        &self,
-        namespace: &StateNamespace,
-        thread: &ThreadId,
-    ) -> Result<Vec<RoutingAddressSnapshot>, StoreError> {
-        let mut statement = self.transaction.prepare(
-            "SELECT p.address_id FROM thread_participants p
-             JOIN pane_addresses a USING (session_socket_id, worktree_id, address_id)
-             LEFT JOIN space_envoys e USING (session_socket_id, worktree_id, address_id)
-             WHERE p.session_socket_id = ?1 AND p.worktree_id = ?2 AND p.thread_id = ?3
-               AND a.retired = 0 AND a.pane_type = 'agent'
-               AND (e.address_id IS NULL OR EXISTS (
-                   SELECT 1 FROM pane_addresses origin
-                   WHERE origin.session_socket_id = p.session_socket_id
-                     AND origin.worktree_id = e.origin_space_id
-                     AND origin.address_id = e.origin_address_id
-                     AND origin.retired = 0 AND origin.pane_type = 'agent'))
-             ORDER BY p.participant_order",
-        )?;
-        let ids = statement
-            .query_map(
-                params![
-                    namespace.session_socket_id,
-                    namespace.space_id.as_str(),
-                    thread.as_str()
-                ],
-                |row| row.get::<_, String>(0).map(PaneAddressId::new),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut participants = Vec::new();
-        for id in ids {
-            if self.is_operator_address(namespace, &id)? {
-                continue;
-            }
-            if let Some(origin) = self.envoy_origin(namespace, &id)? {
-                let home = StateNamespace::new(&namespace.session_socket_id, origin.space);
-                if self.is_operator_address(&home, &origin.address_id)? {
-                    continue;
-                }
-            }
-            if let Some(participant) = self.optional_routing_address_by_id(namespace, &id)? {
-                participants.push(participant);
-            }
-        }
-        Ok(participants)
-    }
-
-    pub(crate) fn channel_mentioned(
-        &self,
-        namespace: &StateNamespace,
-        source: &str,
-    ) -> Result<Vec<String>, StoreError> {
-        let mentions = crate::message::context_mentions(source);
-        Ok(self
-            .channel_members(namespace)?
-            .into_iter()
-            .filter(|member| {
-                mentions
-                    .iter()
-                    .any(|mention| mention.workspace.is_none() && mention.alias == member.alias)
-            })
-            .map(|member| member.alias)
-            .collect())
-    }
-
-    pub(crate) fn channel_members(
-        &self,
-        namespace: &StateNamespace,
-    ) -> Result<Vec<RoutingAddressSnapshot>, StoreError> {
-        let mut statement = self.transaction.prepare(
-            "SELECT a.address_id, c.alias, b.binding_id,
-                    (SELECT o.agent_session_id FROM agent_session_observations o
-                     WHERE o.session_socket_id = a.session_socket_id AND o.worktree_id = a.worktree_id
-                       AND o.address_id = a.address_id AND o.observed_at_ms >= b.bound_at_ms
-                     ORDER BY o.observed_at_ms DESC, o.rowid DESC LIMIT 1)
-             FROM pane_addresses a
-             JOIN alias_claims c USING (session_socket_id, worktree_id, address_id)
-             LEFT JOIN pane_bindings b ON b.session_socket_id = a.session_socket_id
-               AND b.worktree_id = a.worktree_id AND b.address_id = a.address_id AND b.active = 1
-             WHERE a.session_socket_id = ?1 AND a.worktree_id = ?2
-               AND a.retired = 0 AND a.collaboration_disabled = 0 AND a.pane_type = 'agent'
-               AND a.address_id <> 'operator:local' AND c.claim_state = 'active' AND c.alias <> 'operator'
-               AND NOT EXISTS (SELECT 1 FROM space_envoys e WHERE e.session_socket_id = a.session_socket_id
-                   AND e.worktree_id = a.worktree_id AND e.address_id = a.address_id)
-             ORDER BY a.address_id")?;
-        Ok(statement
-            .query_map(
-                params![namespace.session_socket_id, namespace.space_id.as_str()],
-                |row| {
-                    Ok(RoutingAddressSnapshot {
-                        address_id: PaneAddressId::new(row.get::<_, String>(0)?),
-                        alias: row.get(1)?,
-                        pane_binding_id: row
-                            .get::<_, Option<String>>(2)?
-                            .map(crate::PaneBindingId::new),
-                        agent_session_id: row
-                            .get::<_, Option<String>>(3)?
-                            .filter(|id| !id.is_empty())
-                            .map(crate::AgentSessionId::new),
-                    })
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?)
     }
 
     fn channel_recap(
@@ -2976,10 +2709,7 @@ impl StateTransaction<'_> {
                     Some(modes) => modes,
                     None => {
                         let channel = self.channel_thread(namespace, &message.thread_id)?;
-                        let private = !channel
-                            && self
-                                .direct_message(namespace, &message.thread_id)?
-                                .is_some();
+                        let private = false;
                         thread_modes.insert(message.thread_id.clone(), (channel, private));
                         (channel, private)
                     }
@@ -3012,12 +2742,7 @@ impl StateTransaction<'_> {
                 .map(|asker| asker.address_id.clone());
             let body_mentions = crate::message::context_mentions(&body);
             let mentions = crate::message::context_mentions(&source);
-            let operator_selection = author_kind == ActorKind::Human.as_str()
-                && self.is_operator_address(namespace, &author.address_id)?
-                && (channel_thread
-                    || self
-                        .channel_routing_state(namespace, &message_id)?
-                        .is_some());
+            let _ = (&author_kind, &message_id);
             let asked_addresses = recipients
                 .iter()
                 .filter(|recipient| {
@@ -3026,8 +2751,7 @@ impl StateTransaction<'_> {
                             mention.workspace.is_none() && mention.alias == recipient.alias
                         })
                     };
-                    operator_selection
-                        || named(&body_mentions)
+                    named(&body_mentions)
                         || (returned_to.as_ref() != Some(&recipient.address_id) && named(&mentions))
                 })
                 .map(|recipient| recipient.address_id.clone())
@@ -3091,15 +2815,7 @@ impl StateTransaction<'_> {
         bridged_from: Option<&bridge::BridgeOrigin<'_>>,
         mode: MessageAppendMode,
     ) -> Result<MessageReceipt, StoreError> {
-        let pending_channel = mode == MessageAppendMode::PendingChannel;
-        if draft.grammar_version == direct_messages::GRAMMAR
-            && draft.in_reply_to.is_none()
-            && mode != MessageAppendMode::DirectMessage
-        {
-            return Err(StoreError::invalid_input(
-                "direct message roots require the private send operation",
-            ));
-        }
+        let _ = mode;
         let fingerprint = serde_json::to_string(&serde_json::json!({
             "in_reply_to": draft.in_reply_to.as_ref().map(MessageId::as_str),
             "author_address_id": draft.author_address_id.as_str(),
@@ -3141,18 +2857,11 @@ impl StateTransaction<'_> {
             }
             return self.message_receipt(namespace, &MessageId::new(message_id), true);
         }
-        if draft.recipients.is_empty()
-            && !((pending_channel
-                || (draft.grammar_version == "channel/v1" && draft.in_reply_to.is_none()))
-                && draft.author_kind == ActorKind::Human
-                && self.is_operator_address(namespace, &draft.author_address_id)?)
-        {
+        if draft.recipients.is_empty() {
             return Err(StoreError::invalid_input(
                 "a collaboration message needs at least one recipient".to_owned(),
             ));
         }
-        let direct_message =
-            self.validate_direct_message(namespace, draft, mode == MessageAppendMode::Reminder)?;
         let author_disabled = self.transaction.query_row(
             "SELECT collaboration_disabled
              FROM pane_addresses
@@ -3171,16 +2880,12 @@ impl StateTransaction<'_> {
             ));
         }
         // A copy's reply was already counted against the author's own thread.
-        let is_agent_reply = !direct_message
-            && bridged_from.is_none()
+        let is_agent_reply = bridged_from.is_none()
             && draft.author_kind == ActorKind::AgentSession
             && draft.in_reply_to.is_some()
             && !matches!(
                 draft.grammar_version.as_str(),
-                "result-set/v1"
-                    | "terminal-result/v1"
-                    | "reminder/v1"
-                    | relay_author::NOTICE_GRAMMAR
+                "result-set/v1" | "terminal-result/v1" | "reminder/v1"
             );
         let controls = self.thread_control_state(namespace, &draft.thread_id)?;
         if draft.in_reply_to.is_some()
@@ -3274,12 +2979,6 @@ impl StateTransaction<'_> {
             )?;
         }
         self.insert_message_recipients(namespace, draft, thread_order, attribution)?;
-        if draft.author_kind == ActorKind::Human
-            && draft.in_reply_to.is_some()
-            && self.is_operator_address(namespace, &draft.author_address_id)?
-        {
-            self.resolve_terminal_relay_attention(namespace, &draft.thread_id, attribution)?;
-        }
         self.append_transition(
             namespace,
             TransitionEntityKind::CollaborationMessage,
@@ -3399,16 +3098,10 @@ impl StateTransaction<'_> {
                 TransitionKind::Queued,
                 attribution,
             )?;
-            if self.is_operator_address(namespace, &recipient.address_id)?
-                || self.is_relay_author(namespace, &recipient.address_id)?
-                || (matches!(
-                    grammar,
-                    "terminal-result/v1"
-                        | "result-set/v1"
-                        | "mention-return/v1"
-                        | relay_author::NOTICE_GRAMMAR
-                ) && self.pane_type(namespace, &recipient.address_id)?
-                    == crate::PaneType::Terminal)
+            if matches!(
+                grammar,
+                "terminal-result/v1" | "result-set/v1" | "mention-return/v1"
+            ) && self.pane_type(namespace, &recipient.address_id)? == crate::PaneType::Terminal
             {
                 self.transaction.execute("UPDATE mailbox_deliveries SET state='settled' WHERE session_socket_id=?1 AND worktree_id=?2 AND delivery_id=?3",
                     params![namespace.session_socket_id,namespace.space_id.as_str(),recipient.delivery_id.as_str()])?;
@@ -5192,8 +4885,7 @@ impl StateTransaction<'_> {
         let head_delivery_id = self
             .transaction
             .query_row(
-                &format!(
-                    "SELECT d.delivery_id
+                "SELECT d.delivery_id
                  FROM mailbox_deliveries d
                  JOIN collaboration_messages m USING (
                      session_socket_id, worktree_id, message_id
@@ -5203,7 +4895,7 @@ impl StateTransaction<'_> {
                  )
                  WHERE d.session_socket_id = ?1 AND d.worktree_id = ?2
                    AND d.address_id = ?3 AND d.state = 'queued'
-                   AND (c.paused = 0 OR (c.reply_allowance = 0 AND {private})) AND c.stopped = 0
+                   AND c.paused = 0 AND c.stopped = 0
                    AND NOT EXISTS (
                        SELECT 1
                        FROM mailbox_deliveries earlier
@@ -5215,8 +4907,6 @@ impl StateTransaction<'_> {
                    )
                  ORDER BY d.mailbox_order
                  LIMIT 1",
-                    private = direct_messages::private_thread_sql("m")
-                ),
                 params![
                     namespace.session_socket_id,
                     namespace.space_id.as_str(),
@@ -5383,10 +5073,9 @@ impl StateTransaction<'_> {
             return Ok(None);
         }
         let controls_allow_delivery = self.transaction.query_row(
-            &format!(
-                "SELECT w.activated = 1 AND w.paused = 0 AND w.deactivated = 0
+            "SELECT w.activated = 1 AND w.paused = 0 AND w.deactivated = 0
                     AND p.collaboration_disabled = 0
-                    AND (c.paused = 0 OR (c.reply_allowance = 0 AND {private})) AND c.stopped = 0
+                    AND c.paused = 0 AND c.stopped = 0
              FROM mailbox_deliveries d
              JOIN collaboration_messages m USING (
                  session_socket_id, worktree_id, message_id
@@ -5401,8 +5090,6 @@ impl StateTransaction<'_> {
              JOIN worktrees w USING (session_socket_id, worktree_id)
              WHERE d.session_socket_id = ?1 AND d.worktree_id = ?2
                AND d.delivery_id = ?3 AND d.address_id = ?4",
-                private = direct_messages::private_thread_sql("m")
-            ),
             params![
                 namespace.session_socket_id,
                 namespace.space_id.as_str(),
@@ -5673,11 +5360,6 @@ impl StateTransaction<'_> {
                 Some(target) => self.message_route(namespace, target)?.reply_mode,
                 None => crate::DeliveryReplyMode::ReportToHuman,
             }
-        } else if self
-            .direct_message(namespace, &ThreadId::new(&thread_id))?
-            .is_some()
-        {
-            crate::DeliveryReplyMode::DirectMessage
         } else if !tracked_join
             && crate::DeliveryReplyMode::for_message_grammar(&grammar_version)
                 == crate::DeliveryReplyMode::AgentThread
@@ -5744,10 +5426,7 @@ impl StateTransaction<'_> {
             }
             None => false,
         };
-        let review_grants = self.review_grants_for_attempt(namespace, attempt_id)?;
-        if !review_grants.is_empty() {
-            permitted_operations.push("handoff.acknowledge-granted".to_owned());
-        }
+        let review_grants = Vec::new();
         let names_another_agent = grammar_version == "mention/v1"
             && self.person_post_names_another_agent(
                 namespace,
@@ -7656,12 +7335,6 @@ impl StoreError {
         Self::invalid_input(REPLY_LIMIT)
     }
 
-    /// Whether this is the Automatic Reply Limit's refusal, which a person's
-    /// message or Continue lifts, rather than another refusal.
-    pub(crate) fn is_reply_limit(&self) -> bool {
-        self.kind == StoreErrorKind::InvalidInput && self.message == REPLY_LIMIT
-    }
-
     pub fn kind(&self) -> StoreErrorKind {
         self.kind
     }
@@ -8941,427 +8614,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn channel_route_rejects_corrupt_parent_cycles() {
-        for parent in ["first", "second"] {
-            let directory = TestDirectory::new();
-            let mut store = StateStore::open(&directory.0).unwrap();
-            let ns = StateNamespace::for_space("socket", "workspace");
-            let at = MutationAttribution::new(ActorKind::Human, "test", 1);
-            store
-                .transaction(|tx| {
-                    tx.activate_worktree(&ns, &at)?;
-                    tx.ensure_operator_author(&ns, &at)?;
-                    tx.create_pane_address(
-                        &ns,
-                        &PaneAddressDraft {
-                            id: PaneAddressId::new("agent"),
-                            role_id: crate::PaneRoleId::new("agent"),
-                            role_name: "agent".to_owned(),
-                            role_description: "agent".to_owned(),
-                            alias: "agent".to_owned(),
-                        },
-                        &at,
-                    )?;
-                    let root = MessageDraft {
-                        thread_id: ThreadId::new("cycle-thread"),
-                        message_id: MessageId::new("root"),
-                        in_reply_to: None,
-                        author_address_id: PaneAddressId::new("operator:local"),
-                        author_kind: ActorKind::Human,
-                        author_alias_snapshot: "operator".to_owned(),
-                        author_agent_session_snapshot: None,
-                        request_id: "root".to_owned(),
-                        authored_source: "A channel statement.".to_owned(),
-                        body: "A channel statement.".to_owned(),
-                        grammar_version: "channel/v1".to_owned(),
-                        recipients: Vec::new(),
-                        context_references: Vec::new(),
-                    };
-                    tx.create_thread(&ns, &root.thread_id, "corrupt conversation", &at)?;
-                    tx.append_message(&ns, &root, &at)?;
-                    for (id, in_reply_to) in [("first", "root"), ("second", "first")] {
-                        tx.append_message(
-                            &ns,
-                            &MessageDraft {
-                                message_id: MessageId::new(id),
-                                request_id: id.to_owned(),
-                                in_reply_to: Some(MessageId::new(in_reply_to)),
-                                author_address_id: PaneAddressId::new("agent"),
-                                author_kind: ActorKind::AgentSession,
-                                author_alias_snapshot: "agent".to_owned(),
-                                grammar_version: "mention/v1".to_owned(),
-                                recipients: vec![crate::MessageRecipientDraft {
-                                    address_id: PaneAddressId::new("operator:local"),
-                                    alias_snapshot: "operator".to_owned(),
-                                    agent_session_snapshot: None,
-                                    delivery_id: crate::DeliveryId::new(format!("delivery-{id}")),
-                                }],
-                                ..root.clone()
-                            },
-                            &at,
-                        )?;
-                    }
-                    tx.message_route(&ns, &MessageId::new("second"))?;
-                    tx.transaction
-                        .execute_batch("DROP TRIGGER immutable_messages_update")?;
-                    tx.transaction.execute(
-                        "UPDATE collaboration_messages SET in_reply_to=?1 WHERE message_id='first'",
-                        [parent],
-                    )?;
-                    let error = tx
-                        .message_route(&ns, &MessageId::new("second"))
-                        .expect_err("corrupt parent cycle must be refused");
-                    assert_eq!(error.kind(), StoreErrorKind::Internal);
-                    assert_eq!(error.message(), "reply ancestry contains a cycle");
-                    Ok(())
-                })
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn channel_route_handles_4096_parent_replies_on_dashboard_stack() {
-        std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                let directory = TestDirectory::new();
-                let mut store = StateStore::open(&directory.0).unwrap();
-                let ns = StateNamespace::for_space("socket", "workspace");
-                let at = MutationAttribution::new(ActorKind::Human, "test", 1);
-                store
-                    .transaction(|tx| {
-                        tx.activate_worktree(&ns, &at)?;
-                        tx.ensure_operator_author(&ns, &at)?;
-                        tx.create_pane_address(
-                            &ns,
-                            &PaneAddressDraft {
-                                id: PaneAddressId::new("agent"),
-                                role_id: crate::PaneRoleId::new("agent"),
-                                role_name: "agent".to_owned(),
-                                role_description: "agent".to_owned(),
-                                alias: "agent".to_owned(),
-                            },
-                            &at,
-                        )?;
-                        let mut message = MessageDraft {
-                            thread_id: ThreadId::new("deep-thread"),
-                            message_id: MessageId::new("root"),
-                            in_reply_to: None,
-                            author_address_id: PaneAddressId::new("operator:local"),
-                            author_kind: ActorKind::Human,
-                            author_alias_snapshot: "operator".to_owned(),
-                            author_agent_session_snapshot: None,
-                            request_id: "root".to_owned(),
-                            authored_source: "A channel statement.".to_owned(),
-                            body: "A channel statement.".to_owned(),
-                            grammar_version: "channel/v1".to_owned(),
-                            recipients: Vec::new(),
-                            context_references: Vec::new(),
-                        };
-                        tx.create_thread(&ns, &message.thread_id, "deep conversation", &at)?;
-                        tx.append_message(&ns, &message, &at)?;
-                        for index in 0..4096 {
-                            if index > 0 && index % 10 == 0 {
-                                tx.continue_thread(&ns, &message.thread_id, &at)?;
-                            }
-                            message.in_reply_to = Some(message.message_id.clone());
-                            message.message_id = MessageId::new(format!("reply-{index}"));
-                            message.request_id = format!("reply-{index}");
-                            message.author_address_id = PaneAddressId::new("agent");
-                            message.author_kind = ActorKind::AgentSession;
-                            message.author_alias_snapshot = "agent".to_owned();
-                            message.authored_source = "@operator Progress report.".to_owned();
-                            message.body = "Progress report.".to_owned();
-                            message.grammar_version = "mention/v1".to_owned();
-                            message.recipients = vec![crate::MessageRecipientDraft {
-                                address_id: PaneAddressId::new("operator:local"),
-                                alias_snapshot: "operator".to_owned(),
-                                agent_session_snapshot: None,
-                                delivery_id: crate::DeliveryId::new(format!("delivery-{index}")),
-                            }];
-                            tx.append_message(&ns, &message, &at)?;
-                        }
-                        let route = tx.message_route(&ns, &message.message_id)?;
-                        assert_eq!(route.thread_id, ThreadId::new("deep-thread"));
-                        assert_eq!(route.reply_mode, crate::DeliveryReplyMode::Channel);
-                        assert_eq!(route.participants.len(), 2);
-                        assert!(route.asker_for(&PaneAddressId::new("agent")).is_none());
-                        Ok(())
-                    })
-                    .unwrap();
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn channel_asks_use_stored_recipient_identity_and_operator_selections() {
-        let directory = TestDirectory::new();
-        let mut store = StateStore::open(&directory.0).unwrap();
-        let ns = StateNamespace::for_space("socket", "workspace");
-        let at = MutationAttribution::new(ActorKind::Human, "test", 1);
-        store
-            .transaction(|tx| {
-                tx.activate_worktree(&ns, &at)?;
-                tx.ensure_operator_author(&ns, &at)?;
-                for alias in ["asker", "answerer", "replacement"] {
-                    tx.create_pane_address(
-                        &ns,
-                        &PaneAddressDraft {
-                            id: PaneAddressId::new(alias),
-                            role_id: crate::PaneRoleId::new(alias),
-                            role_name: alias.to_owned(),
-                            role_description: alias.to_owned(),
-                            alias: alias.to_owned(),
-                        },
-                        &at,
-                    )?;
-                }
-                let root = MessageDraft {
-                    thread_id: ThreadId::new("thread"),
-                    message_id: MessageId::new("root"),
-                    in_reply_to: None,
-                    author_address_id: PaneAddressId::new("operator:local"),
-                    author_kind: ActorKind::Human,
-                    author_alias_snapshot: "operator".to_owned(),
-                    author_agent_session_snapshot: None,
-                    request_id: "root".to_owned(),
-                    authored_source: "A room statement.".to_owned(),
-                    body: "A room statement.".to_owned(),
-                    grammar_version: "channel/v1".to_owned(),
-                    recipients: Vec::new(),
-                    context_references: Vec::new(),
-                };
-                tx.create_thread(&ns, &root.thread_id, "test", &at)?;
-                tx.append_message(&ns, &root, &at)?;
-                assert!(matches!(
-                    tx.deliver_channel_message(
-                        &ns,
-                        &root.message_id,
-                        &["answerer".to_owned()],
-                        &at
-                    )?,
-                    channel_routing::ChannelDelivery::Delivered(_)
-                ));
-                assert_eq!(
-                    tx.message_route(&ns, &root.message_id)?
-                        .asker_for(&PaneAddressId::new("answerer"))
-                        .map(|asker| asker.address_id.as_str()),
-                    Some("operator:local")
-                );
-                let recipient = crate::MessageRecipientDraft {
-                    address_id: PaneAddressId::new("answerer"),
-                    alias_snapshot: "answerer".to_owned(),
-                    agent_session_snapshot: None,
-                    delivery_id: crate::DeliveryId::new("followup-delivery"),
-                };
-                let followup = MessageDraft {
-                    message_id: MessageId::new("followup"),
-                    request_id: "followup".to_owned(),
-                    in_reply_to: Some(root.message_id.clone()),
-                    grammar_version: "mention/v1".to_owned(),
-                    recipients: vec![recipient.clone()],
-                    ..root.clone()
-                };
-                tx.append_message(&ns, &followup, &at)?;
-                assert!(
-                    tx.channel_routing_state(&ns, &followup.message_id)?
-                        .is_none()
-                );
-                assert_eq!(
-                    tx.message_route(&ns, &followup.message_id)?
-                        .asker_for(&PaneAddressId::new("answerer"))
-                        .map(|asker| asker.address_id.as_str()),
-                    Some("operator:local")
-                );
-                let mention_root = MessageDraft {
-                    thread_id: ThreadId::new("mention-thread"),
-                    message_id: MessageId::new("mention-root"),
-                    request_id: "mention-root".to_owned(),
-                    in_reply_to: None,
-                    recipients: vec![crate::MessageRecipientDraft {
-                        delivery_id: crate::DeliveryId::new("mention-root-delivery"),
-                        ..recipient.clone()
-                    }],
-                    ..followup.clone()
-                };
-                tx.create_thread(&ns, &mention_root.thread_id, "mention test", &at)?;
-                tx.append_message(&ns, &mention_root, &at)?;
-                let routed_followup = MessageDraft {
-                    message_id: MessageId::new("routed-followup"),
-                    request_id: "routed-followup".to_owned(),
-                    in_reply_to: Some(mention_root.message_id.clone()),
-                    authored_source: "Please ask @replacement.".to_owned(),
-                    body: "Please ask @replacement.".to_owned(),
-                    recipients: Vec::new(),
-                    ..mention_root
-                };
-                tx.append_pending_channel(&ns, &routed_followup, &at)?;
-                let claim = tx.claim_channel(2)?.unwrap();
-                assert!(tx.finish_channel(&claim, &[], false, 3)?);
-                let route = tx.message_route(&ns, &routed_followup.message_id)?;
-                assert_eq!(route.reply_mode, crate::DeliveryReplyMode::AgentThread);
-                assert_eq!(
-                    route
-                        .asker_for(&PaneAddressId::new("answerer"))
-                        .map(|asker| asker.address_id.as_str()),
-                    Some("operator:local")
-                );
-                assert!(
-                    route
-                        .asker_for(&PaneAddressId::new("replacement"))
-                        .is_none()
-                );
-                tx.replace_alias(&ns, &PaneAddressId::new("answerer"), "renamed", &at)?;
-                tx.release_alias(&ns, "answerer", &at)?;
-                tx.replace_alias(&ns, &PaneAddressId::new("replacement"), "answerer", &at)?;
-                for (index, source, asked) in [
-                    (0, "@operator Ask @answerer.", true),
-                    (1, r"@operator Report from \@answerer.", false),
-                    (2, "@operator Report from `@answerer`.", false),
-                    (3, "@operator Report from #remote @answerer.", false),
-                    (4, "@operator The number is 42.", false),
-                    (5, "@operator Ask @replacement.", false),
-                ] {
-                    let message = MessageDraft {
-                        message_id: MessageId::new(format!("question-{index}")),
-                        request_id: format!("question-{index}"),
-                        author_address_id: PaneAddressId::new("asker"),
-                        author_kind: ActorKind::AgentSession,
-                        author_alias_snapshot: "asker".to_owned(),
-                        authored_source: source.to_owned(),
-                        body: source.to_owned(),
-                        recipients: vec![crate::MessageRecipientDraft {
-                            delivery_id: crate::DeliveryId::new(format!("delivery-{index}")),
-                            ..recipient.clone()
-                        }],
-                        ..followup.clone()
-                    };
-                    tx.append_message(&ns, &message, &at)?;
-                    let route = tx.message_route(&ns, &message.message_id)?;
-                    assert_eq!(
-                        route
-                            .asker_for(&PaneAddressId::new("answerer"))
-                            .map(|asker| asker.address_id.as_str()),
-                        asked.then_some("asker"),
-                        "{source}"
-                    );
-                    assert!(
-                        route
-                            .asker_for(&PaneAddressId::new("replacement"))
-                            .is_none(),
-                        "{source}"
-                    );
-                    assert!(
-                        route.asker_for(&PaneAddressId::new("asker")).is_none(),
-                        "{source}"
-                    );
-                }
-                for (id, thread_id, in_reply_to, grammar) in [
-                    ("new-ask", "thread", None, "delegated/v1"),
-                    (
-                        "agent-thread-ask",
-                        "mention-thread",
-                        Some("mention-root"),
-                        "mention/v1",
-                    ),
-                ] {
-                    let message = MessageDraft {
-                        thread_id: ThreadId::new(thread_id),
-                        message_id: MessageId::new(id),
-                        request_id: id.to_owned(),
-                        in_reply_to: in_reply_to.map(MessageId::new),
-                        grammar_version: grammar.to_owned(),
-                        author_address_id: PaneAddressId::new("asker"),
-                        author_kind: ActorKind::AgentSession,
-                        author_alias_snapshot: "asker".to_owned(),
-                        authored_source: "@answerer What is six times seven?".to_owned(),
-                        body: "What is six times seven?".to_owned(),
-                        recipients: vec![crate::MessageRecipientDraft {
-                            delivery_id: crate::DeliveryId::new(format!("delivery-{id}")),
-                            ..recipient.clone()
-                        }],
-                        ..followup.clone()
-                    };
-                    tx.append_message(&ns, &message, &at)?;
-                    assert_eq!(
-                        tx.message_route(&ns, &message.message_id)?
-                            .asker_for(&PaneAddressId::new("answerer"))
-                            .map(|asker| asker.address_id.as_str()),
-                        Some("asker"),
-                        "{id}"
-                    );
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn operator_terminal_conversion_is_refused() {
-        assert_operator_terminal_mutation_refused("set");
-    }
-
-    #[test]
-    fn operator_allow_remote_is_refused() {
-        assert_operator_terminal_mutation_refused("allow");
-    }
-
-    #[test]
-    fn operator_deny_remote_is_refused() {
-        assert_operator_terminal_mutation_refused("deny");
-    }
-
-    fn assert_operator_terminal_mutation_refused(operation: &str) {
-        let directory = TestDirectory::new();
-        let mut store = StateStore::open(&directory.0).unwrap();
-        let ns = StateNamespace::for_space("socket", "workspace");
-        let at = MutationAttribution::new(ActorKind::Human, "test", 1);
-        let id = PaneAddressId::new("operator:local");
-        let invoker = crate::DiscoveredPane {
-            pane_id: "invoker".to_owned(),
-            terminal_id: "terminal".to_owned(),
-            tab_id: "tab".to_owned(),
-            workspace_id: "workspace".to_owned(),
-            cwd: None,
-            pane_label: None,
-            agent: None,
-            agent_status: None,
-            idle_state_label: None,
-        };
-        store
-            .transaction(|tx| {
-                tx.activate_worktree(&ns, &at)?;
-                tx.ensure_operator_author(&ns, &at)?;
-                Ok(())
-            })
-            .unwrap();
-        let error = store
-            .transaction(|tx| match operation {
-                "set" => tx.set_pane_type(&ns, &id, crate::PaneType::Terminal, &at),
-                "allow" => tx
-                    .allow_remote_commands(&ns, &id, &invoker, &[], &at)
-                    .map(|_| ()),
-                "deny" => tx.deny_remote_commands(&ns, &id, &at).map(|_| ()),
-                _ => unreachable!(),
-            })
-            .expect_err(operation);
-        assert_eq!(error.kind(), StoreErrorKind::InvalidInput, "{operation}");
-        assert_eq!(
-            error.message(),
-            "the person's identity has no pane lifecycle",
-            "{operation}"
-        );
-        store
-            .transaction(|tx| {
-                assert!(tx.is_operator_address(&ns, &id)?);
-                Ok(())
-            })
-            .unwrap();
     }
 
     #[test]

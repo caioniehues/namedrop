@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 /// The creator of terminal blocks, whose methods take this prefix.
 pub(super) const TERMINAL: &str = "com.superlogical.terminal";
+/// The shell block flavor used when opening splits, windows, and layers.
+pub(super) const TERMINAL_SHELL: &str = "com.superlogical.terminal.shell";
 
 pub(super) fn terminal_method(name: &str) -> String {
     format!("{TERMINAL}.{name}")
@@ -16,6 +18,50 @@ pub(super) fn terminal_method(name: &str) -> String {
 /// A block method's arguments: the block, and the method's own under `args`.
 pub(super) fn block_call(session: &str, block: &str, args: Value) -> Value {
     json!({"session_id": session, "block_id": block, "args": args})
+}
+
+/// A terminal shell block layout for `session.new_split` and `session.new_window`.
+pub(super) fn terminal_shell_layout(cwd: Option<&str>, command: Option<&[String]>) -> Value {
+    let mut options = serde_json::Map::new();
+    if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
+        options.insert("cwd".to_owned(), Value::String(cwd.to_owned()));
+    }
+    if let Some(command) = command.filter(|command| !command.is_empty()) {
+        options.insert("shell".to_owned(), Value::String("none".to_owned()));
+        options.insert("login".to_owned(), Value::Bool(false));
+        options.insert(
+            "command".to_owned(),
+            Value::Array(command.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    json!({
+        "block": {
+            "flavor": TERMINAL_SHELL,
+            "options": Value::Object(options),
+        }
+    })
+}
+
+/// Extracts the created block ID from a `session.new_split`, `session.new_window`,
+/// or `session.new_layer` response payload.
+pub(super) fn created_block_id(payload: &Value) -> Result<String, MuxError> {
+    payload["block_id"]
+        .as_str()
+        .or_else(|| {
+            payload["block_ids"]
+                .as_array()
+                .and_then(|ids| ids.first())
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            payload["window"]["block_ids"]
+                .as_array()
+                .and_then(|ids| ids.first())
+                .and_then(Value::as_str)
+        })
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| MuxError::Protocol(format!("Rex returned no created block_id: {payload}")))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -247,8 +293,8 @@ pub(crate) fn port_ansi(vt: &str) -> Result<String, String> {
                         }
                         ('C', Some(count)) => screen.extend(std::iter::repeat_n(' ', count)),
                         // Rex 0.1.0-preview.23 erases a run that has a
-                        // background, such as the sent prompt Codex draws in
-                        // its transcript, before the `C` that moves over it. The dump draws onto a blank
+                        // background, such as a sent prompt drawn in a
+                        // transcript, before the `C` that moves over it. The dump draws onto a blank
                         // screen, so the erase changes nothing the `C` leaves
                         // out, and the cursor stays.
                         ('X', Some(_)) => {}

@@ -108,7 +108,6 @@ struct Scripted<'w> {
     /// then hands on this last event that arrived as the stop did. It wakes
     /// every 20 ms meanwhile, as a real stream wakes at its idle time.
     hold: Option<MuxEvent>,
-    replies: &'w Mutex<Vec<(String, Value)>>,
     waits: &'w Mutex<Vec<(Instant, Duration)>>,
 }
 
@@ -133,14 +132,6 @@ impl Stream for Scripted<'_> {
             Next::Quiet
         }
     }
-
-    fn reply(&mut self, call_id: &str, result: Value) -> Result<(), String> {
-        self.replies
-            .lock()
-            .unwrap()
-            .push((call_id.to_owned(), result));
-        Ok(())
-    }
 }
 
 /// One connection of a script: its `host_id`, its answers, and the event
@@ -154,7 +145,6 @@ struct Script {
     opened: AtomicU64,
     /// When each dial came, refused or not.
     dialed: Mutex<Vec<Instant>>,
-    replies: Mutex<Vec<(String, Value)>>,
     /// When each `next` came, and how long the bridge let it wait.
     waits: Mutex<Vec<(Instant, Duration)>>,
 }
@@ -169,7 +159,6 @@ impl Script {
             dials: Mutex::new(dials.into()),
             opened: AtomicU64::new(0),
             dialed: Mutex::new(Vec::new()),
-            replies: Mutex::new(Vec::new()),
             waits: Mutex::new(Vec::new()),
         }
     }
@@ -212,7 +201,6 @@ impl Server for Script {
             nexts: nexts.into(),
             stop,
             hold,
-            replies: &self.replies,
             waits: &self.waits,
         }))
     }
@@ -233,21 +221,12 @@ fn worker() -> Result<Child, String> {
 
 /// Starts workers that exit at once, and keeps the spaces they were
 /// started for, in order, and their pids. The bridge reaps them as it
-/// reaps real ones. When `replaced` says so, a replaced runtime takes over
-/// at the first flush.
+/// reaps real ones.
 #[derive(Default)]
 struct FakeHost {
     spawned: Vec<String>,
     pids: Vec<u32>,
-    replaced: bool,
-    reexec_error: Option<&'static str>,
     workers: Workers,
-    /// When the bridge started the relay's workers, and how often it does.
-    relay_starts: Vec<Instant>,
-    relay_every: Option<Duration>,
-    /// When the bridge started the update check, and how often it does.
-    update_starts: Vec<Instant>,
-    update_every: Option<Duration>,
 }
 
 /// Requests a stop when dropped, so a helper thread that panics still ends
@@ -260,10 +239,6 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// What unwinds out of a bridge whose runtime was replaced, since `exec`
-/// never returns.
-struct Replaced;
-
 impl Host for FakeHost {
     fn spawn(&mut self, space: &SpaceId) -> Result<Child, String> {
         self.spawned.push(space.as_str().to_owned());
@@ -275,46 +250,13 @@ impl Host for FakeHost {
     fn workers(&self) -> &Workers {
         &self.workers
     }
-
-    fn reexec_if_replaced(&mut self) -> Result<(), String> {
-        if self.replaced {
-            std::panic::resume_unwind(Box::new(Replaced));
-        }
-        self.reexec_error
-            .map_or(Ok(()), |error| Err(error.to_owned()))
-    }
-
-    fn start_relay_workers(&mut self) {
-        self.relay_starts.push(Instant::now());
-    }
-
-    fn relay_every(&self) -> Duration {
-        self.relay_every.unwrap_or(IDLE)
-    }
-
-    fn start_update_check(&mut self) {
-        self.update_starts.push(Instant::now());
-    }
-
-    fn update_every(&self) -> Duration {
-        self.update_every.unwrap_or(IDLE)
-    }
 }
 
 /// Runs the bridge over `script`, away from its server as `away` says, on
 /// `host`.
 fn bridged_with(state: &State, script: &dyn Server, stop: &Wake, away: &Away, host: &mut FakeHost) {
     let lock = take(state);
-    bridge(
-        &state.0,
-        &endpoint(),
-        script,
-        stop,
-        &lock,
-        host,
-        away,
-        &mut Receiver::new(&state.0, &endpoint()),
-    );
+    bridge(&state.0, &endpoint(), script, stop, &lock, host, away);
 }
 
 /// The bridge's lock on `state`, once no one holds it. A bridge that just
@@ -364,85 +306,6 @@ fn a_second_bridge_for_a_server_exits_at_once_and_never_dials() {
     );
 }
 
-/// While it stays connected, the bridge starts the relay's workers again
-/// each `relay_every`, so one killed while a thread is open collects again.
-#[test]
-fn a_connected_bridge_starts_the_relay_workers_again_on_its_cadence() {
-    let state = State::new();
-    let stop = Wake::new().unwrap();
-    let script = Script::new(vec![(
-        Some("host-a"),
-        Vec::new(),
-        Some(resync("session:s")),
-    )]);
-    let mut host = FakeHost {
-        relay_every: Some(Duration::from_millis(50)),
-        ..FakeHost::default()
-    };
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _stop = StopOnDrop(&stop);
-            std::thread::sleep(Duration::from_millis(400));
-        });
-        bridged_with(&state, &script, &stop, &NO_WAIT, &mut host);
-    });
-    let starts = &host.relay_starts;
-    assert!(starts.len() >= 2, "{} starts", starts.len());
-    for pair in starts.windows(2) {
-        assert!(
-            pair[1] - pair[0] >= Duration::from_millis(50),
-            "{:?}",
-            pair[1] - pair[0]
-        );
-    }
-}
-
-/// Each connection starts the update check at once, and while it stays
-/// connected the bridge starts it again each `update_every`, so a bridge
-/// that runs for days checks each day. A standalone install runs no
-/// `reconcile` and no lifecycle event, so nothing else starts it on Rex.
-#[test]
-fn each_connection_starts_the_update_check_and_again_on_its_cadence() {
-    let state = State::new();
-    let stop = Wake::new().unwrap();
-    let script = Script::new(vec![
-        (Some("host-a"), Vec::new(), None),
-        (Some("host-a"), Vec::new(), None),
-    ]);
-    let mut host = FakeHost::default();
-    bridged_with(&state, &script, &stop, &NO_WAIT, &mut host);
-    assert_eq!(
-        host.update_starts.len(),
-        2,
-        "each connection starts the check"
-    );
-    let script = Script::new(vec![(
-        Some("host-a"),
-        Vec::new(),
-        Some(resync("session:s")),
-    )]);
-    let mut host = FakeHost {
-        update_every: Some(Duration::from_millis(50)),
-        ..FakeHost::default()
-    };
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _stop = StopOnDrop(&stop);
-            std::thread::sleep(Duration::from_millis(400));
-        });
-        bridged_with(&state, &script, &stop, &NO_WAIT, &mut host);
-    });
-    let starts = &host.update_starts;
-    assert!(starts.len() >= 2, "{} starts", starts.len());
-    for pair in starts.windows(2) {
-        assert!(
-            pair[1] - pair[0] >= Duration::from_millis(50),
-            "{:?}",
-            pair[1] - pair[0]
-        );
-    }
-}
-
 #[test]
 fn each_connection_queues_one_resync_per_activated_space_and_a_server_never_reached_ends_it() {
     let state = State::new();
@@ -482,7 +345,6 @@ fn every_worker_the_bridge_starts_is_reaped_once_it_exits() {
         spawned,
         pids,
         workers,
-        ..
     } = bridged_away(&state, &script, &stop, &NO_WAIT);
     assert_eq!(spawned.len(), 40);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -819,65 +681,21 @@ fn a_scripted_block_closed_retires_its_name_through_the_queue() {
     assert!(state.handle_queued(&session).is_empty());
 }
 
-/// A replaced runtime takes over at the flush that holds a block's close,
-/// so the close is never queued. The new bridge's first connection queues a
-/// `Resync`, which retires the block's name all the same.
-#[test]
-fn a_close_lost_to_a_re_exec_is_recovered_by_the_new_bridge_s_resync() {
-    use crate::mux::rex::events::tests_support::Scripted;
-    let (line, session, block) = block_closed();
-    let state = State::new();
-    state.name(&session, &block);
-    let stop = Wake::new().unwrap();
-    let old = Once(
-        Mutex::new(Some(Scripted::new("host-a", vec![line]))),
-        &state.0,
-    );
-    let mut replaced = FakeHost {
-        replaced: true,
-        ..FakeHost::default()
-    };
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        bridged_with(&state, &old, &stop, &NO_WAIT, &mut replaced);
-    }));
-    assert!(unwound.is_err_and(|payload| payload.is::<Replaced>()));
-    assert!(state.queued(&session).is_empty());
-    assert!(replaced.spawned.is_empty());
-    let new = Once(
-        Mutex::new(Some(Scripted::new("host-a", Vec::new()))),
-        &state.0,
-    );
-    bridged_with(&state, &new, &stop, &NO_WAIT, &mut FakeHost::default());
-    assert_eq!(
-        state.queued(&session),
-        [MuxEvent::Resync(SpaceId::new(&session))]
-    );
-    assert!(state.handle_queued(&session).is_empty());
-}
-
-/// While the command gate or the store cannot be read, or a marker cannot
-/// be written, a flush queues nothing for the space, which owes one
-/// `Resync` instead. The connection's own `Resync` of every activated space
-/// is owed too, even when the store could not be read as it began. Both
-/// are queued at the next try, a second later, once they can be.
+/// While the store cannot be read, or a marker cannot be written, a flush
+/// queues nothing for the space, which owes one `Resync` instead. The
+/// connection's own `Resync` of every activated space is owed too, even when
+/// the store could not be read as it began. Both are queued at the next try,
+/// a second later, once they can be.
 #[test]
 fn a_space_whose_events_a_flush_cannot_queue_owes_one_resync_until_they_can_be() {
     fn database(state: &State) -> PathBuf {
         state.0.join("namedrop.sqlite3")
     }
-    fn gate(state: &State) -> PathBuf {
-        state.0.join("runtime/commands.lock")
-    }
     fn queue(state: &State) -> PathBuf {
         status_queue::directory(&state.0, REX, "session:s")
     }
     type Change = fn(&State);
-    let blocks: [(&str, Change, Change); 3] = [
-        (
-            "gate",
-            |state| fs::create_dir_all(gate(state)).unwrap(),
-            |state| fs::remove_dir(gate(state)).unwrap(),
-        ),
+    let blocks: [(&str, Change, Change); 2] = [
         (
             "store",
             |state| {
@@ -1053,118 +871,6 @@ fn a_bridge_stops_once_its_state_directory_is_deleted_or_replaced() {
     }
 }
 
-/// Which image of `a_re_exec_d_bridge_reaps_the_workers_its_old_image_started`
-/// a test process is, and the state directory it uses.
-const IMAGE: &str = "NAMEDROP_TEST_BRIDGE_IMAGE";
-const IMAGE_STATE: &str = "NAMEDROP_TEST_BRIDGE_STATE";
-const REEXEC_TEST: &str =
-    "rex_bridge::tests::a_re_exec_d_bridge_reaps_the_workers_its_old_image_started";
-
-/// A worker still running when the bridge re-execs is a child of the new
-/// image, and the reaper threads of the old one are gone. The new image
-/// reaps it all the same. A child test process is the old image: it starts
-/// a worker and re-execs through the bridge's own `Processes`, into a
-/// launcher that runs this test again as the new image, which takes the
-/// workers as `run` takes them and then stays up until this test has
-/// watched the worker.
-#[test]
-fn a_re_exec_d_bridge_reaps_the_workers_its_old_image_started() {
-    use std::os::unix::fs::PermissionsExt;
-    match std::env::var(IMAGE).as_deref() {
-        Ok("old") => return old_image(),
-        Ok("new") => {
-            let state = PathBuf::from(std::env::var_os(IMAGE_STATE).unwrap());
-            let _workers = Workers::inherited();
-            fs::write(state.join("reaping"), "").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !state.join("watched").exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            return;
-        }
-        _ => {}
-    }
-    let state = State::new();
-    let runtime = state.0.join("runtime");
-    fs::create_dir_all(runtime.join("current")).unwrap();
-    std::os::unix::fs::symlink("/usr/bin/true", runtime.join("current/namedrop")).unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let launcher = runtime.join("namedrop");
-    crate::executable::write_executable(
-        &launcher,
-        format!(
-            "#!/bin/sh\nexec env {IMAGE}=new '{}' \"$@\"\n",
-            exe.display()
-        ),
-    );
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut image = std::process::Command::new(&exe)
-        .args([REEXEC_TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env(IMAGE, "old")
-        .env(IMAGE_STATE, &state.0)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let worker = loop {
-        if let Some(pid) = fs::read_to_string(state.0.join("worker.pid"))
-            .ok()
-            .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
-        {
-            break pid;
-        }
-        assert!(Instant::now() < deadline, "the old image started no worker");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !state.0.join("reaping").exists() {
-        assert!(Instant::now() < deadline, "no new image took the workers");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    // SAFETY: signal 0 only asks whether the worker still exists, and a
-    // zombie still does.
-    while unsafe { libc::kill(worker, 0) } == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let gone = unsafe { libc::kill(worker, 0) } != 0;
-    let image_ran = image.try_wait().unwrap().is_none();
-    fs::write(state.0.join("watched"), "").unwrap();
-    let status = image.wait().unwrap();
-    assert!(
-        image_ran,
-        "the new image ended before the worker was reaped"
-    );
-    assert!(gone, "the new image left worker {worker} unreaped");
-    assert!(status.success(), "{status}");
-}
-
-/// The old image: one worker that outlives the re-exec, then the re-exec.
-fn old_image() {
-    let state = PathBuf::from(std::env::var_os(IMAGE_STATE).unwrap());
-    let workers = Workers::default();
-    let worker = sleeper();
-    fs::write(state.join("worker.pid"), worker.id().to_string()).unwrap();
-    workers.reap(worker);
-    let endpoint = endpoint();
-    Processes {
-        state: &state,
-        endpoint: &endpoint,
-        workers,
-    }
-    .reexec_if_replaced()
-    .unwrap();
-    panic!("the bridge did not re-exec");
-}
-
-/// A worker that runs for a second.
-fn sleeper() -> Child {
-    std::process::Command::new("/bin/sleep")
-        .arg("1")
-        .spawn()
-        .unwrap()
-}
-
 impl State {
     /// Moves the state directory aside, and makes a new one at its path
     /// with `session:s` activated and another bridge's lock, which is
@@ -1221,10 +927,6 @@ impl Stream for EndsAfterReplacing<'_> {
         }
         Next::Ended("the old connection ended".into())
     }
-
-    fn reply(&mut self, _: &str, _: Value) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 impl Server for Replacing<'_> {
@@ -1239,9 +941,8 @@ impl Server for Replacing<'_> {
     }
 }
 
-/// A state directory replaced while the bridge waits, for its server, for
-/// an event, or for the command gate, which an update can hold, gets
-/// nothing from that bridge: no `host_id`, no marker, and no worker.
+/// A state directory replaced while the bridge waits for its server or for an
+/// event gets nothing from that bridge: no `host_id`, no marker, and no worker.
 /// Another bridge holds the new directory's lock.
 #[test]
 fn a_bridge_whose_state_directory_is_replaced_while_it_waits_writes_nothing_there() {
@@ -1264,32 +965,6 @@ fn a_bridge_whose_state_directory_is_replaced_while_it_waits_writes_nothing_ther
         nothing_written(&state, &host, &format!("{when:?}"));
         fs::remove_dir_all(aside).unwrap();
     }
-    let state = State::new();
-    fs::create_dir_all(state.0.join("runtime")).unwrap();
-    let gate = fs::File::create(state.0.join("runtime/commands.lock")).unwrap();
-    gate.lock().unwrap();
-    let stop = Wake::new().unwrap();
-    let script = Script::new(vec![(
-        Some("host-a"),
-        Vec::new(),
-        Some(resync("session:s")),
-    )]);
-    let mut host = FakeHost::default();
-    let aside = std::thread::scope(|threads| {
-        let replaced = threads.spawn(|| {
-            let _stop = StopOnDrop(&stop);
-            std::thread::sleep(Duration::from_millis(300));
-            let (lock, aside) = state.replace();
-            drop(gate);
-            std::thread::sleep(Duration::from_millis(300));
-            drop(lock);
-            aside
-        });
-        bridged_with(&state, &script, &stop, &NO_WAIT, &mut host);
-        replaced.join().unwrap()
-    });
-    nothing_written(&state, &host, "gate");
-    fs::remove_dir_all(aside).unwrap();
 }
 
 /// A queue that stays unwritable while blocks come and go keeps one
@@ -1380,10 +1055,6 @@ impl Stream for Lasting<'_> {
             return Next::Ended("the connection ended".into());
         }
         Next::Quiet
-    }
-
-    fn reply(&mut self, _: &str, _: Value) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -1506,163 +1177,6 @@ fn a_server_never_reached_ends_the_bridge_at_its_first_refusal() {
     assert_eq!(dials.dialed().len(), 1);
 }
 
-/// A relay call is answered on the connection it came on: a refused one at
-/// once, and an admitted one when its accept exits, while events go on.
-#[test]
-fn the_bridge_answers_each_relay_call_on_its_connection() {
-    let state = State::new();
-    let call = |id: &str, principal: Value| {
-        Next::Perform(crate::mux::rex::events::Perform {
-            call_id: id.to_owned(),
-            args: serde_json::json!({"op": "collect", "expect_host_id": "host-b",
-                "from": {"host_id": "host-a", "name": "alice", "host": "laptop"}}),
-            principal,
-        })
-    };
-    // SAFETY: `getuid` has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let script = Script::new(vec![(
-        Some("host-b"),
-        vec![
-            call("call-1", serde_json::json!({"kind": "anonymous"})),
-            call("call-2", serde_json::json!({"kind": "peer", "uid": uid})),
-        ],
-        Some(MuxEvent::Resync(SpaceId::new("session:s"))),
-    )]);
-    let stop = Wake::new().unwrap();
-    let mut relay = Receiver::with(
-        &state.0,
-        Box::new(|host_id| {
-            let mut command = std::process::Command::new("/bin/sh");
-            command.args([
-                "-c",
-                &format!(
-                    r#"cat >/dev/null; printf '{{"host_id":"{host_id}","can_reply":true,"outbox":[],"more":false}}'"#
-                ),
-            ]);
-            Ok(command)
-        }),
-        receive::ANSWER_WITHIN,
-    );
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let until = Instant::now() + Duration::from_secs(10);
-            while script.replies.lock().unwrap().len() < 2 && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            stop.wake();
-        });
-        let lock = Lock::take(&state.0, &endpoint()).unwrap().unwrap();
-        bridge(
-            &state.0,
-            &endpoint(),
-            &script,
-            &stop,
-            &lock,
-            &mut FakeHost::default(),
-            &NO_WAIT,
-            &mut relay,
-        );
-    });
-    let replies = script.replies.lock().unwrap();
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    assert_eq!(replies[0].0, "call-1");
-    assert_eq!(replies[0].1["result"]["status"], "refused");
-    assert_eq!(replies[1].0, "call-2");
-    assert_eq!(
-        replies[1].1,
-        serde_json::json!({"host_id": "host-b", "can_reply": true, "outbox": [], "more": false})
-    );
-    assert!(!relay.busy());
-}
-
-/// A server other than the one the bridge knows at its socket has other
-/// state, so the bridge refuses its relay calls as `wrong_host` and starts
-/// no accept.
-#[test]
-fn the_bridge_refuses_relay_calls_for_a_server_it_does_not_know() {
-    let state = State::new();
-    crate::rex_bridge::remember_host_id(&state.0, &endpoint(), "host-old");
-    // SAFETY: `getuid` has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let script = Script::new(vec![(
-        Some("host-b"),
-        vec![Next::Perform(crate::mux::rex::events::Perform {
-            call_id: "call-1".to_owned(),
-            args: serde_json::json!({"op": "collect", "expect_host_id": "host-b",
-                "from": {"host_id": "host-a", "name": "alice", "host": "laptop"}}),
-            principal: serde_json::json!({"kind": "peer", "uid": uid}),
-        })],
-        None,
-    )]);
-    let stop = Wake::new().unwrap();
-    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let starts = started.clone();
-    let mut relay = Receiver::with(
-        &state.0,
-        Box::new(move |_| {
-            starts.store(true, std::sync::atomic::Ordering::SeqCst);
-            Err("no accept here".to_owned())
-        }),
-        receive::ANSWER_WITHIN,
-    );
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let until = Instant::now() + Duration::from_secs(10);
-            while script.replies.lock().unwrap().is_empty() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            stop.wake();
-        });
-        let lock = Lock::take(&state.0, &endpoint()).unwrap().unwrap();
-        bridge(
-            &state.0,
-            &endpoint(),
-            &script,
-            &stop,
-            &lock,
-            &mut FakeHost::default(),
-            &NO_WAIT,
-            &mut relay,
-        );
-    });
-    let replies = script.replies.lock().unwrap();
-    assert_eq!(replies.len(), 1, "{replies:?}");
-    assert_eq!(replies[0].1["result"]["status"], "refused");
-    assert_eq!(replies[0].1["result"]["reason"], "wrong_host");
-    assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
-}
-
-/// A connection starts the relay's workers, one for each label of its
-/// endpoint with an item queued.
-#[test]
-fn a_connection_starts_the_worker_of_each_label_with_an_item_queued() {
-    let state = State::new();
-    let store = crate::relay::tests_support::store(&state.0);
-    for (label, endpoint) in [
-        ("devbox", REX),
-        ("studio", REX),
-        ("elsewhere", "rex:/tmp/other.sock"),
-    ] {
-        crate::relay::tests_support::queue(&store, label, endpoint);
-    }
-    let script = Script::new(vec![(Some("host-a"), Vec::new(), None)]);
-    let host = bridged_away(&state, &script, &Wake::new().unwrap(), &NO_WAIT);
-    assert_eq!(host.relay_starts.len(), 1);
-    crate::relay::tests_support::STARTED.with(|started| started.borrow_mut().clear());
-    crate::relay::tests_support::with_hosts(&["devbox", "studio"], || {
-        crate::relay::start_workers(
-            &state.0,
-            &endpoint(),
-            &crate::relay::receive::reap_in_thread,
-        )
-    });
-    assert_eq!(
-        crate::relay::tests_support::STARTED.with(|started| started.borrow().clone()),
-        ["devbox", "studio"]
-    );
-}
-
 /// Only a positive pid in `INHERITED_WORKERS` names a worker: `waitpid`
 /// reads 0 or a negative pid as a whole process group.
 #[test]
@@ -1708,75 +1222,6 @@ fn an_unreadable_store_owes_one_resync_of_every_space_not_one_per_space() {
     flush(&state.0, &endpoint(), &mut pending, &mut host, &lock);
     assert_eq!(state.queued("session:s"), [resync("session:s")]);
     assert_eq!(state.queued("session:t"), [resync("session:t")]);
-}
-
-#[test]
-fn a_refused_runtime_handoff_stops_the_bridge_before_queueing() {
-    let state = State::new();
-    let lock = take(&state);
-    let mut host = FakeHost {
-        reexec_error: Some("launcher kept the old runtime"),
-        ..Default::default()
-    };
-    let mut pending = Pending::default();
-    pending.resync_every_space(Instant::now());
-    assert!(!flush(
-        &state.0,
-        &endpoint(),
-        &mut pending,
-        &mut host,
-        &lock
-    ));
-    assert!(state.queued("session:s").is_empty());
-    assert!(host.spawned.is_empty());
-    assert!(pending.due().is_none());
-}
-
-#[test]
-fn bridge_stops_when_a_scheduled_flush_cannot_hand_off() {
-    let state = State::new();
-    let stop = Wake::new().unwrap();
-    let server = Dials::new(
-        &state,
-        vec![Dial::Lasts {
-            lasts: Duration::from_millis(500),
-            deletes: false,
-        }],
-    );
-    let mut host = FakeHost {
-        reexec_error: Some("launcher kept the old runtime"),
-        ..Default::default()
-    };
-    bridged_with(&state, &server, &stop, &NO_WAIT, &mut host);
-    assert_eq!(
-        server.dialed().len(),
-        1,
-        "bridge dialed again after a refused handoff"
-    );
-    assert!(state.queued("session:s").is_empty());
-}
-
-#[test]
-fn bridge_stops_when_a_final_flush_cannot_hand_off() {
-    let state = State::new();
-    let stop = Wake::new().unwrap();
-    let server = Script::new(vec![(
-        Some("host-a"),
-        vec![Next::Ended("connection closed".to_owned())],
-        None,
-    )]);
-    let mut host = FakeHost {
-        reexec_error: Some("launcher kept the old runtime"),
-        ..Default::default()
-    };
-    bridged_with(&state, &server, &stop, &NO_WAIT, &mut host);
-    assert_eq!(server.waits.lock().unwrap().len(), 1);
-    assert_eq!(
-        server.dialed.lock().unwrap().len(),
-        1,
-        "bridge dialed again after the final flush refused the handoff"
-    );
-    assert!(state.queued("session:s").is_empty());
 }
 
 /// A flush that could not queue tries again a second later, even as new

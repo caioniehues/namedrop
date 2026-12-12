@@ -18,7 +18,9 @@ use namedrop::{
     StateNamespace, StateStore, collect_agent_status, complete_capability_profile, drain_mailboxes,
     execute_integration_operation, execute_message_operation, issue_registration_challenge,
     mux::{
-        AgentState, Budget, Depth, Effect, InputOutcome, MuxError, Style, Wrap,
+        AgentState, Allowance, Applied, Budget, Closing, Depth, Effect, Endpoint, InputOutcome,
+        MuxAct, MuxError, MuxInput, MuxRead, NewSpace, NewTab, PaneId, PaneInput, PaneProcess,
+        Scope, Screen, ScreenRequest, Style, Survey, TabId, Wrap,
         fake::{
             CHECKOUT_LISTINGS, Call, Command, FakeMux, Listing, Read, ScopeKind, ScreenShape,
             SentInput, StrictSpace, Surveyed, Takes, WorldBuilder, runs,
@@ -169,8 +171,8 @@ fn describe(builder: WorldBuilder, pane: &Pane) -> WorldBuilder {
         .screen(&default_excerpt(&pane.pane_id))
         .screen_shape(EXCERPT);
     builder = match pane.agent {
-        Some("claude") => builder.claude(),
-        Some("codex") => builder.codex(),
+        Some("pi") => builder.pi(),
+        Some("agy") => builder.agy(),
         Some(other) => builder.other_agent(other),
         None => builder,
     };
@@ -185,7 +187,7 @@ fn default_panes() -> Vec<Pane> {
         pane(
             "pane-lead",
             "terminal-lead",
-            Some("claude"),
+            Some("pi"),
             Some("session-lead"),
             "working",
             "Lead",
@@ -193,7 +195,7 @@ fn default_panes() -> Vec<Pane> {
         pane(
             "pane-reviewer",
             "terminal-reviewer",
-            Some("codex"),
+            Some("agy"),
             Some("session-reviewer"),
             "idle",
             "Reviewer",
@@ -201,7 +203,7 @@ fn default_panes() -> Vec<Pane> {
         pane(
             "pane-tests",
             "terminal-tests",
-            Some("claude"),
+            Some("pi"),
             Some("session-tests"),
             "idle",
             "Tests",
@@ -209,7 +211,7 @@ fn default_panes() -> Vec<Pane> {
         pane(
             "pane-docs",
             "terminal-docs",
-            Some("codex"),
+            Some("agy"),
             Some("session-docs"),
             "working",
             "Docs",
@@ -565,13 +567,77 @@ fn setup(directory: &TestDirectory) {
         .unwrap();
 }
 
+impl MuxRead for SnapshotSpace {
+    fn endpoint(&self) -> &Endpoint {
+        self.space.endpoint()
+    }
+    fn survey(&self, scope: Scope<'_>, depth: Depth) -> Result<Survey, MuxError> {
+        self.space.survey(scope, depth)
+    }
+    fn screen(&self, pane: &PaneId, request: ScreenRequest) -> Result<Screen, MuxError> {
+        // Antigravity delivery checks the ANSI prompt box (60 lines AsDrawn) before
+        // submitting mail; snapshot collection uses `within()` and still hits
+        // `StrictSpace` with `EXCERPT`.
+        if request
+            == (ScreenRequest {
+                lines: 60,
+                wrap: Wrap::AsDrawn,
+                style: Style::Ansi,
+            })
+        {
+            return Ok(Screen {
+                text: "────\n> \n────\n".to_owned(),
+            });
+        }
+        self.space.screen(pane, request)
+    }
+    fn process(&self, pane: &PaneId) -> Result<PaneProcess, MuxError> {
+        self.space.process(pane)
+    }
+    fn tab_label(&self, tab: &TabId) -> Result<Option<String>, MuxError> {
+        self.space.tab_label(tab)
+    }
+    fn integration_root(&self) -> Result<Option<PathBuf>, MuxError> {
+        self.space.integration_root()
+    }
+    fn within<'a>(&'a self, allowance: Allowance<'a>) -> Box<dyn MuxRead + 'a> {
+        self.space.within(allowance)
+    }
+}
+
+impl MuxAct for SnapshotSpace {
+    fn apply(&self, effect: &Effect) -> Result<Applied, MuxError> {
+        self.space.apply(effect)
+    }
+    fn open_space(&self, cwd: &str, label: &str) -> Result<NewSpace, MuxError> {
+        self.space.open_space(cwd, label)
+    }
+    fn open_tab(
+        &self,
+        space: &namedrop::SpaceId,
+        cwd: &str,
+        label: &str,
+    ) -> Result<NewTab, MuxError> {
+        self.space.open_tab(space, cwd, label)
+    }
+    fn close(&self, closing: &Closing) -> Result<(), MuxError> {
+        self.space.close(closing)
+    }
+}
+
+impl MuxInput for SnapshotSpace {
+    fn deliver(&self, input: PaneInput<'_>) -> InputOutcome {
+        self.space.deliver(input)
+    }
+}
+
 fn runtime<'a>(
     directory: &'a TestDirectory,
     herdr: &'a SnapshotSpace,
     clock: &'a TestClock,
     ids: &'a SequenceIds,
     pane_id: &'a str,
-) -> LifecycleRuntime<'a, FakeMux, TestClock, SequenceIds> {
+) -> LifecycleRuntime<'a, SnapshotSpace, TestClock, SequenceIds> {
     LifecycleRuntime {
         state_directory: &directory.state,
         home_directory: Some(&directory.home),
@@ -580,7 +646,7 @@ fn runtime<'a>(
         workspace_id: Some("workspace-1"),
         current_pane_id: Some(pane_id),
         session_socket_id: "socket-a",
-        mux: &herdr.space,
+        mux: herdr,
         clock,
         ids,
     }
@@ -589,7 +655,7 @@ fn runtime<'a>(
 fn register(
     address_id: &str,
     agent_runtime: AgentRuntime,
-    runtime: &LifecycleRuntime<'_, FakeMux, TestClock, SequenceIds>,
+    runtime: &LifecycleRuntime<'_, SnapshotSpace, TestClock, SequenceIds>,
 ) {
     let challenge =
         issue_registration_challenge(&PaneAddressId::new(address_id), agent_runtime, runtime)
@@ -609,7 +675,7 @@ fn register(
 
 /// A collection by the panel in `panel_pane`.
 fn collect(
-    runtime: &LifecycleRuntime<'_, FakeMux, TestClock, SequenceIds>,
+    runtime: &LifecycleRuntime<'_, SnapshotSpace, TestClock, SequenceIds>,
     expected_terminal: &str,
     expected_session: Option<&str>,
     panel_pane: Option<&str>,
@@ -660,7 +726,7 @@ fn origin_is_bound_and_peers_are_named_from_namedrop_state() {
     let herdr = SnapshotSpace::new(&directory, Arc::clone(&clock));
     let ids = SequenceIds(AtomicU64::new(1));
     let lead = runtime(&directory, &herdr, &clock, &ids, "pane-lead");
-    register("address-lead", AgentRuntime::ClaudeCode, &lead);
+    register("address-lead", AgentRuntime::Pi, &lead);
     let database_path = directory.state.join("namedrop.sqlite3");
     let version: u32 = rusqlite::Connection::open(&database_path)
         .unwrap()
@@ -682,7 +748,7 @@ fn origin_is_bound_and_peers_are_named_from_namedrop_state() {
     assert_eq!(snapshot["origin"]["pane_id"], "pane-lead");
     assert_eq!(snapshot["origin"]["terminal_id"], "terminal-lead");
     assert_eq!(snapshot["origin"]["session_id"], "session-lead");
-    assert_eq!(snapshot["origin"]["host"], "claude");
+    assert_eq!(snapshot["origin"]["host"], "pi");
     assert_eq!(snapshot["origin"]["label"], "@lead");
     assert_eq!(snapshot["origin"]["status"], "working");
     assert_eq!(snapshot["origin"]["cwd"], "/tmp/repo");
@@ -693,7 +759,7 @@ fn origin_is_bound_and_peers_are_named_from_namedrop_state() {
     // The panel's own pane is never its own subject.
     assert!(!pane_ids(&snapshot).iter().any(|id| id == "pane-panel"));
     assert_eq!(row(&snapshot, "pane-reviewer")["label"], "@reviewer");
-    assert_eq!(row(&snapshot, "pane-reviewer")["host"], "codex");
+    assert_eq!(row(&snapshot, "pane-reviewer")["host"], "agy");
     assert_eq!(
         row(&snapshot, "pane-reviewer")["session_id"],
         "session-reviewer"
@@ -820,9 +886,9 @@ fn outstanding_requests_report_delivery_truth_and_never_pane_text() {
     let lead = runtime(&directory, &herdr, &clock, &ids, "pane-lead");
     let reviewer = runtime(&directory, &herdr, &clock, &ids, "pane-reviewer");
     let tests = runtime(&directory, &herdr, &clock, &ids, "pane-tests");
-    register("address-lead", AgentRuntime::ClaudeCode, &lead);
-    register("address-reviewer", AgentRuntime::Codex, &reviewer);
-    register("address-tests", AgentRuntime::ClaudeCode, &tests);
+    register("address-lead", AgentRuntime::Pi, &lead);
+    register("address-reviewer", AgentRuntime::Agy, &reviewer);
+    register("address-tests", AgentRuntime::Pi, &tests);
     namedrop::execute_lifecycle_operation("reconcile", json!({}), &lead).unwrap();
     // @docs is named but never registered, so nothing can be submitted to it.
     herdr
@@ -873,14 +939,15 @@ fn outstanding_requests_report_delivery_truth_and_never_pane_text() {
     );
     assert!(!waits[1]["request_id"].as_str().unwrap().is_empty());
 
-    // Never delivered, with the structured reason it was not.
+    // @docs is auto-registered on reconcile (zero-turn agy onboarding), but its
+    // pane is still working, so delivery waits with that structured reason.
     assert_eq!(waits[2]["alias"], "docs");
     assert_eq!(waits[2]["state"], "queued");
     assert!(
         waits[2]["reason"]
             .as_str()
             .unwrap()
-            .contains("no active Namedrop registration"),
+            .contains("the recipient is not idle"),
         "{}",
         waits[2]["reason"]
     );
@@ -957,7 +1024,7 @@ fn personas_come_from_saved_names_and_never_from_pane_text() {
     let herdr = SnapshotSpace::new(&directory, Arc::clone(&clock));
     let ids = SequenceIds(AtomicU64::new(1));
     let lead = runtime(&directory, &herdr, &clock, &ids, "pane-lead");
-    register("address-lead", AgentRuntime::ClaudeCode, &lead);
+    register("address-lead", AgentRuntime::Pi, &lead);
 
     let snapshot = collect(
         &lead,
@@ -1183,7 +1250,7 @@ fn a_crowded_space_still_produces_a_bounded_snapshot() {
         herdr.open(pane(
             &pane_id,
             &format!("terminal-extra-{index}"),
-            Some("codex"),
+            Some("agy"),
             Some(&format!("session-extra-{index}")),
             "idle",
             "Extra",
@@ -1319,7 +1386,7 @@ fn a_long_page_of_requests_leaves_budget_for_the_rest_of_the_panel() {
     let herdr = SnapshotSpace::new(&directory, Arc::clone(&clock));
     let ids = SequenceIds(AtomicU64::new(1));
     let lead = runtime(&directory, &herdr, &clock, &ids, "pane-lead");
-    register("address-lead", AgentRuntime::ClaudeCode, &lead);
+    register("address-lead", AgentRuntime::Pi, &lead);
     for (index, alias) in ["reviewer", "tests", "docs"].iter().enumerate() {
         execute_message_operation(
             "send",

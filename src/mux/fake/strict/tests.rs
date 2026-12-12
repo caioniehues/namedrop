@@ -18,7 +18,7 @@ fn author() -> FakeMux {
         .space("workspace-1")
         .checkout("/repo")
         .pane("pane-author")
-        .claude()
+        .pi()
         .session("session-author")
         .idle()
         .screen_shape(ScreenShape {

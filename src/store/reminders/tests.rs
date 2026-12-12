@@ -122,7 +122,7 @@ impl Fixture {
                 namespace,
                 "registration",
                 &owner().address,
-                AgentRuntime::Codex,
+                AgentRuntime::Pi,
                 "nonce",
                 &by(0),
             )?;
@@ -130,7 +130,7 @@ impl Fixture {
                 namespace,
                 &owner().address,
                 &owner().session,
-                AgentRuntime::Codex,
+                AgentRuntime::Pi,
                 "collab/v1",
                 "nonce",
                 crate::complete_capability_profile(),
@@ -214,14 +214,28 @@ impl Fixture {
             Ok(message)
         })
     }
-    fn operator_original(&self, private: bool) -> MessageId {
+    fn operator_original(&self) -> MessageId {
         self.tx(|tx| {
-            let thread = if private {
-                crate::store::direct_messages::thread_id(&owner().address)
-            } else {
-                ThreadId::new("original-thread")
-            };
-            tx.ensure_operator_author(&ns(), &by(1))?;
+            let thread = ThreadId::new("original-thread");
+            tx.transaction.execute(
+                "INSERT OR IGNORE INTO pane_roles (
+                    session_socket_id, worktree_id, role_id, name, description
+                 ) VALUES (?1, ?2, 'operator:local', 'operator', 'local operator')",
+                params![ns().session_socket_id, ns().space_id.as_str()],
+            )?;
+            tx.transaction.execute(
+                "INSERT OR IGNORE INTO pane_addresses (
+                    session_socket_id, worktree_id, address_id, role_id,
+                    retired, collaboration_disabled, created_at_ms
+                 ) VALUES (?1, ?2, 'operator:local', 'operator:local', 0, 0, 1)",
+                params![ns().session_socket_id, ns().space_id.as_str()],
+            )?;
+            tx.transaction.execute(
+                "INSERT OR IGNORE INTO alias_claims (
+                    session_socket_id, worktree_id, alias, address_id, claim_state
+                 ) VALUES (?1, ?2, 'operator', 'operator:local', 'active')",
+                params![ns().session_socket_id, ns().space_id.as_str()],
+            )?;
             tx.create_thread(&ns(), &thread, "remind me", &by(1))?;
             let id = MessageId::new("question");
             tx.append_message_mode(
@@ -237,12 +251,7 @@ impl Fixture {
                     request_id: "question".into(),
                     authored_source: "@owner remind me".into(),
                     body: "remind me".into(),
-                    grammar_version: if private {
-                        "direct-message/v1"
-                    } else {
-                        "channel/v1"
-                    }
-                    .into(),
+                    grammar_version: "channel/v1".into(),
                     recipients: vec![crate::MessageRecipientDraft {
                         address_id: owner().address,
                         alias_snapshot: "owner".into(),
@@ -253,11 +262,7 @@ impl Fixture {
                 },
                 &by(1),
                 None,
-                if private {
-                    MessageAppendMode::DirectMessage
-                } else {
-                    MessageAppendMode::Normal
-                },
+                MessageAppendMode::Normal,
             )?;
             Ok(id)
         })
@@ -836,7 +841,7 @@ fn reminder_owner_fences_due_dispatch_and_lease() {
                 &ns(),
                 "replacement",
                 &owner().address,
-                AgentRuntime::Codex,
+                AgentRuntime::Pi,
                 "replacement-nonce",
                 &by(60_001),
             )?;
@@ -844,7 +849,7 @@ fn reminder_owner_fences_due_dispatch_and_lease() {
                 &ns(),
                 &owner().address,
                 &AgentSessionId::new("successor"),
-                AgentRuntime::Codex,
+                AgentRuntime::Pi,
                 "collab/v1",
                 "replacement-nonce",
                 crate::complete_capability_profile(),
@@ -1552,7 +1557,7 @@ fn reminder_startup_catchup_keeps_transient_failure_eligible() {
     assert_eq!(f.prompts.get(), 0);
 }
 
-/// The due loop reads Herdr's error code, not its message: a transient
+/// The due loop reads the multiplexer's error code, not its message: a transient
 /// failure whose text names `workspace_not_found` keeps its namespace
 /// draining and due for a retry.
 #[test]
@@ -1714,8 +1719,8 @@ fn reminder_startup_retry_does_not_redrain_successful_busy_namespaces() {
         f.fire("busy");
         let unavailable = StateNamespace::for_space("test-socket", "unavailable");
         f.initialize(&unavailable);
-        let herdr = f.scoped(&unavailable, None);
-        let live = crate::discover_worktree_for_workspace(&herdr, "unavailable").unwrap();
+        let mux = f.scoped(&unavailable, None);
+        let live = crate::discover_worktree_for_workspace(&mux, "unavailable").unwrap();
         f.tx(|tx| {
             tx.set_reminder(
                 &unavailable,
@@ -1802,155 +1807,114 @@ fn reminder_startup_retry_does_not_redrain_successful_busy_namespaces() {
 }
 
 #[test]
-fn reminder_operator_wakes_keep_dm_and_channel_reply_routes() {
-    for private in [false, true] {
-        let f = Fixture::new();
-        let original = f.operator_original(private);
-        f.settle_original();
-        f.set("r", Some(original.clone()), crate::reminder::Repeat::Once);
-        f.fire("r");
-        let wake = f.lease("wake", 60_001);
-        let input = f.tx(|tx| {
-            let envelope = tx.delivery_envelope(
-                &ns(),
-                &wake.attempt_id,
-                crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
-            )?;
-            assert_eq!(
-                envelope.control.reply_mode,
-                if private {
-                    crate::DeliveryReplyMode::DirectMessage
-                } else {
-                    crate::DeliveryReplyMode::Channel
-                }
-            );
-            assert!(
-                envelope
-                    .control
-                    .permitted_operations
-                    .iter()
-                    .any(|op| op == "reminder.set")
-            );
-            assert_ne!(envelope.control.message_id, original);
-            let mut input = envelope
+fn reminder_operator_wakes_keep_channel_reply_route() {
+    let f = Fixture::new();
+    let original = f.operator_original();
+    f.settle_original();
+    f.set("r", Some(original.clone()), crate::reminder::Repeat::Once);
+    f.fire("r");
+    let wake = f.lease("wake", 60_001);
+    let input = f.tx(|tx| {
+        let envelope = tx.delivery_envelope(
+            &ns(),
+            &wake.attempt_id,
+            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+        )?;
+        assert_eq!(
+            envelope.control.reply_mode,
+            crate::DeliveryReplyMode::Channel
+        );
+        assert!(
+            envelope
                 .control
-                .tool
-                .operations
+                .permitted_operations
                 .iter()
-                .find(|op| op.token == "reply")
-                .unwrap()
-                .input
-                .clone();
-            assert_eq!(input["in_reply_to"], json!(original));
-            assert_eq!(
-                input["source"],
-                json!(format!("@operator {}", crate::REPLY_BODY_PLACEHOLDER))
-            );
-            input["source"] = json!("@operator the current time");
-            tx.transition_delivery_attempt(
-                &ns(),
-                &wake.attempt_id,
-                DeliveryState::Submitted,
-                &by(60_002),
-            )?;
-            if private {
-                let thread = crate::store::direct_messages::thread_id(&owner().address);
-                tx.transaction.execute(
-                    "UPDATE thread_controls SET reply_allowance=0 WHERE thread_id=?1",
-                    [thread.as_str()],
-                )?;
-            }
-            Ok(input)
-        });
-        if private {
-            assert!(
-                StateStore::open(&f.state)
-                    .unwrap()
-                    .direct_message_peers(0)
-                    .unwrap()
-                    .iter()
-                    .all(|p| p.last_agent_message_id.is_none())
-            );
-        }
-        let ids = ProcessIds::default();
-        let runtime = crate::LifecycleRuntime {
-            state_directory: &f.state,
-            home_directory: None,
-            agent_config: Default::default(),
-            cwd: Path::new("/test-repo"),
-            workspace_id: Some("test-space"),
-            current_pane_id: Some("pane"),
-            session_socket_id: "test-socket",
-            mux: &*f.space,
-            clock: &crate::SystemClock,
-            ids: &ids,
-        };
-        crate::execute_message_operation("reply", input, &runtime).unwrap();
-        if private {
-            assert!(
-                StateStore::open(&f.state)
-                    .unwrap()
-                    .direct_message_peers(0)
-                    .unwrap()
-                    .iter()
-                    .any(|p| p.last_agent_message_id.is_some())
-            );
-        }
-        f.tx(|tx| {
-            assert!(tx.delivery_disposition_exists(&ns(), &wake.attempt_id)?);
-            if private {
-                assert!(tx.dashboard_rows(&ns())?.messages.is_empty());
-            }
-            Ok(())
-        });
-    }
+                .any(|op| op == "reminder.set")
+        );
+        assert_ne!(envelope.control.message_id, original);
+        let mut input = envelope
+            .control
+            .tool
+            .operations
+            .iter()
+            .find(|op| op.token == "reply")
+            .unwrap()
+            .input
+            .clone();
+        assert_eq!(input["in_reply_to"], json!(original));
+        assert_eq!(
+            input["source"],
+            json!(format!("@operator {}", crate::REPLY_BODY_PLACEHOLDER))
+        );
+        input["source"] = json!("@operator the current time");
+        tx.transition_delivery_attempt(
+            &ns(),
+            &wake.attempt_id,
+            DeliveryState::Submitted,
+            &by(60_002),
+        )?;
+        Ok(input)
+    });
+    let ids = ProcessIds::default();
+    let runtime = crate::LifecycleRuntime {
+        state_directory: &f.state,
+        home_directory: None,
+        agent_config: Default::default(),
+        cwd: Path::new("/test-repo"),
+        workspace_id: Some("test-space"),
+        current_pane_id: Some("pane"),
+        session_socket_id: "test-socket",
+        mux: &*f.space,
+        clock: &crate::SystemClock,
+        ids: &ids,
+    };
+    crate::execute_message_operation("reply", input, &runtime).unwrap();
+    f.tx(|tx| {
+        assert!(tx.delivery_disposition_exists(&ns(), &wake.attempt_id)?);
+        Ok(())
+    });
 }
 
 #[test]
 fn reminder_terminal_only_answers_relay_once_in_the_original_conversation() {
-    for private in [false, true] {
-        let f = Fixture::new();
-        let original = f.operator_original(private);
-        f.settle_original();
-        f.set("r", Some(original.clone()), crate::reminder::Repeat::Once);
-        f.fire("r");
-        let wake = f.lease("wake", 60_000);
-        f.tx(|tx| {
-            tx.transition_delivery_attempt(
-                &ns(),
-                &wake.attempt_id,
-                DeliveryState::Submitted,
-                &by(60_000),
-            )?;
-            let ending = crate::TerminalRelayEnd {
-                agent_session_id: owner().session,
-                attempt_id: wake.attempt_id.clone(),
-                turn_started_at_ms: 60_000,
-                ended_at_ms: 60_010,
-                text: "the current time".into(),
-            };
-            let relayed = tx
-                .relay_final_message(&ns(), &ending, &by(60_010))?
-                .expect("the reminder's answer is relayed");
-            let (parent, body): (String, String) = tx.transaction.query_row(
-                "SELECT in_reply_to,body FROM collaboration_messages WHERE message_id=?1",
-                [relayed.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(parent, original.as_str());
-            assert_eq!(body, "the current time");
-            let later = crate::TerminalRelayEnd {
-                ended_at_ms: 60_020,
-                ..ending
-            };
-            assert!(
-                tx.relay_final_message(&ns(), &later, &by(60_020))?
-                    .is_none()
-            );
-            if private {
-                assert!(tx.dashboard_rows(&ns())?.messages.is_empty());
-            }
-            Ok(())
-        });
-    }
+    let f = Fixture::new();
+    let original = f.operator_original();
+    f.settle_original();
+    f.set("r", Some(original.clone()), crate::reminder::Repeat::Once);
+    f.fire("r");
+    let wake = f.lease("wake", 60_000);
+    f.tx(|tx| {
+        tx.transition_delivery_attempt(
+            &ns(),
+            &wake.attempt_id,
+            DeliveryState::Submitted,
+            &by(60_000),
+        )?;
+        let ending = crate::TerminalRelayEnd {
+            agent_session_id: owner().session,
+            attempt_id: wake.attempt_id.clone(),
+            turn_started_at_ms: 60_000,
+            ended_at_ms: 60_010,
+            text: "the current time".into(),
+        };
+        let relayed = tx
+            .relay_final_message(&ns(), &ending, &by(60_010))?
+            .expect("the reminder's answer is relayed");
+        let (parent, body): (String, String) = tx.transaction.query_row(
+            "SELECT in_reply_to,body FROM collaboration_messages WHERE message_id=?1",
+            [relayed.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(parent, original.as_str());
+        assert_eq!(body, "the current time");
+        let later = crate::TerminalRelayEnd {
+            ended_at_ms: 60_020,
+            ..ending
+        };
+        assert!(
+            tx.relay_final_message(&ns(), &later, &by(60_020))?
+                .is_none()
+        );
+        Ok(())
+    });
 }

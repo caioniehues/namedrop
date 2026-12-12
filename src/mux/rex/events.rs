@@ -214,6 +214,7 @@ impl<'a> RexEvents<'a> {
     }
 
     /// Answers the relay call `call_id` with `result`.
+    #[cfg(test)]
     pub(crate) fn reply(&mut self, call_id: &str, result: Value) -> Result<(), String> {
         self.connection
             .request(

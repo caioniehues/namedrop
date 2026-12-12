@@ -6,9 +6,234 @@ mod cleanup;
 #[path = "support/executable.rs"]
 mod executable;
 
-use std::{fs, path::PathBuf, process::Command};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    os::unix::{
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
-struct Fixture(PathBuf);
+struct RexServer {
+    socket: PathBuf,
+    done: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl RexServer {
+    fn start(shell_pid: u32) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let socket = std::env::temp_dir().join(format!(
+            "nd-sh-rex-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let socket_str = socket.to_string_lossy().into_owned();
+        let server_pid = std::process::id();
+        let thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = serve_rex(&mut stream, server_pid, &socket_str, shell_pid);
+            }
+        });
+        Self {
+            socket,
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for RexServer {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.socket);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+fn read_ws_frame(stream: &mut UnixStream) -> io::Result<Option<Value>> {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header)?;
+    let opcode = header[0] & 0x0f;
+    let masked = (header[1] & 0x80) != 0;
+    let mut len = (header[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext)?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext)?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask)?;
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload)?;
+    if masked {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    if opcode == 8 {
+        return Ok(None);
+    }
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_ws_frame(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
+    let data = serde_json::to_vec(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut frame = Vec::with_capacity(data.len() + 10);
+    frame.push(0x81);
+    if data.len() < 126 {
+        frame.push(data.len() as u8);
+    } else if data.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&data);
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
+fn serve_rex(
+    stream: &mut UnixStream,
+    server_pid: u32,
+    socket: &str,
+    shell_pid: u32,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte)?;
+        head.push(byte[0]);
+    }
+    stream.write_all(
+        b"HTTP/1.1 101 Switching Protocols\r\n\
+          Upgrade: websocket\r\n\
+          Connection: Upgrade\r\n\
+          Sec-WebSocket-Protocol: rex.control.v1\r\n\r\n",
+    )?;
+    stream.flush()?;
+    let Some(hello) = read_ws_frame(stream)? else {
+        return Ok(());
+    };
+    if hello["type"] != "hello" {
+        return Ok(());
+    }
+    write_ws_frame(
+        stream,
+        &json!({
+            "type": "welcome",
+            "protocol": "rex.control.v1",
+            "api_revision": 41,
+            "limits": {"max_message_bytes": 4_194_304}
+        }),
+    )?;
+    while let Some(request) = read_ws_frame(stream)? {
+        let method = request["method"].as_str().unwrap_or_default();
+        let params = &request["payload"];
+        let payload = match method {
+            "server.status" => json!({
+                "pid": server_pid,
+                "host_id": "host:local",
+                "listeners": [{"primary": true, "transport": "unix", "addresses": [socket]}]
+            }),
+            "session.list" => json!({
+                "sessions": [{"session_id": "w1", "label": "work"}]
+            }),
+            "session.attach" => json!({
+                "view": {"windows": [{"layers": [{"blocks": [{"block_id": "p1", "host_id": "host:local"}]}]}]}
+            }),
+            "session.list_blocks" => json!({
+                "blocks": [{
+                    "block_id": "p1",
+                    "label": "shell",
+                    "creator_name": "com.superlogical.terminal",
+                    "host_id": "host:local",
+                    "placement": "placed",
+                    "window_id": "tab1"
+                }]
+            }),
+            "target.resolve" => {
+                if params["kinds"][0] == "window" {
+                    json!({"results": [{
+                        "status": "resolved",
+                        "target": {"kind": "window", "session_id": "w1", "window_id": "tab1", "label": "Main"}
+                    }]})
+                } else {
+                    json!({"results": [{
+                        "status": "resolved",
+                        "target": {"kind": "block", "session_id": "w1", "window_id": "tab1", "block_id": "p1", "label": "shell"}
+                    }]})
+                }
+            }
+            "com.superlogical.terminal.program_status" => json!({"records": []}),
+            "com.superlogical.terminal.process" => json!({
+                "child": {"pid": shell_pid, "name": "zsh", "path": "/bin/zsh"},
+                "foreground": {"pid": shell_pid, "name": "zsh", "path": "/bin/zsh"}
+            }),
+            "session.set_block_label" | "session.set_window_label" => json!({}),
+            other => {
+                write_ws_frame(
+                    stream,
+                    &json!({
+                        "type": "response",
+                        "id": request["id"],
+                        "seq": 1,
+                        "error": {"code": "not_found", "message": format!("unexpected Rex method: {other}"), "status": 404}
+                    }),
+                )?;
+                continue;
+            }
+        };
+        write_ws_frame(
+            stream,
+            &json!({"type": "response", "id": request["id"], "seq": 1, "payload": payload}),
+        )?;
+    }
+    Ok(())
+}
+
+struct Fixture {
+    root: PathBuf,
+    server: RexServer,
+    shell_dummy: Child,
+}
+
 impl Fixture {
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
@@ -16,54 +241,61 @@ impl Fixture {
             std::process::id()
         ));
         fs::create_dir_all(root.join("home")).unwrap();
-        let host = root.join("herdr");
-        executable::write_executable(&host, r#"#!/bin/sh
-case "$1 $2" in
-  'worktree list') printf '%s\n' '{"result":{"worktrees":[{"path":"/repo","open_workspace_id":"w1"}]}}';;
-  'pane list') printf '%s\n' '{"result":{"panes":[{"pane_id":"p1","terminal_id":"t1","tab_id":"tab1","workspace_id":"w1","agent_status":"unknown"}]}}';;
-  'pane process-info') printf '%s\n' '{"result":{"process_info":{"pane_id":"p1","shell_pid":SHELL_PID,"foreground_process_group_id":SHELL_PID,"foreground_processes":[{"pid":SHELL_PID,"name":"zsh","argv0":"zsh"}]}}}';;
-  'server reload-config') if [ -e "$HOME/reload-fails" ]; then echo 'reload unavailable' >&2; exit 1; fi; printf '%s\n' reloaded >> "$HOME/reloads"; printf '%s\n' '{}';;
-  'tab get') printf '%s\n' '{"result":{"label":"Main"}}';;
-  'pane report-metadata'|'tab rename') printf '%s\n' '{}';;
-  *) printf 'unexpected Herdr call: %s\n' "$*" >&2; exit 1;;
-esac
-"#.replace("SHELL_PID", &std::process::id().to_string()));
-        Self(root)
+        // Live solo process-group leader standing in for the pane's idle shell.
+        let shell_dummy = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let server = RexServer::start(shell_dummy.id());
+        Self {
+            root,
+            server,
+            shell_dummy,
+        }
     }
     fn home(&self) -> PathBuf {
-        self.0.join("home")
+        self.root.join("home")
     }
     fn command(&self, executable: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = crate::binary::command(executable);
         command
             .env("HOME", self.home())
-            .env("CLAUDE_CONFIG_DIR", self.home().join(".claude"))
-            .env("CODEX_HOME", self.home().join(".codex"))
             .env_remove("XDG_CONFIG_HOME")
-            .env("CODEX_HOME", self.home().join(".codex"))
             .env_remove("ZDOTDIR")
-            .env_remove("HERDR_CONFIG_PATH")
-            .env_remove("HERDR_PLUGIN_STATE_DIR")
+            .env_remove("NAMEDROP_STATE_DIR")
+            .env_remove("REX_SERVER")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
             .env("SHELL", "/bin/zsh")
             .env("PATH", "/usr/bin:/bin")
-            .env("HERDR_BIN_PATH", self.0.join("herdr"))
-            .env("HERDR_SOCKET_PATH", "isolated-socket")
-            .env("HERDR_WORKSPACE_ID", "w1")
-            .env("HERDR_PANE_ID", "p1");
+            .env(
+                "NAMEDROP_ENDPOINT",
+                format!("rex:{}", self.server.socket.display()),
+            )
+            .env("NAMEDROP_SPACE_ID", "w1")
+            .env("NAMEDROP_PANE_ID", "p1");
         command
     }
     fn activate(&self, binary: &std::path::Path) -> std::process::Output {
+        self.activate_with_shell(binary, "/bin/zsh")
+    }
+    fn activate_with_shell(&self, binary: &std::path::Path, shell: &str) -> std::process::Output {
         let mut command = self.command(binary);
         command
+            .env("SHELL", shell)
             .arg("--plugin-state")
-            .arg(self.0.join("state"))
+            .arg(self.root.join("state"))
             .args(["activate", "--input-json", "{\"confirmed\":true}"]);
         command.output().unwrap()
     }
     fn cli(&self, args: &[&str]) -> std::process::Output {
         self.command(crate::binary::namedrop_path())
             .arg("--plugin-state")
-            .arg(self.0.join("state"))
+            .arg(self.root.join("state"))
             .args(args)
             .output()
             .unwrap()
@@ -93,7 +325,7 @@ sys.exit(child.wait(timeout=10))
             ])
             .arg(crate::binary::namedrop_path())
             .arg("--plugin-state")
-            .arg(self.0.join("state"))
+            .arg(self.root.join("state"))
             .args(args)
             .output()
             .unwrap()
@@ -101,7 +333,9 @@ sys.exit(child.wait(timeout=10))
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        cleanup::remove_fixture(&self.0).unwrap();
+        let _ = self.shell_dummy.kill();
+        let _ = self.shell_dummy.wait();
+        let _ = cleanup::remove_fixture(&self.root);
     }
 }
 fn success(output: std::process::Output) -> String {
@@ -112,21 +346,27 @@ fn success(output: std::process::Output) -> String {
 #[test]
 fn activation_makes_the_readme_command_work_in_a_fresh_shell_and_refreshes_its_path() {
     let f = Fixture::new("activation");
+    let (shell, rc_name) = if Path::new("/bin/zsh").exists() {
+        ("/bin/zsh", ".zshrc")
+    } else {
+        ("/bin/bash", ".bashrc")
+    };
     fs::write(
-        f.home().join(".zshrc"),
+        f.home().join(rc_name),
         "# existing settings\nexport KEEP_ME=yes\n",
     )
     .unwrap();
     let binary = std::path::Path::new(crate::binary::namedrop_path());
-    success(f.activate(binary));
+    success(f.activate_with_shell(binary, shell));
     let wrapper = f.home().join(".local/bin/namedrop");
     assert!(
         wrapper.is_file(),
         "activation must install the namedrop command"
     );
-    let first_rc = fs::read(f.home().join(".zshrc")).unwrap();
+    let first_rc = fs::read(f.home().join(rc_name)).unwrap();
     let named = success(
-        f.command("/bin/zsh")
+        f.command(shell)
+            .env("SHELL", shell)
             .args(["-ic", "namedrop name @build --type terminal"])
             .output()
             .unwrap(),
@@ -134,19 +374,20 @@ fn activation_makes_the_readme_command_work_in_a_fresh_shell_and_refreshes_its_p
     let named: serde_json::Value = serde_json::from_str(&named).unwrap();
     assert_eq!(named["data"]["alias"], "@build");
     assert_eq!(named["data"]["pane_type"], "terminal");
-    assert!(f.0.join("state/namedrop.sqlite3").is_file());
+    assert!(f.root.join("state/namedrop.sqlite3").is_file());
 
-    let next = f.0.join("replacement binary");
+    let next = f.root.join("replacement binary");
     executable::copy_executable(binary, &next);
-    success(f.activate(&next));
+    success(f.activate_with_shell(&next, shell));
     assert!(
         fs::read_to_string(&wrapper)
             .unwrap()
             .contains("replacement binary")
     );
-    assert_eq!(fs::read(f.home().join(".zshrc")).unwrap(), first_rc);
+    assert_eq!(fs::read(f.home().join(rc_name)).unwrap(), first_rc);
     let version = success(
-        f.command("/bin/zsh")
+        f.command(shell)
+            .env("SHELL", shell)
             .args(["-ic", "namedrop --version; test \"$KEEP_ME\" = yes"])
             .output()
             .unwrap(),
@@ -184,7 +425,7 @@ fn activation_preserves_an_unrelated_command_and_shell_configuration() {
 #[test]
 fn activation_refuses_symlinked_startup_files_before_installing_the_command() {
     let f = Fixture::new("symlink");
-    let original = f.0.join("user configuration");
+    let original = f.root.join("user configuration");
     fs::write(&original, "# preserved\n").unwrap();
     std::os::unix::fs::symlink(&original, f.home().join(".zshrc")).unwrap();
     let result = f.activate(std::path::Path::new(crate::binary::namedrop_path()));
@@ -201,16 +442,15 @@ fn activation_refuses_symlinked_startup_files_before_installing_the_command() {
 #[test]
 fn activation_reports_partial_installation_as_failure_in_json_and_human_output() {
     let f = Fixture::new("package-conflict");
-    let skill = f.home().join(".agents/skills/namedrop");
+    let skill = f.home().join(".pi/agent/extensions/namedrop");
     fs::create_dir_all(&skill).unwrap();
     fs::write(skill.join("SKILL.md"), "user-owned skill\n").unwrap();
     for human in [false, true] {
         let mut command = f.command(crate::binary::namedrop_path());
-        command.arg("--plugin-state").arg(f.0.join("state")).args([
-            "activate",
-            "--input-json",
-            "{\"confirmed\":true}",
-        ]);
+        command
+            .arg("--plugin-state")
+            .arg(f.root.join("state"))
+            .args(["activate", "--input-json", "{\"confirmed\":true}"]);
         if human {
             command.arg("--human");
         } else {
@@ -226,7 +466,7 @@ fn activation_reports_partial_installation_as_failure_in_json_and_human_output()
             let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(response["data"]["activated"], true);
             assert_eq!(
-                response["data"]["integration_packages"]["codex"]["installed"],
+                response["data"]["integration_packages"]["pi"]["installed"],
                 false
             );
         }
@@ -245,7 +485,7 @@ fn activation_supports_bash_login_and_interactive_shells_without_shadowing_profi
         .command(crate::binary::namedrop_path())
         .env("SHELL", "/bin/bash")
         .arg("--plugin-state")
-        .arg(f.0.join("state"))
+        .arg(f.root.join("state"))
         .args(["activate", "--input-json", "{\"confirmed\":true}"])
         .output()
         .unwrap();
@@ -279,19 +519,30 @@ fn activation_honors_zdotdir_inside_the_isolated_home() {
         f.command(crate::binary::namedrop_path())
             .env("ZDOTDIR", &zdotdir)
             .arg("--plugin-state")
-            .arg(f.0.join("state"))
+            .arg(f.root.join("state"))
             .args(["activate", "--input-json", "{\"confirmed\":true}"])
             .output()
             .unwrap(),
     );
     assert!(!f.home().join(".zshrc").exists());
-    let output = success(
-        f.command("/bin/zsh")
-            .env("ZDOTDIR", zdotdir)
-            .args(["-ic", "namedrop --version"])
-            .output()
-            .unwrap(),
-    );
+    assert!(zdotdir.join(".zshrc").is_file());
+    let output = if Path::new("/bin/zsh").exists() {
+        success(
+            f.command("/bin/zsh")
+                .env("ZDOTDIR", &zdotdir)
+                .args(["-ic", "namedrop --version"])
+                .output()
+                .unwrap(),
+        )
+    } else {
+        success(
+            f.command("/bin/sh")
+                .env("ZDOTDIR", &zdotdir)
+                .args(["-c", ". \"$ZDOTDIR/.zshrc\" && namedrop --version"])
+                .output()
+                .unwrap(),
+        )
+    };
     assert_eq!(
         output.trim(),
         format!("namedrop {}", env!("CARGO_PKG_VERSION"))
@@ -328,7 +579,7 @@ fn terminal_commands_are_readable_while_pipes_and_explicit_json_keep_the_protoco
     );
     assert!(!text.contains("protocol_version"));
     let text = success(f.cli(&["group", "list", "--human"]));
-    assert_eq!(text.trim(), "No saved groups in this space.");
+    assert_eq!(text.trim(), "No saved groups in this Rex session.");
     let description: serde_json::Value =
         serde_json::from_str(&success(f.terminal(&["describe", "send"]))).unwrap();
     assert_eq!(description["protocol_version"], "collab/v1");
@@ -366,168 +617,4 @@ fn human_health_and_errors_preserve_failure_status_and_json_can_be_forced() {
     assert_eq!(invalid.status.code(), Some(64));
     let invalid: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
     assert_eq!(invalid["status"], "rejected");
-}
-
-#[test]
-fn activation_installs_and_reloads_every_shortcut_without_an_extra_command() {
-    let f = Fixture::new("status-shortcut");
-    let binary = std::path::Path::new(crate::binary::namedrop_path());
-    let first: serde_json::Value = serde_json::from_str(&success(f.activate(binary))).unwrap();
-    assert_eq!(first["data"]["shortcuts"]["status"], "installed");
-    assert_eq!(first["data"]["shortcuts"]["reloaded"], true);
-    assert!(first["data"]["shortcuts"]["next_step"].is_null());
-    let path = f.home().join(".config/herdr/config.toml");
-    let config = fs::read_to_string(&path).unwrap();
-    let parsed = config.parse::<toml_edit::DocumentMut>().unwrap();
-    let bound: Vec<_> = parsed["keys"]["command"]
-        .as_array_of_tables()
-        .unwrap()
-        .iter()
-        .map(|binding| {
-            assert_eq!(binding["type"].as_str(), Some("plugin_action"));
-            (
-                binding["key"].as_str().unwrap(),
-                binding["command"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    // Doctor avoids prefix+shift+d, which is Herdr's own close_workspace.
-    assert_eq!(
-        bound,
-        [
-            ("prefix+shift+s", "namedrop.agent-status"),
-            ("prefix+shift+i", "namedrop.name-agent"),
-            ("prefix+shift+m", "namedrop.manage-addresses"),
-            ("prefix+shift+h", "namedrop.doctor"),
-            ("prefix+shift+o", "namedrop.tour"),
-        ]
-    );
-    let human = success(f.cli(&[
-        "--human",
-        "activate",
-        "--input-json",
-        "{\"confirmed\":true}",
-    ]));
-    for line in [
-        "Agent status shortcut: prefix+shift+s",
-        "Name this pane shortcut: prefix+shift+i",
-        "Manage names shortcut: prefix+shift+m",
-        "Doctor shortcut: prefix+shift+h",
-        "Tour shortcut: prefix+shift+o",
-    ] {
-        assert!(human.contains(line), "{human}");
-    }
-    // Updating uses activation too; repeats do not duplicate or rewrite bindings.
-    success(f.activate(binary));
-    assert_eq!(fs::read_to_string(&path).unwrap(), config);
-    assert_eq!(
-        fs::read_to_string(f.home().join("reloads"))
-            .unwrap()
-            .lines()
-            .count(),
-        3
-    );
-    // A previously chosen alternative key is retained and loaded.
-    let custom = config.replace("prefix+shift+h", "prefix+shift+d");
-    fs::write(&path, &custom).unwrap();
-    let report: serde_json::Value = serde_json::from_str(&success(f.activate(binary))).unwrap();
-    assert_eq!(report["data"]["shortcuts"]["status"], "already_configured");
-    assert_eq!(
-        report["data"]["shortcuts"]["bindings"][3]["key"],
-        "prefix+shift+d"
-    );
-    assert_eq!(fs::read_to_string(&path).unwrap(), custom);
-}
-
-#[test]
-fn activation_reports_shortcut_conflicts_and_reload_failures() {
-    let f = Fixture::new("status-conflict");
-    let path = f.home().join(".config/herdr/config.toml");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let conflict =
-        "# user key\n[[keys.command]]\nkey='prefix+shift+s'\ntype='shell'\ncommand='echo keep'\n";
-    fs::write(&path, conflict).unwrap();
-    let human = success(f.cli(&[
-        "--human",
-        "activate",
-        "--input-json",
-        "{\"confirmed\":true}",
-    ]));
-    assert!(
-        human.contains("Agent status shortcut needs attention"),
-        "{human}"
-    );
-    assert!(human.contains("already has a binding"), "{human}");
-    assert!(human.contains("Doctor shortcut: prefix+shift+h"), "{human}");
-    // The taken key keeps its binding; the other shortcuts are still added and loaded.
-    let after = fs::read_to_string(&path).unwrap();
-    assert!(after.starts_with(conflict), "{after}");
-    let parsed = after.parse::<toml_edit::DocumentMut>().unwrap();
-    let commands = parsed["keys"]["command"].as_array_of_tables().unwrap();
-    assert_eq!(commands.len(), 5);
-    assert!(
-        commands
-            .iter()
-            .all(|binding| binding["command"].as_str() != Some("namedrop.agent-status"))
-    );
-    assert!(f.home().join("reloads").exists());
-    fs::write(&path, "# preserve this comment\n").unwrap();
-    fs::write(f.home().join("reload-fails"), "").unwrap();
-    let report: serde_json::Value = serde_json::from_str(&success(
-        f.activate(std::path::Path::new(crate::binary::namedrop_path())),
-    ))
-    .unwrap();
-    assert_eq!(report["data"]["shortcuts"]["reloaded"], false);
-    assert!(
-        report["data"]["shortcuts"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("reload unavailable")
-    );
-    assert!(
-        fs::read_to_string(&path)
-            .unwrap()
-            .contains("# preserve this comment")
-    );
-    fs::remove_file(f.home().join("reload-fails")).unwrap();
-    let report: serde_json::Value = serde_json::from_str(&success(
-        f.activate(std::path::Path::new(crate::binary::namedrop_path())),
-    ))
-    .unwrap();
-    assert_eq!(report["data"]["shortcuts"]["reloaded"], true);
-}
-
-#[test]
-fn activation_uses_the_config_override_and_refuses_a_symlink() {
-    let f = Fixture::new("status-config-override");
-    let config = f.0.join("custom/config.toml");
-    let activate = || {
-        let mut command = f.command(crate::binary::namedrop_path());
-        command
-            .env("HERDR_CONFIG_PATH", &config)
-            .arg("--plugin-state")
-            .arg(f.0.join("state"))
-            .args(["activate", "--input-json", "{\"confirmed\":true}"]);
-        serde_json::from_str::<serde_json::Value>(&success(command.output().unwrap())).unwrap()
-    };
-    let report = activate();
-    assert_eq!(
-        report["data"]["shortcuts"]["path"],
-        config.to_str().unwrap()
-    );
-    assert!(config.exists());
-    assert!(!f.home().join(".config/herdr/config.toml").exists());
-    let original = f.0.join("original-config.toml");
-    fs::rename(&config, &original).unwrap();
-    let before = fs::read(&original).unwrap();
-    std::os::unix::fs::symlink(&original, &config).unwrap();
-    let report = activate();
-    assert_eq!(report["data"]["shortcuts"]["status"], "unavailable");
-    assert!(
-        report["data"]["shortcuts"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("regular file")
-    );
-    assert_eq!(fs::read(&original).unwrap(), before);
 }

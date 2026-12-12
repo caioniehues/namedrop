@@ -1,10 +1,8 @@
-//! Whether a running Codex session can still run Namedrop's hooks.
+//! Whether a running agent session can still run Namedrop's hooks.
 //!
-//! Codex runs a plugin's hooks from its own copy and refuses them once that copy
-//! differs from what the session approved. Installing a new version removes the
-//! old copy. A refused hook can report nothing, so every hook that does run records
-//! the copy it ran from. A session whose copy is gone is one Codex is refusing. A
-//! session with no record has run no hook yet, and may only be starting.
+//! Some hosts run hooks from an approved plugin copy and refuse them once that
+//! copy differs from what the session started with. Every hook that runs records
+//! the copy it ran from, so a session whose recorded copy is gone can be detected.
 
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -13,7 +11,8 @@ use std::time::{Duration, SystemTime};
 
 const FORGET_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-pub(crate) const REFUSED_REASON: &str = "Codex refused this session's Namedrop hooks because the plugin changed after the session started. Start a new Codex session in that pane and trust the hooks at Hooks need review";
+#[allow(dead_code)]
+pub(crate) const REFUSED_REASON: &str = "The agent host refused this session's Namedrop hooks because the plugin changed after the session started. Start a new agent session in that pane.";
 
 fn directory(state: &Path) -> PathBuf {
     state.join("hook-runs")
@@ -45,6 +44,7 @@ pub fn record_hook_run(input: &str, state: &Path, plugin_root: Option<&Path>) {
     let _ = fs::write(record, root);
 }
 
+#[allow(dead_code)]
 pub(crate) fn refused(state: &Path, session: &str) -> bool {
     fs::read_to_string(path(state, session))
         .is_ok_and(|root| !root.is_empty() && !Path::new(&root).is_dir())

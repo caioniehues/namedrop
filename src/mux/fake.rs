@@ -207,12 +207,12 @@ impl FakeSpace {
         self.panes.iter().filter(|pane| !pane.hidden)
     }
 
-    /// Matches the Herdr adapter, so stored state keys do not depend on
+    /// Matches the Rex adapter, so stored state keys do not depend on
     /// which implementation a test uses.
     pub(crate) fn worktree(&self) -> WorktreeId {
         match &self.checkout {
             Some(checkout) => WorktreeId::new(checkout.path.to_string_lossy()),
-            None => WorktreeId::new(format!("herdr-space:{}", self.id.as_str())),
+            None => WorktreeId::new(format!("rex-space:{}", self.id.as_str())),
         }
     }
 }
@@ -339,11 +339,6 @@ impl World {
             .iter_mut()
             .find(|candidate| candidate.id.as_str() == space)
             .unwrap_or_else(|| panic!("the world has no space {space}"))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_sent(&mut self, sent: Sent) {
-        self.sent.push(sent);
     }
 
     pub(crate) fn set_state(&mut self, pane: &PaneId, state: AgentState) {
@@ -577,11 +572,11 @@ fn unpoisoned<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl FakeMux {
-    /// `FakeMux::world().space("workspace-1").pane("pane-author").claude().session("session-author").idle().build()`
+    /// `FakeMux::world().space("workspace-1").pane("pane-author").pi().session("session-author").idle().build()`
     pub fn world() -> WorldBuilder {
         WorldBuilder {
             endpoint: Endpoint {
-                kind: MuxKind::Herdr,
+                kind: MuxKind::Rex,
                 key: "fake-socket".to_owned(),
             },
             world: World::default(),
@@ -918,7 +913,7 @@ impl FakeMux {
 
     /// Opens panes in `space` mid-test. `describe` is handed a builder whose
     /// current space is `space`, and adds panes with the builder's own pane
-    /// methods, as in `|space| space.pane("pane-2").claude().idle()`. They
+    /// methods, as in `|space| space.pane("pane-2").pi().idle()`. They
     /// join the end of the space's listing.
     ///
     /// # Panics
@@ -1707,9 +1702,8 @@ impl MuxRead for Within<'_> {
     }
 }
 
-/// What a command cancelled before it started answers, in the words of the
-/// Herdr adapter's process transport.
-const CANCELLED: &str = "Herdr read cancelled";
+/// What a command cancelled before it started answers.
+const CANCELLED: &str = "Rex read cancelled";
 
 struct Channel<'a>(&'a FakeMux);
 
@@ -1908,12 +1902,12 @@ impl WorldBuilder {
         self
     }
 
-    pub fn claude(self) -> Self {
-        self.agent(AgentKind::Known(AgentRuntime::ClaudeCode))
+    pub fn pi(self) -> Self {
+        self.agent(AgentKind::Known(AgentRuntime::Pi))
     }
 
-    pub fn codex(self) -> Self {
-        self.agent(AgentKind::Known(AgentRuntime::Codex))
+    pub fn agy(self) -> Self {
+        self.agent(AgentKind::Known(AgentRuntime::Agy))
     }
 
     /// An agent the port does not recognize, named as the multiplexer names it.
@@ -2063,8 +2057,8 @@ fn bare_checkout(path: &Path) -> Checkout {
 /// The word the builder names an agent of `kind` by.
 fn agent_word(kind: &AgentKind) -> Option<String> {
     match kind {
-        AgentKind::Known(AgentRuntime::ClaudeCode) => Some("claude".to_owned()),
-        AgentKind::Known(AgentRuntime::Codex) => Some("codex".to_owned()),
+        AgentKind::Known(AgentRuntime::Pi) => Some("pi".to_owned()),
+        AgentKind::Known(AgentRuntime::Agy) => Some("agy".to_owned()),
         AgentKind::Other(name) => Some(name.clone()),
         AgentKind::Unreported => None,
     }

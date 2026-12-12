@@ -7,15 +7,9 @@ const RELAY_ID_PREFIX: &str = "terminal-relay:";
 /// reads as the agent's words and never as the answer the relay looks for.
 const NOTE_ID_PREFIX: &str = "progress-note:";
 
-/// Whether a message row that reads as `final-message/v1` is a progress
-/// note, or a copy of one mirrored from another space.
-pub(crate) fn is_progress_note(message_id: &str) -> bool {
-    message_id.starts_with(NOTE_ID_PREFIX)
-        || message_id.starts_with("bridge:") && message_id.contains(&format!(":{NOTE_ID_PREFIX}"))
-}
-
-/// SQL true when the row `message` is a progress note, as `is_progress_note`
-/// says. Agents never read one: the person sees it, and the answer follows.
+/// SQL true when the row `message` is a progress note, or a copy of one
+/// mirrored from another space. Agents never read one: the person sees it,
+/// and the answer follows.
 pub(super) fn progress_note_sql(message: &str) -> String {
     format!(
         "({message}.message_id LIKE '{NOTE_ID_PREFIX}%'
@@ -72,39 +66,6 @@ pub(super) fn effective_grammar_sql(message: &str) -> String {
     )
 }
 
-/// The disposition kind and id a leg reports, read with `leg_answer_joins_sql`.
-pub(super) const LEG_DISPOSITION_SQL: &str =
-    "CASE WHEN answer.message_id IS NULL THEN p.disposition_kind ELSE 'reply' END,
-     COALESCE(answer.message_id, p.disposition_id)";
-
-/// SQL joins that find the answer behind a leg's `no_reply`, with `a` as the
-/// leg's attempt and `p` as its disposition.
-///
-/// `relay_final_message` closes the attempt with a stored `no_reply` that
-/// deferred commands and its own idempotence depend on, so the leg reads as a
-/// reply here and nowhere earlier. An envoy's attempt is reflected from the
-/// workspace that holds the agent, as `bridge:<space>:<attempt>`, and its answer
-/// is the copy mirrored back, as `bridge:<space>:terminal-relay:<attempt>`.
-pub(super) fn leg_answer_joins_sql() -> String {
-    let bridged = format!(
-        "COALESCE({}, '')",
-        super::bridge::bridged_prefix_sql("envoy.origin_space_id")
-    );
-    format!(
-        "LEFT JOIN space_envoys envoy
-           ON envoy.session_socket_id = a.session_socket_id
-          AND envoy.worktree_id = a.worktree_id AND envoy.address_id = a.address_id
-         LEFT JOIN collaboration_messages answer
-           ON p.disposition_kind = 'no_reply'
-          AND answer.session_socket_id = p.session_socket_id
-          AND answer.worktree_id = p.worktree_id
-          AND answer.message_id = {bridged} || '{RELAY_ID_PREFIX}'
-              || substr(p.attempt_id, length({bridged}) + 1)
-          AND {grammar} = '{ANSWER_GRAMMAR}'",
-        grammar = effective_grammar_sql("answer"),
-    )
-}
-
 struct RelayAttempt {
     address_id: String,
     alias: String,
@@ -156,11 +117,7 @@ impl StateTransaction<'_> {
             params![namespace.session_socket_id, namespace.space_id.as_str(), source.as_str()],
             |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
         )?;
-        Ok((human
-            && self
-                .operator_projection_addresses(namespace)?
-                .contains(&author))
-        .then_some(source))
+        Ok((human && author == "operator:local").then_some(source))
     }
 
     /// Posts the final message of the turn that answered one attempt from the
@@ -385,85 +342,6 @@ impl StateTransaction<'_> {
             at,
         )
     }
-
-    /// Clears the flags 1.6.0 and 1.6.1 opened on final-message answers, in
-    /// every space. Scraped rows keep theirs until the person replies.
-    pub(crate) fn resolve_answer_attention(
-        &mut self,
-        attribution: &MutationAttribution,
-    ) -> Result<(), StoreError> {
-        let answers = {
-            let mut statement = self.transaction.prepare(&format!(
-                "SELECT i.session_socket_id, i.worktree_id, i.source_id
-                 FROM attention_items i JOIN collaboration_messages m
-                   ON m.session_socket_id=i.session_socket_id AND m.worktree_id=i.worktree_id
-                     AND m.message_id=i.source_id
-                 WHERE i.source_kind='terminal_relay' AND i.resolved_at_ms IS NULL
-                   AND {} <> '{GRAMMAR}'",
-                effective_grammar_sql("m")
-            ))?;
-            statement
-                .query_map([], |row| {
-                    Ok((
-                        StateNamespace::for_space(
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                        ),
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for (namespace, answer) in answers {
-            self.resolve_attention_source(
-                &namespace,
-                crate::AttentionSourceKind::TerminalRelay,
-                &answer,
-                attribution,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn resolve_terminal_relay_attention(
-        &mut self,
-        namespace: &StateNamespace,
-        thread: &ThreadId,
-        attribution: &MutationAttribution,
-    ) -> Result<(), StoreError> {
-        let mut conversations = self.paired_threads(namespace, thread)?;
-        conversations.push((namespace.clone(), thread.clone()));
-        for (namespace, thread) in conversations {
-            let ids = {
-                let mut statement = self.transaction.prepare(
-                    "SELECT i.source_id FROM attention_items i JOIN collaboration_messages m
-                     ON m.session_socket_id=i.session_socket_id AND m.worktree_id=i.worktree_id
-                       AND m.message_id=i.source_id
-                     WHERE i.session_socket_id=?1 AND i.worktree_id=?2 AND i.source_kind='terminal_relay'
-                       AND i.resolved_at_ms IS NULL AND m.thread_id=?3",
-                )?;
-                statement
-                    .query_map(
-                        params![
-                            namespace.session_socket_id,
-                            namespace.space_id.as_str(),
-                            thread.as_str()
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            for id in ids {
-                self.resolve_attention_source(
-                    &namespace,
-                    crate::AttentionSourceKind::TerminalRelay,
-                    &id,
-                    attribution,
-                )?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -494,11 +372,37 @@ pub(super) mod tests {
         (store, ns)
     }
 
+    fn insert_operator_author(
+        tx: &mut StateTransaction<'_>,
+        ns: &StateNamespace,
+    ) -> Result<(), StoreError> {
+        tx.transaction.execute(
+            "INSERT OR IGNORE INTO pane_roles (
+                session_socket_id, worktree_id, role_id, name, description
+             ) VALUES (?1, ?2, 'operator:local', 'operator', 'local operator')",
+            params![ns.session_socket_id, ns.space_id.as_str()],
+        )?;
+        tx.transaction.execute(
+            "INSERT OR IGNORE INTO pane_addresses (
+                session_socket_id, worktree_id, address_id, role_id,
+                retired, collaboration_disabled, created_at_ms
+             ) VALUES (?1, ?2, 'operator:local', 'operator:local', 0, 0, 1)",
+            params![ns.session_socket_id, ns.space_id.as_str()],
+        )?;
+        tx.transaction.execute(
+            "INSERT OR IGNORE INTO alias_claims (
+                session_socket_id, worktree_id, alias, address_id, claim_state
+             ) VALUES (?1, ?2, 'operator', 'operator:local', 'active')",
+            params![ns.session_socket_id, ns.space_id.as_str()],
+        )?;
+        Ok(())
+    }
+
     fn seed(store: &mut StateStore, ns: &StateNamespace, grammar: &str, operator: bool) {
         store
             .transaction(|tx| {
                 tx.activate_worktree(ns, &at(1))?;
-                tx.ensure_operator_author(ns, &at(1))?;
+                insert_operator_author(tx, ns)?;
                 for alias in ["agent", "peer"] {
                     tx.create_pane_address(
                         ns,
@@ -777,127 +681,25 @@ pub(super) mod tests {
             store.transaction(|tx| {
                 assert_eq!(tx.delivery_attempt_state(&ns, &DeliveryAttemptId::new("attempt"))?, DeliveryState::Settled);
                 assert!(tx.unresolved_attention_items(&ns)?.is_empty());
-                let rows = tx.dashboard_rows(&ns)?;
-                let snapshot = crate::dashboard::snapshot::build(&rows, None, 20);
-                let wire = serde_json::to_value(snapshot).unwrap();
-                let message = wire["messages"].as_array().unwrap().iter().find(|m|m["message_id"] == "terminal-relay:attempt").unwrap();
-                assert_eq!(message["kind"], "reply");
-                assert_eq!(message["author"], "agent");
-                assert_eq!(message["body"]["text"], "Which option?");
-                assert!(message["legs"].as_array().unwrap().is_empty());
-                assert_eq!(wire["attention"], serde_json::json!([]));
-                assert_ne!(wire["health"]["level"], "needs_you");
+                let (author, body, effective_grammar): (String, String, String) = tx.transaction.query_row(
+                    &format!(
+                        "SELECT m.author_address_id, m.body, {}
+                         FROM collaboration_messages m
+                         WHERE m.session_socket_id = ?1 AND m.worktree_id = ?2
+                           AND m.message_id = 'terminal-relay:attempt'",
+                        effective_grammar_sql("m")
+                    ),
+                    namespace_params(&ns),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(author, "agent");
+                assert_eq!(body, "Which option?");
+                assert_eq!(effective_grammar, ANSWER_GRAMMAR);
                 assert_eq!(tx.transaction.query_row("SELECT COUNT(*) FROM message_recipients WHERE message_id='terminal-relay:attempt'", [], |row|row.get::<_, i64>(0))?, 0);
                 assert_eq!(tx.thread_control_state(&ns, &ThreadId::new("thread"))?.reply_allowance, 10);
                 Ok(())
             }).unwrap();
         }
-    }
-
-    /// The wire stage of the request's leg in the channel snapshot, the paged
-    /// history and the thread pane.
-    fn request_stages(store: &mut StateStore, ns: &StateNamespace) -> [serde_json::Value; 3] {
-        let of = |messages: &[crate::store::dashboard::MessageRow],
-                  legs: &[crate::store::dashboard::LegRow]| {
-            let request = messages.iter().find(|m| m.message_id == "request").unwrap();
-            serde_json::to_value(crate::dashboard::snapshot::message(request, legs, None)).unwrap()
-                ["legs"][0]["stage"]
-                .clone()
-        };
-        let window = store.dashboard_rows(ns).unwrap();
-        let history = store.dashboard_history(ns, None, 10).unwrap().unwrap();
-        let thread = store
-            .dashboard_thread_context(ns, "request")
-            .unwrap()
-            .unwrap();
-        [
-            of(&window.messages, &window.legs),
-            of(&history.messages, &history.legs),
-            of(&thread.history.messages, &thread.history.legs),
-        ]
-    }
-
-    fn close_without_reply(store: &mut StateStore, ns: &StateNamespace, time: u64) {
-        store
-            .transaction(|tx| {
-                let attempt = DeliveryAttemptId::new("attempt");
-                let session = AgentSessionId::new("session");
-                tx.ensure_delivery_attempt_acknowledged(ns, &attempt, &session, &at(time))?;
-                tx.record_no_reply_disposition(ns, &attempt, "no-reply", &session, &at(time))
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn a_final_message_answer_reads_as_replied_in_every_leg_read() {
-        let replied = serde_json::json!({"stage": "replied", "reply_id": "terminal-relay:attempt"});
-        for grammar in ["channel/v1", "mention/v1"] {
-            let (mut store, ns) = fixture(grammar, true);
-            relay(&mut store, &ns, 20, "An answer");
-            assert_eq!(
-                request_stages(&mut store, &ns),
-                [(); 3].map(|()| replied.clone())
-            );
-        }
-        let (mut store, ns) = fixture("mention/v1", true);
-        close_without_reply(&mut store, &ns, 15);
-        relay(&mut store, &ns, 20, "An answer after closing");
-        assert_eq!(
-            request_stages(&mut store, &ns),
-            [(); 3].map(|()| replied.clone())
-        );
-    }
-
-    #[test]
-    fn a_scraped_relay_and_a_plain_no_reply_keep_their_receipt() {
-        let closed = serde_json::json!({"stage": "completed", "kind": "no_reply"});
-        let (mut store, ns) = fixture("channel/v1", true);
-        arm(&mut store, &ns, "attempt");
-        relay(&mut store, &ns, 20, "Scraped text");
-        assert_eq!(
-            request_stages(&mut store, &ns),
-            [(); 3].map(|()| closed.clone())
-        );
-
-        let (mut store, ns) = fixture("channel/v1", true);
-        close_without_reply(&mut store, &ns, 15);
-        assert_eq!(
-            request_stages(&mut store, &ns),
-            [(); 3].map(|()| closed.clone())
-        );
-    }
-
-    #[test]
-    fn a_scraped_relay_keeps_its_private_label_and_attention() {
-        let (mut store, ns) = fixture("mention/v1", true);
-        arm(&mut store, &ns, "attempt");
-        relay(&mut store, &ns, 20, "Which option?");
-        flag(&mut store, &ns, "terminal-relay:attempt");
-        store
-            .transaction(|tx| {
-                let rows = tx.dashboard_rows(&ns)?;
-                let snapshot = crate::dashboard::snapshot::build(&rows, None, 20);
-                let wire = serde_json::to_value(snapshot).unwrap();
-                let message = wire["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|m| m["message_id"] == "terminal-relay:attempt")
-                    .unwrap();
-                assert_eq!(message["kind"], "terminal_relay");
-                let card = wire["attention"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|a| a["source_kind"] == "terminal_relay")
-                    .unwrap();
-                assert_eq!(card["response"]["kind"], "reply");
-                assert_eq!(card["response"]["message_id"], "terminal-relay:attempt");
-                assert_eq!(card["response"]["address_id"], "agent");
-                assert_eq!(wire["health"]["level"], "needs_you");
-                Ok(())
-            })
-            .unwrap();
     }
 
     #[test]
@@ -922,10 +724,6 @@ pub(super) mod tests {
                         .any(|i| i.source_kind == crate::AttentionSourceKind::AgentDisposition),
                     "{items:?}"
                 );
-                let rows = tx.dashboard_rows(&ns)?;
-                let snapshot = crate::dashboard::snapshot::build(&rows, None, 22);
-                let wire = serde_json::to_value(snapshot).unwrap();
-                assert_eq!(wire["health"]["level"], "needs_you");
                 Ok(())
             })
             .unwrap();
@@ -962,23 +760,19 @@ pub(super) mod tests {
                 arm(&mut store, &ns, "attempt");
             }
             relay(&mut store, &ns, 20, "An ending");
-            let relayed = |messages: &[crate::store::dashboard::MessageRow]| {
-                messages
-                    .iter()
-                    .find(|m| m.message_id == "terminal-relay:attempt")
-                    .unwrap()
-                    .grammar_version
-                    .clone()
-            };
-            let rows = store.dashboard_rows(&ns).unwrap();
-            assert_eq!(relayed(&rows.messages), grammar);
-            let history = store.dashboard_history(&ns, None, 10).unwrap().unwrap();
-            assert_eq!(relayed(&history.messages), grammar);
-            let context = store
-                .dashboard_thread_context(&ns, "request")
-                .unwrap()
+            let effective: String = store
+                .connection
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM collaboration_messages m
+                         WHERE m.message_id='terminal-relay:attempt'",
+                        effective_grammar_sql("m")
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
-            assert_eq!(relayed(&context.history.messages), grammar);
+            assert_eq!(effective, grammar);
             let stored: String = store
                 .connection
                 .query_row(
@@ -990,19 +784,6 @@ pub(super) mod tests {
                 .unwrap();
             assert_eq!(stored, GRAMMAR, "writes keep the stored grammar");
         }
-    }
-
-    #[test]
-    fn a_final_message_is_a_reply_whatever_its_parent() {
-        use crate::dashboard::snapshot::MessageKind;
-        assert!(matches!(
-            MessageKind::of("final-message/v1", false),
-            MessageKind::Reply
-        ));
-        assert!(matches!(
-            MessageKind::of(GRAMMAR, true),
-            MessageKind::TerminalRelay
-        ));
     }
 
     #[test]
@@ -1067,13 +848,15 @@ pub(super) mod tests {
                     "snapshot leaked: {}",
                     context.payload
                 );
-                let rows = tx.dashboard_rows(&ns)?;
-                assert!(
-                    rows.messages
-                        .iter()
-                        .any(|message| message.grammar_version == GRAMMAR
-                            && message.body.contains("TERMINAL_PRIVATE_SENTINEL"))
-                );
+                let (grammar, body): (String, String) = tx.transaction.query_row(
+                    "SELECT grammar_version, body FROM collaboration_messages
+                     WHERE session_socket_id = ?1 AND worktree_id = ?2
+                       AND message_id = 'terminal-relay:attempt'",
+                    namespace_params(&ns),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(grammar, GRAMMAR);
+                assert!(body.contains("TERMINAL_PRIVATE_SENTINEL"));
                 Ok(())
             })
             .unwrap();
@@ -1182,19 +965,24 @@ pub(super) mod tests {
         assert!(
             relay_attempt(&mut store, &ns, "unknown", "session", 21, "No such attempt").is_none()
         );
-        let rows = store.transaction(|tx| tx.dashboard_rows(&ns)).unwrap();
-        assert_eq!(
-            rows.messages
-                .iter()
-                .filter(|m| m.message_id.starts_with("terminal-relay:"))
-                .map(|m| m.body.as_str())
-                .collect::<Vec<_>>(),
-            ["Which one?"]
-        );
+        let mut statement = store
+            .connection
+            .prepare(
+                "SELECT body FROM collaboration_messages
+                 WHERE message_id LIKE 'terminal-relay:%'
+                 ORDER BY thread_order",
+            )
+            .unwrap();
+        let bodies: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(bodies, ["Which one?"]);
     }
 
     #[test]
-    fn text_is_bounded_with_utf8_intact_and_snapshot_keeps_expandable_body() {
+    fn text_is_bounded_with_utf8_intact() {
         for armed in [false, true] {
             let (mut store, ns) = fixture("mention/v1", true);
             if armed {
@@ -1209,93 +997,20 @@ pub(super) mod tests {
                 ),
                 Some(MessageId::new("terminal-relay:attempt"))
             );
-            let rows = store.transaction(|tx| tx.dashboard_rows(&ns)).unwrap();
-            let snapshot = crate::dashboard::snapshot::build(&rows, None, 20);
-            let message = snapshot
-                .messages
-                .iter()
-                .find(|m| m.message_id == "terminal-relay:attempt")
+            let body: String = store
+                .connection
+                .query_row(
+                    "SELECT body FROM collaboration_messages
+                     WHERE message_id = 'terminal-relay:attempt'",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
             assert_eq!(
-                message.body.text.chars().count(),
+                body.chars().count(),
                 crate::TERMINAL_RELAY_MAX_CHARS,
                 "armed={armed}"
             );
         }
-    }
-
-    #[test]
-    fn human_reply_clears_attention_and_can_be_dispatched_to_relay_author() {
-        let (mut store, ns) = fixture("mention/v1", true);
-        arm(&mut store, &ns, "attempt");
-        relay(&mut store, &ns, 20, "Which one?");
-        flag(&mut store, &ns, "terminal-relay:attempt");
-        store
-            .transaction(|tx| {
-                let route = tx.message_route(&ns, &MessageId::new("terminal-relay:attempt"))?;
-                assert!(
-                    route
-                        .participants
-                        .iter()
-                        .any(|p| p.address_id.as_str() == "agent")
-                );
-                assert!(
-                    tx.unresolved_attention_items(&ns)?
-                        .iter()
-                        .any(|item| item.source_kind == crate::AttentionSourceKind::TerminalRelay)
-                );
-                tx.append_message(
-                    &ns,
-                    &draft(
-                        "human-answer",
-                        "operator:local",
-                        ActorKind::Human,
-                        "mention/v1",
-                        Some("terminal-relay:attempt"),
-                        "agent",
-                    ),
-                    &at(30),
-                )?;
-                assert!(
-                    !tx.unresolved_attention_items(&ns)?
-                        .iter()
-                        .any(|item| item.source_kind == crate::AttentionSourceKind::TerminalRelay)
-                );
-                assert!(
-                    tx.lease_mailbox_head(
-                        &ns,
-                        &PaneAddressId::new("agent"),
-                        &LeaseDraft {
-                            attempt_id: DeliveryAttemptId::new("followup-attempt"),
-                            binding_id: PaneBindingId::new("binding"),
-                            agent_session_id: AgentSessionId::new("session"),
-                            retry_of_attempt_id: None,
-                            owner: "test".to_owned(),
-                            acquired_at_ms: 31,
-                            expires_at_ms: 1000,
-                        },
-                        &at(31)
-                    )?
-                    .is_some()
-                );
-                tx.transition_delivery_attempt(
-                    &ns,
-                    &DeliveryAttemptId::new("followup-attempt"),
-                    DeliveryState::Submitted,
-                    &at(32),
-                )
-            })
-            .unwrap();
-        assert!(
-            relay_attempt(
-                &mut store,
-                &ns,
-                "followup-attempt",
-                "session",
-                40,
-                "Another answer?"
-            )
-            .is_some()
-        );
     }
 }

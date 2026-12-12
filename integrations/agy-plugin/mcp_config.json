@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "namedrop": {
+      "command": "namedrop",
+      "args": ["mcp"]
+    }
+  }
+}

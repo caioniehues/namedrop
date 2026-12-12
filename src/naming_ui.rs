@@ -1,4 +1,4 @@
-//! Terminal popups; operations own naming rules and health diagnostics.
+//! Terminal screens; operations own naming rules and health diagnostics.
 use super::popup_input::InputMode;
 use super::*;
 use crate::{
@@ -11,41 +11,11 @@ use namedrop::{
     cli::UiMode,
     discover_worktree_for_workspace,
     mux::{PaneFacts, PaneId, PopupScreen},
-    tour::{self, PageAction, Presentation},
 };
 use std::{
-    cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-
-/// Longest a non-interactive run defers a scripted key while a suggestion is
-/// still in flight. The interactive editor never waits: it polls.
-const SUGGESTION_WAIT: Duration = Duration::from_secs(20);
-
-pub(super) fn install_shortcuts(config: Option<&Path>) -> Result<serde_json::Value, String> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    namedrop::install_shortcuts(config, home.as_deref())
-}
-
-/// Clears the once-only marker so the current tour opens again the next time
-/// Namedrop sees an agent pane.
-pub(super) fn reset_tour(
-    options: &RuntimeOptions,
-    inherited: &dyn Inherited,
-) -> Result<serde_json::Value, String> {
-    with_runtime_options(options, inherited, |runtime| {
-        let cleared = tour::reset(runtime.state_directory, tour::CURRENT_ID)?;
-        Ok(serde_json::json!({
-            "presentation_id": tour::CURRENT_ID,
-            "cleared": cleared,
-        }))
-    })
-}
 
 pub(super) fn launch(
     options: &RuntimeOptions,
@@ -63,30 +33,18 @@ pub(super) fn launch_in_runtime(
 ) -> Result<serde_json::Value, String> {
     let workspace = runtime
         .workspace_id
-        .ok_or(runtime.mux.endpoint().kind.text(
-            "This popup requires an active Herdr space",
-            "This screen requires an active Rex session",
-            "This screen requires an active Herdr app space",
-        ))?;
+        .ok_or("This screen requires an active Rex session")?;
     let pane = runtime
         .current_pane_id
-        .ok_or(runtime.mux.endpoint().kind.text(
-            "This popup requires an active Herdr pane",
-            "This screen requires an active Rex pane",
-            "This screen requires an active Herdr app pane",
-        ))?;
+        .ok_or("This screen requires an active Rex pane")?;
     let origin = target_pane(runtime)?;
-    if mode == UiMode::Tour {
-        return tour::open_popup(runtime, &origin);
-    }
-    // The popup carries the Agent Session it was opened for, so asking for
+    // The screen carries the Agent Session it was opened for, so asking for
     // help later cannot reach a replacement session in the same pane.
     let screen = match mode {
         UiMode::Name => PopupScreen::Name,
         UiMode::Manage => PopupScreen::Manage,
         UiMode::Doctor => PopupScreen::Doctor,
         UiMode::Status => PopupScreen::Status,
-        UiMode::Tour => PopupScreen::Tour,
     };
     let target = PaneFacts {
         id: PaneId::new(pane),
@@ -97,23 +55,15 @@ pub(super) fn launch_in_runtime(
 }
 
 fn target_pane(runtime: &Runtime<'_>) -> Result<DiscoveredPane, String> {
-    let kind = runtime.mux.endpoint().kind;
-    let workspace = runtime.workspace_id.ok_or(kind.text(
-        "This popup is missing its invoking space",
-        "This screen is missing its invoking session",
-        "This screen is missing its invoking space",
-    ))?;
+    let workspace = runtime
+        .workspace_id
+        .ok_or("This screen is missing its invoking session")?;
     discover_worktree_for_workspace(runtime.mux, workspace)?
         .panes
         .into_iter()
         .find(|p| Some(p.pane_id.as_str()) == runtime.current_pane_id)
         .ok_or_else(|| {
-            kind.text(
-                "The invoking pane has closed. Open the popup again from your pane.",
-                "The invoking pane has closed. Open the screen again from your pane.",
-                "The invoking pane has closed. Open the screen again from your pane.",
-            )
-            .to_owned()
+            "The invoking pane has closed. Open the screen again from your pane.".to_owned()
         })
 }
 
@@ -130,13 +80,12 @@ pub(super) fn run(options: &RuntimeOptions, inherited: &dyn Inherited, mode: UiM
     match run_prompt(options, inherited, mode) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            // Keep actionable errors visible instead of closing the popup immediately.
+            // Keep actionable errors visible instead of closing the screen immediately.
             let width = popup_dimensions().0;
             let screen = match mode {
                 UiMode::Name => "Name this pane",
                 UiMode::Manage => "Names",
                 UiMode::Doctor => "Doctor",
-                UiMode::Tour => "Tour",
                 UiMode::Status => "Agent status",
             };
             let rows = naming_chrome::message(
@@ -170,16 +119,12 @@ pub(super) fn run(options: &RuntimeOptions, inherited: &dyn Inherited, mode: UiM
 /// explicit `--endpoint`, so its home has no pane: its own block is only in
 /// the `REX_BLOCK` Rex gives it.
 fn observing_pane(options: &RuntimeOptions, inherited: &dyn Inherited) -> Option<String> {
-    match home::resolve(&options.flags(), inherited) {
-        Ok(Home::Rex(place)) => {
-            return inherited
-                .var("REX_BLOCK")
-                .and_then(|block| block.into_string().ok())
-                .filter(|block| !block.is_empty())
-                .or(place.pane.map(|pane| pane.as_str().to_owned()));
-        }
-        Ok(Home::Hc(place)) => return place.pane.map(|pane| pane.as_str().to_owned()),
-        Ok(Home::Herdr | Home::RexDeferred(_)) | Err(_) => {}
+    if let Ok(Home::Rex(place)) = home::resolve(&options.flags(), inherited) {
+        return inherited
+            .var("REX_BLOCK")
+            .and_then(|block| block.into_string().ok())
+            .filter(|block| !block.is_empty())
+            .or(place.pane.map(|pane| pane.as_str().to_owned()));
     }
     super::location(options, inherited)
         .and_then(|location| location.pane)
@@ -191,29 +136,13 @@ fn run_prompt(
     inherited: &dyn Inherited,
     mode: UiMode,
 ) -> Result<(), String> {
-    let kind = super::popup_input::host();
-    let workspace = env::var("NAMEDROP_TARGET_WORKSPACE").map_err(|_| {
-        kind.text(
-            "This popup is missing its invoking space",
-            "This screen is missing its invoking session",
-            "This screen is missing its invoking space",
-        )
-    })?;
-    let pane = env::var("NAMEDROP_TARGET_PANE").map_err(|_| {
-        kind.text(
-            "This popup is missing its invoking pane",
-            "This screen is missing its invoking pane",
-            "This screen is missing its invoking pane",
-        )
-    })?;
-    let terminal = env::var("NAMEDROP_TARGET_TERMINAL").map_err(|_| {
-        kind.text(
-            "This popup is missing its invoking terminal",
-            "This screen is missing its invoking terminal",
-            "This screen is missing its invoking terminal",
-        )
-    })?;
-    // Empty when the pane held no agent session as the popup opened.
+    let workspace = env::var("NAMEDROP_TARGET_WORKSPACE")
+        .map_err(|_| "This screen is missing its invoking session")?;
+    let pane =
+        env::var("NAMEDROP_TARGET_PANE").map_err(|_| "This screen is missing its invoking pane")?;
+    let terminal = env::var("NAMEDROP_TARGET_TERMINAL")
+        .map_err(|_| "This screen is missing its invoking terminal")?;
+    // Empty when the pane held no agent session as the screen opened.
     let session = env::var("NAMEDROP_TARGET_SESSION").unwrap_or_default();
     with_runtime_options(options, inherited, |runtime| {
         let targeted = LifecycleRuntime {
@@ -222,19 +151,14 @@ fn run_prompt(
             ..*runtime
         };
         if target_terminal(&targeted)? != terminal {
-            return Err(kind
-                .text(
-                    "The invoking pane changed. Close this popup and open it again.",
-                    "The invoking pane changed. Close this screen and open it again.",
-                    "The invoking pane changed. Close this screen and open it again.",
-                )
-                .to_owned());
+            return Err(
+                "The invoking pane changed. Close this screen and open it again.".to_owned(),
+            );
         }
         match mode {
             UiMode::Name => name_prompt(&targeted, &terminal).map(drop),
             UiMode::Manage => manage_prompt(&targeted, &terminal),
             UiMode::Doctor => doctor_prompt(&targeted, &terminal, &session),
-            UiMode::Tour => tour_prompt(&targeted, &terminal),
             UiMode::Status => unreachable!("status UI is dispatched before interactive prompts"),
         }
     })
@@ -249,11 +173,8 @@ fn doctor_prompt(runtime: &Runtime<'_>, terminal: &str, session: &str) -> Result
             .issues
             .iter()
             .any(|issue| issue.severity != namedrop::HealthSeverity::Info);
-        // A space with no names is where the tour helps most, and it always
-        // has an issue to report too: no agent, or an agent without a name.
-        let offer_tour = space_has_no_names(runtime);
         let (width, height) = popup_dimensions();
-        let frames = crate::doctor_ui::pages(&diagnosis, &notice, offer_tour, width, height);
+        let frames = crate::doctor_ui::pages(&diagnosis, &notice, width, height);
         let pages = frames.len();
         let mut page = 0;
         loop {
@@ -264,11 +185,6 @@ fn doctor_prompt(runtime: &Runtime<'_>, terminal: &str, session: &str) -> Result
                 MenuKey::Close | MenuKey::Enter | MenuKey::Char(b'q') => return Ok(()),
                 MenuKey::Char(b'r') => {
                     notice.clear();
-                    continue 'refresh;
-                }
-                // Naming from the tour changes what Doctor reports.
-                MenuKey::Char(b't') if offer_tour => {
-                    inline_tour(runtime, terminal, &mut notice)?;
                     continue 'refresh;
                 }
                 // Only this key sends. Paging, refresh and close stay read-only.
@@ -316,60 +232,54 @@ fn doctor_prompt(runtime: &Runtime<'_>, terminal: &str, session: &str) -> Result
 /// `None` when the person cancelled.
 fn name_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<Option<String>, String> {
     let mut activation_notice = String::new();
-    if match runtime.mux.endpoint().kind {
-        namedrop::mux::MuxKind::Herdr => false,
-        namedrop::mux::MuxKind::Rex => true,
-        namedrop::mux::MuxKind::Hc => true,
-    } {
-        let workspace = runtime
-            .workspace_id
-            .ok_or("This screen is missing its invoking session")?;
-        let active = match namedrop::StateStore::open_read_only(runtime.state_directory)
+    let workspace = runtime
+        .workspace_id
+        .ok_or("This screen is missing its invoking session")?;
+    let active = match namedrop::StateStore::open_read_only(runtime.state_directory)
+        .map_err(|e| e.to_string())?
+    {
+        Some(mut store) => store
+            .transaction(|tx| {
+                tx.worktree_state(&namedrop::StateNamespace::for_space(
+                    runtime.session_socket_id,
+                    workspace,
+                ))
+            })
             .map_err(|e| e.to_string())?
-        {
-            Some(mut store) => store
-                .transaction(|tx| {
-                    tx.worktree_state(&namedrop::StateNamespace::for_space(
-                        runtime.session_socket_id,
-                        workspace,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .is_some_and(|state| state.activated && !state.deactivated),
-            None => false,
-        };
-        if !active {
-            show(&naming_chrome::message(
-                &["Name this pane", "Activate"],
-                "activate Namedrop",
-                "Namedrop is not active in this session. Press Enter to activate it, or Esc to cancel.",
-                Color::Yellow,
-                &[("↵", "activate"), ("esc", "cancel")],
-                popup_dimensions().0,
-            ));
-            if menu_key()? != MenuKey::Enter {
-                return Ok(None);
-            }
-            let activation = namedrop::activate_from_naming_screen(runtime)?;
-            clear_screen();
-            // The CLI fails an incomplete activation. Naming continues here,
-            // so what needs attention stays above it.
-            if !activation_complete(&activation) {
-                activation_notice
-                    .push_str("Namedrop is active, but part of its setup needs attention:\n");
-                let packages = activation["integration_packages"].as_object();
-                for (agent, package) in packages.into_iter().flatten() {
-                    if package["installed"] != true || !package["error"].is_null() {
-                        let error = package["error"].as_str().unwrap_or("not installed");
-                        activation_notice.push_str(&format!(
-                            "{}: {}\n",
-                            sanitize(agent),
-                            sanitize(error)
-                        ));
-                    }
+            .is_some_and(|state| state.activated && !state.deactivated),
+        None => false,
+    };
+    if !active {
+        show(&naming_chrome::message(
+            &["Name this pane", "Activate"],
+            "activate Namedrop",
+            "Namedrop is not active in this session. Press Enter to activate it, or Esc to cancel.",
+            Color::Yellow,
+            &[("↵", "activate"), ("esc", "cancel")],
+            popup_dimensions().0,
+        ));
+        if menu_key()? != MenuKey::Enter {
+            return Ok(None);
+        }
+        let activation = namedrop::activate_from_naming_screen(runtime)?;
+        clear_screen();
+        // The CLI fails an incomplete activation. Naming continues here,
+        // so what needs attention stays above it.
+        if !activation_complete(&activation) {
+            activation_notice
+                .push_str("Namedrop is active, but part of its setup needs attention:\n");
+            let packages = activation["integration_packages"].as_object();
+            for (agent, package) in packages.into_iter().flatten() {
+                if package["installed"] != true || !package["error"].is_null() {
+                    let error = package["error"].as_str().unwrap_or("not installed");
+                    activation_notice.push_str(&format!(
+                        "{}: {}\n",
+                        sanitize(agent),
+                        sanitize(error)
+                    ));
                 }
-                activation_notice.push_str("Namedrop Doctor lists the repair.");
             }
+            activation_notice.push_str("Namedrop Doctor lists the repair.");
         }
     }
     let default = namedrop::default_pane_type(runtime)?;
@@ -385,7 +295,6 @@ fn name_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<Option<String>, 
     // asked for one.
     let persona = if kind == PaneType::Agent {
         clear_screen();
-        // Suggestions run on the invoking pane's own CLI and its existing login.
         let origin = target_pane(runtime)?;
         let saved = match namedrop::StateStore::open_read_only(runtime.state_directory)
             .map_err(|e| e.to_string())?
@@ -404,12 +313,7 @@ fn name_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<Option<String>, 
                 .map_err(|e| e.to_string())?,
             None => None,
         };
-        persona_editor(
-            runtime.state_directory,
-            &alias,
-            saved.as_deref(),
-            &persona_host(&origin),
-        )?
+        persona_editor(&alias, saved.as_deref())?
     } else {
         Persona::Keep
     };
@@ -434,127 +338,15 @@ fn name_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<Option<String>, 
         result["alias"].as_str().unwrap_or("pane"),
         kind.as_str()
     );
-    let advice = &result["codex_app_server"];
-    if advice.is_object() {
-        show_app_server_advice(advice, &named)?;
-    } else {
-        show(&naming_chrome::message(
-            &["Name this pane"],
-            "named",
-            &named,
-            Color::Green,
-            &[("esc", "close")],
-            popup_dimensions().0,
-        ));
-    }
+    show(&naming_chrome::message(
+        &["Name this pane"],
+        "named",
+        &named,
+        Color::Green,
+        &[("esc", "close")],
+        popup_dimensions().0,
+    ));
     Ok(Some(named))
-}
-
-/// Codex's shared app-server advice from a `name` result.
-fn show_app_server_advice(advice: &serde_json::Value, named: &str) -> Result<(), String> {
-    let (width, height) = popup_dimensions();
-    let pages = naming_chrome::advice_pages(advice, named, width, height);
-    let mut page = 0;
-    loop {
-        show(&pages[page]);
-        match menu_key()? {
-            MenuKey::Right | MenuKey::Down | MenuKey::Char(b'>') => {
-                page = (page + 1).min(pages.len() - 1)
-            }
-            MenuKey::Left | MenuKey::Up | MenuKey::Char(b'<') => page = page.saturating_sub(1),
-            MenuKey::Close | MenuKey::Enter | MenuKey::Char(b'q') => return Ok(()),
-            _ => {}
-        }
-    }
-}
-
-/// The tour popup. Opening it counts as showing the current presentation, so
-/// a tour someone opened by hand never pops up again on its own.
-fn tour_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<(), String> {
-    let _input_mode = InputMode::enter()?;
-    // A marker that cannot be written only means the tour may open again, so
-    // it is reported on the page instead of costing the tour itself.
-    let warning = tour::mark_shown(runtime.state_directory, tour::CURRENT_ID)
-        .err()
-        .map(|error| format!("The tour may open again: {}", error.escape_debug()));
-    let presentation = tour::current_for(runtime.mux.endpoint().kind)?;
-    tour_pages(runtime, terminal, &presentation, warning.as_deref())
-}
-
-/// Pages the current tour from Manage or Doctor, which stay open after it; a
-/// tour that cannot load becomes their notice. Only the tour popup records
-/// the tour as shown, so Doctor stays read-only.
-fn inline_tour(runtime: &Runtime<'_>, terminal: &str, notice: &mut String) -> Result<(), String> {
-    match tour::current_for(runtime.mux.endpoint().kind) {
-        Ok(presentation) => tour_pages(runtime, terminal, &presentation, None),
-        Err(error) => {
-            *notice = format!("Could not open the tour: {}", error.escape_debug());
-            Ok(())
-        }
-    }
-}
-
-/// Pages a presentation the way Doctor pages its report, until Enter, Esc or
-/// Q closes it. `warning` leads the first page. A page offering naming runs
-/// the ordinary name prompt on N and then returns to that page, showing what
-/// was named once at its top.
-fn tour_pages(
-    runtime: &Runtime<'_>,
-    terminal: &str,
-    presentation: &Presentation,
-    warning: Option<&str>,
-) -> Result<(), String> {
-    let count = presentation.pages.len();
-    let mut index = 0;
-    let mut named: Option<String> = None;
-    while let Some(page) = presentation.pages.get(index) {
-        let notice = named
-            .take()
-            .or_else(|| warning.filter(|_| index == 0).map(str::to_owned));
-        show(&naming_chrome::tour(
-            presentation,
-            index,
-            notice.as_deref(),
-            popup_dimensions().0,
-        ));
-        let offers_naming = page.action == Some(PageAction::Name);
-        match menu_key()? {
-            MenuKey::Close | MenuKey::Enter | MenuKey::Char(b'q') => return Ok(()),
-            MenuKey::Right | MenuKey::Down | MenuKey::Char(b'>' | b' ') => {
-                index = (index + 1).min(count - 1);
-            }
-            MenuKey::Left | MenuKey::Up | MenuKey::Char(b'<') => {
-                index = index.saturating_sub(1);
-            }
-            MenuKey::Char(b'n') if offers_naming => {
-                clear_screen();
-                named = name_prompt(runtime, terminal)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Whether this space has no names at all. It reads without creating or
-/// changing state, because Doctor stays read-only; a store that cannot be
-/// read answers `false`, so the tour is offered only where it is known to fit.
-fn space_has_no_names(runtime: &Runtime<'_>) -> bool {
-    let Some(workspace) = runtime.workspace_id else {
-        return false;
-    };
-    match namedrop::StateStore::open_read_only(runtime.state_directory) {
-        Ok(None) => true,
-        Ok(Some(mut store)) => store
-            .transaction(|tx| {
-                tx.list_pane_addresses(&namedrop::StateNamespace::for_space(
-                    runtime.session_socket_id,
-                    workspace,
-                ))
-            })
-            .is_ok_and(|addresses| addresses.is_empty()),
-        Err(_) => false,
-    }
 }
 
 fn manage_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<(), String> {
@@ -570,7 +362,6 @@ fn manage_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<(), String> {
             Ok(addresses) => (addresses, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        let offer_tour = load_error.is_none() && addresses.is_empty();
         let (width, height) = popup_dimensions();
         selected = selected.min(addresses.len().saturating_sub(1));
         let view = naming_chrome::ManageView {
@@ -612,11 +403,6 @@ fn manage_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<(), String> {
                 notice.clear();
                 continue;
             }
-            MenuKey::Char(b't') if offer_tour => {
-                notice.clear();
-                inline_tour(runtime, terminal, &mut notice)?;
-                continue;
-            }
             MenuKey::Enter => {}
             _ => continue,
         }
@@ -649,32 +435,20 @@ fn manage_prompt(runtime: &Runtime<'_>, terminal: &str) -> Result<(), String> {
                     // The saved persona stays until a replacement is accepted
                     // here, so a rename alone never redefines the agent.
                     clear_screen();
-                    let host = persona_host(&target_pane(runtime)?);
-                    follow_up = persona_editor(
-                        runtime.state_directory,
-                        &alias,
-                        address.persona.as_deref(),
-                        &host,
-                    )?
-                    .description()
-                    .map(|description| {
-                        serde_json::json!({
-                            "address_id": address.id,
-                            "description": description,
-                        })
-                    });
+                    follow_up = persona_editor(&alias, address.persona.as_deref())?
+                        .description()
+                        .map(|description| {
+                            serde_json::json!({
+                                "address_id": address.id,
+                                "description": description,
+                            })
+                        });
                 }
                 ("address.rename", None)
             }
             b'p' if is_agent => {
                 clear_screen();
-                let host = persona_host(&target_pane(runtime)?);
-                let choice = persona_editor(
-                    runtime.state_directory,
-                    &address.alias,
-                    address.persona.as_deref(),
-                    &host,
-                )?;
+                let choice = persona_editor(&address.alias, address.persona.as_deref())?;
                 let Some(description) = choice.description() else {
                     notice = if choice == Persona::Cancel {
                         "Cancelled. The saved persona is unchanged.".into()
@@ -817,31 +591,6 @@ impl Persona {
     }
 }
 
-/// Cancels every suggestion still running. Declared inside the thread scope, so
-/// leaving the editor reaps its worker rather than waiting the provider out.
-#[derive(Default)]
-struct Workers(RefCell<Vec<Arc<AtomicBool>>>);
-
-impl Workers {
-    fn start(&self) -> Arc<AtomicBool> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.0.borrow_mut().push(cancelled.clone());
-        cancelled
-    }
-
-    fn cancel(&self) {
-        for cancelled in self.0.borrow().iter() {
-            cancelled.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-impl Drop for Workers {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
 /// The editor's own state. The draft is bytes because a character arrives one
 /// byte at a time, so nothing here can split one; UTF-8 is checked once, where
 /// the text leaves for an operation.
@@ -853,9 +602,6 @@ struct Editor {
     /// What the field held when editing began, so backing out of an edit is not
     /// a way to lose the persona that was already saved.
     before_edit: Vec<u8>,
-    suggestion: Option<Result<String, String>>,
-    working: bool,
-    started: Instant,
     notice: String,
 }
 
@@ -911,9 +657,6 @@ impl Editor {
                 alias,
                 draft: &self.text(),
                 editing: self.editing,
-                suggestion: self.suggestion.as_ref(),
-                working: self.working,
-                elapsed: self.started.elapsed().as_secs(),
                 notice: &self.notice,
             },
             width,
@@ -921,34 +664,8 @@ impl Editor {
     }
 }
 
-/// The CLI a pane runs, as the persona worker names it. A pane whose agent kind
-/// is unreported has none.
-fn persona_host(pane: &namedrop::DiscoveredPane) -> String {
-    match pane.agent.as_ref().map(|agent| &agent.kind) {
-        Some(namedrop::mux::AgentKind::Known(namedrop::AgentRuntime::ClaudeCode)) => "claude",
-        Some(namedrop::mux::AgentKind::Known(namedrop::AgentRuntime::Codex)) => "codex",
-        Some(namedrop::mux::AgentKind::Other(word)) => word,
-        Some(namedrop::mux::AgentKind::Unreported) | None => "",
-    }
-    .to_owned()
-}
-
-/// Edits one agent's persona, asking an isolated worker for a suggestion in the
-/// background while the user reads and types.
-///
-/// The suggestion is only ever a draft: it is shown beside the text, never
-/// written into it, and nothing is saved until the user presses Save or
-/// Generic. Saving, editing and Generic all work while a suggestion is still
-/// running or after it failed, so inference can never block the decision.
-///
-/// `saved` is the persona already stored; `host` is the invoking pane's own
-/// CLI, and an unsupported one simply reports that it has no suggestions.
-fn persona_editor(
-    state: &Path,
-    alias: &str,
-    saved: Option<&str>,
-    host: &str,
-) -> Result<Persona, String> {
+/// Edits one agent's persona. `saved` is the persona already stored.
+fn persona_editor(alias: &str, saved: Option<&str>) -> Result<Persona, String> {
     let interactive = io::stdin().is_terminal();
     let _mode = InputMode::polling()?;
     let draft = saved.unwrap_or_default().as_bytes().to_vec();
@@ -957,131 +674,75 @@ fn persona_editor(
         draft,
         editing: false,
         before_edit: Vec::new(),
-        suggestion: None,
-        working: true,
-        started: Instant::now(),
         notice: String::new(),
     };
-    thread::scope(|scope| -> Result<Persona, String> {
-        let workers = Workers::default();
-        let (sender, receiver) = mpsc::channel::<(u64, Result<String, String>)>();
-        let mut generation = 0u64;
-        let ask = |generation: u64, draft: String, sender: mpsc::Sender<_>| {
-            let cancelled = workers.start();
-            let alias = alias.to_owned();
-            let host = host.to_owned();
-            scope.spawn(move || {
-                let suggestion =
-                    namedrop::suggest_agent_persona(state, &alias, &draft, &host, &cancelled);
-                let _ = sender.send((generation, suggestion));
-            });
-        };
-        // One suggestion as the editor opens, and afterwards only when asked
-        // for: a suggestion per keystroke is neither wanted nor paid for.
-        ask(generation, editor.text(), sender.clone());
-        let mut shown = Vec::new();
-        let mut width = popup_dimensions().0;
-        let mut sized = Instant::now();
-        loop {
-            // An answer to superseded text describes a draft the editor has
-            // already moved past, so it is dropped rather than displayed.
-            while let Ok((answered, suggestion)) = receiver.try_recv() {
-                if answered == generation {
-                    editor.suggestion = Some(suggestion);
-                    editor.working = false;
-                }
-            }
-            // Without a terminal there is no concurrent typist, so settle the
-            // suggestion in hand before the next scripted key is applied.
-            while !interactive && editor.working {
-                match receiver.recv_timeout(SUGGESTION_WAIT) {
-                    Ok((answered, suggestion)) if answered == generation => {
-                        editor.suggestion = Some(suggestion);
-                        editor.working = false;
-                    }
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-            if interactive && sized.elapsed() >= Duration::from_secs(1) {
-                width = popup_dimensions().0;
-                sized = Instant::now();
-            }
-            let frame = editor.frame(alias, width);
-            if frame != shown {
-                show(&frame);
-                io::stdout().flush().map_err(|e| e.to_string())?;
-                shown = frame;
-            }
-            let key = editor_key(interactive)?;
-            if key != EditorKey::Idle {
-                editor.notice.clear();
-            }
-            match key {
-                EditorKey::Idle | EditorKey::Other | EditorKey::Up | EditorKey::Down => {}
-                EditorKey::Cancel if editor.editing => {
-                    editor.draft = std::mem::take(&mut editor.before_edit);
-                    editor.editing = false;
-                }
-                EditorKey::Cancel => return Ok(Persona::Cancel),
-                EditorKey::Enter if editor.editing => editor.editing = false,
-                EditorKey::Enter => match editor.save() {
-                    Ok(persona) => return Ok(persona),
-                    Err(error) => editor.notice = error,
-                },
-                EditorKey::Backspace if editor.editing => {
-                    // Back over the whole character, continuation bytes first.
-                    while editor
-                        .draft
-                        .pop()
-                        .is_some_and(|byte| !starts_character(byte))
-                    {}
-                }
-                EditorKey::Backspace => {}
-                EditorKey::Char(byte) if editor.editing => {
-                    // A character arrives one byte at a time. The limit is
-                    // applied to the byte that starts one, and a continuation
-                    // byte is taken only when a character is actually under
-                    // way. So an over-limit character is refused whole, rather
-                    // than leaving half of one behind to make the draft the
-                    // user did type unsaveable.
-                    let accepted = if starts_character(byte) {
-                        editor.characters() < MAX_PERSONA_CHARS
-                    } else {
-                        editor.pending_character()
-                    };
-                    if accepted {
-                        editor.draft.push(byte);
-                    } else {
-                        editor.notice =
-                            format!("A persona is at most {MAX_PERSONA_CHARS} characters.");
-                    }
-                }
-                EditorKey::Char(byte) => match byte.to_ascii_lowercase() {
-                    b'e' => {
-                        editor.before_edit = editor.draft.clone();
-                        editor.editing = true;
-                    }
-                    b'g' => return Ok(Persona::Generic),
-                    b'a' => match &editor.suggestion {
-                        Some(Ok(suggestion)) => editor.draft = suggestion.clone().into_bytes(),
-                        _ => editor.notice = "No suggestion to use yet.".to_owned(),
-                    },
-                    b's' => {
-                        // Superseding cancels and reaps the worker in flight
-                        // before another one is paid for.
-                        workers.cancel();
-                        generation += 1;
-                        editor.suggestion = None;
-                        editor.working = true;
-                        editor.started = Instant::now();
-                        ask(generation, editor.text(), sender.clone());
-                    }
-                    _ => {}
-                },
-            }
+    let mut shown = Vec::new();
+    let mut width = popup_dimensions().0;
+    let mut sized = Instant::now();
+    loop {
+        if interactive && sized.elapsed() >= Duration::from_secs(1) {
+            width = popup_dimensions().0;
+            sized = Instant::now();
         }
-    })
+        let frame = editor.frame(alias, width);
+        if frame != shown {
+            show(&frame);
+            io::stdout().flush().map_err(|e| e.to_string())?;
+            shown = frame;
+        }
+        let key = editor_key(interactive)?;
+        if key != EditorKey::Idle {
+            editor.notice.clear();
+        }
+        match key {
+            EditorKey::Idle | EditorKey::Other | EditorKey::Up | EditorKey::Down => {}
+            EditorKey::Cancel if editor.editing => {
+                editor.draft = std::mem::take(&mut editor.before_edit);
+                editor.editing = false;
+            }
+            EditorKey::Cancel => return Ok(Persona::Cancel),
+            EditorKey::Enter if editor.editing => editor.editing = false,
+            EditorKey::Enter => match editor.save() {
+                Ok(persona) => return Ok(persona),
+                Err(error) => editor.notice = error,
+            },
+            EditorKey::Backspace if editor.editing => {
+                // Back over the whole character, continuation bytes first.
+                while editor
+                    .draft
+                    .pop()
+                    .is_some_and(|byte| !starts_character(byte))
+                {}
+            }
+            EditorKey::Backspace => {}
+            EditorKey::Char(byte) if editor.editing => {
+                // A character arrives one byte at a time. The limit is
+                // applied to the byte that starts one, and a continuation
+                // byte is taken only when a character is actually under
+                // way. So an over-limit character is refused whole, rather
+                // than leaving half of one behind to make the draft the
+                // user did type unsaveable.
+                let accepted = if starts_character(byte) {
+                    editor.characters() < MAX_PERSONA_CHARS
+                } else {
+                    editor.pending_character()
+                };
+                if accepted {
+                    editor.draft.push(byte);
+                } else {
+                    editor.notice = format!("A persona is at most {MAX_PERSONA_CHARS} characters.");
+                }
+            }
+            EditorKey::Char(byte) => match byte.to_ascii_lowercase() {
+                b'e' => {
+                    editor.before_edit = editor.draft.clone();
+                    editor.editing = true;
+                }
+                b'g' => return Ok(Persona::Generic),
+                _ => {}
+            },
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1520,17 +1181,6 @@ mod tests {
             Some("block:flag")
         );
         assert_eq!(observing(&["--endpoint", "rex:/tmp/r.sock"], &[]), None);
-        // A Herdr popup keeps its own pane, and an inherited Rex block (Herdr
-        // inside Rex) never stands in for it.
-        let herdr = [
-            ("HERDR_SOCKET_PATH", "/tmp/herdr.sock"),
-            ("HERDR_PANE_ID", "popup-pane"),
-            ("REX_BLOCK", "block:outer"),
-        ];
-        assert_eq!(
-            observing(&["--endpoint", "/tmp/herdr.sock"], &herdr).as_deref(),
-            Some("popup-pane")
-        );
     }
 }
 
@@ -1569,7 +1219,7 @@ mod rex_name_prompt_tests {
             .pane("p1")
             .terminal("t1")
             .tab("window:w")
-            .claude()
+            .pi()
             .session("agent-1")
             .idle()
             .build()
@@ -1625,9 +1275,8 @@ mod rex_name_prompt_tests {
             assert!(!activated(&state));
         }
         if case == "incomplete" {
-            // Codex's package cannot be written under a file.
-            fs::create_dir_all(home.join(".agents")).unwrap();
-            fs::write(home.join(".agents/skills"), "not a directory").unwrap();
+            // Agy's package cannot be written under a file.
+            fs::write(home.join(".gemini"), "not a directory").unwrap();
         }
         let result = name_prompt(&runtime, "t1");
         let popups = fake
@@ -1641,7 +1290,6 @@ mod rex_name_prompt_tests {
                 "result": result,
                 "activated": activated(&state),
                 "popups": popups,
-                "tour_shown": namedrop::tour::is_shown(&state, namedrop::tour::CURRENT_ID).unwrap(),
             })
         );
     }
@@ -1694,7 +1342,7 @@ mod rex_name_prompt_tests {
     }
 
     #[test]
-    fn an_inactive_rex_session_offers_activation_and_enter_activates_without_a_tour() {
+    fn an_inactive_rex_session_offers_activation_and_enter_activates() {
         let (shown, report) = run("inactive", b"\nu5-term\nt\n");
         let offer = shown.find(OFFER).expect(&shown);
         let naming = shown.find("mention name").expect(&shown);
@@ -1705,7 +1353,6 @@ mod rex_name_prompt_tests {
         );
         assert_eq!(report["activated"], true);
         assert_eq!(report["popups"], 0, "activation opened a popup");
-        assert_eq!(report["tour_shown"], false, "activation claimed the tour");
     }
 
     #[test]
@@ -1762,8 +1409,8 @@ mod rex_name_prompt_tests {
             .map(|line| line.trim_matches(|c: char| c == '│' || c.is_whitespace()))
             .collect::<Vec<_>>()
             .join(" ");
-        // Claude Code's package installed, so only Codex's is listed.
-        assert_eq!(unwrapped.matches("codex: ").count(), 1, "{shown}");
+        // pi's package installed, so only Agy's is listed.
+        assert_eq!(unwrapped.matches("agy: ").count(), 1, "{shown}");
         assert!(unwrapped.contains("is not a directory"), "{shown}");
         assert!(
             attention < shown.find("↑↓ type  ↵ next").expect(&shown),
@@ -1789,45 +1436,39 @@ mod words_host_tests {
 
     #[test]
     fn target_errors_keep_the_invoking_hosts_words() {
-        for (endpoint, missing, closed) in [
-            (
-                "/tmp/words-naming.sock",
-                "This popup is missing its invoking space",
-                "The invoking pane has closed. Open the popup again from your pane.",
-            ),
-            (
-                "rex:/tmp/words-naming.sock",
-                "This screen is missing its invoking session",
-                "The invoking pane has closed. Open the screen again from your pane.",
-            ),
-        ] {
-            let mux: Arc<dyn namedrop::mux::Mux> = Arc::new(
-                namedrop::mux::fake::FakeMux::world()
-                    .endpoint(endpoint)
-                    .space("s1")
-                    .pane("p1")
-                    .build(),
-            );
-            let clock = SystemClock;
-            let ids = ProcessIds::default();
-            let runtime = LifecycleRuntime {
-                state_directory: Path::new("/unused"),
-                home_directory: None,
-                agent_config: namedrop::AgentConfigDirectories::default(),
-                cwd: Path::new("/unused"),
-                workspace_id: None,
-                current_pane_id: Some("p9"),
-                session_socket_id: endpoint,
-                mux: &mux,
-                clock: &clock,
-                ids: &ids,
-            };
-            assert_eq!(target_pane(&runtime).unwrap_err(), missing);
-            let runtime = LifecycleRuntime {
-                workspace_id: Some("s1"),
-                ..runtime
-            };
-            assert_eq!(target_pane(&runtime).unwrap_err(), closed);
-        }
+        let endpoint = "rex:/tmp/words-naming.sock";
+        let mux: Arc<dyn namedrop::mux::Mux> = Arc::new(
+            namedrop::mux::fake::FakeMux::world()
+                .endpoint(endpoint)
+                .space("s1")
+                .pane("p1")
+                .build(),
+        );
+        let clock = SystemClock;
+        let ids = ProcessIds::default();
+        let runtime = LifecycleRuntime {
+            state_directory: Path::new("/unused"),
+            home_directory: None,
+            agent_config: namedrop::AgentConfigDirectories::default(),
+            cwd: Path::new("/unused"),
+            workspace_id: None,
+            current_pane_id: Some("p9"),
+            session_socket_id: endpoint,
+            mux: &mux,
+            clock: &clock,
+            ids: &ids,
+        };
+        assert_eq!(
+            target_pane(&runtime).unwrap_err(),
+            "This screen is missing its invoking session"
+        );
+        let runtime = LifecycleRuntime {
+            workspace_id: Some("s1"),
+            ..runtime
+        };
+        assert_eq!(
+            target_pane(&runtime).unwrap_err(),
+            "The invoking pane has closed. Open the screen again from your pane."
+        );
     }
 }
