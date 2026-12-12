@@ -120,6 +120,10 @@ pub(super) fn connect(
     Ok(Arc::new(rex.0))
 }
 
+pub(crate) fn is_socket_activated_child(child: u32, peer: u32) -> bool {
+    local::is_socket_activated_child(child, peer)
+}
+
 /// One non-blocking connect to `socket` that reads its peer pid and closes,
 /// for the home's probe.
 pub(crate) fn peer_within(socket: &Path, within: Duration) -> std::io::Result<u32> {
@@ -293,6 +297,7 @@ impl<W: Wire> Wire for Within<'_, W> {
 #[derive(Clone, Debug)]
 struct Proven {
     pid: u32,
+    peer_pid: u32,
     host_id: Option<String>,
 }
 
@@ -423,7 +428,7 @@ impl<W: Wire> RexMux<W> {
         let (mut control, peer) = self.wire.open(Narrower::none()).map_err(unavailable)?;
         let proven = self.proven.lock().ok().and_then(|proven| proven.clone());
         let host = match proven {
-            Some(proven) if proven.pid == peer => proven.host_id,
+            Some(proven) if proven.pid == peer || proven.peer_pid == peer => proven.host_id,
             _ => {
                 let dial = self
                     .endpoint
@@ -441,6 +446,7 @@ impl<W: Wire> RexMux<W> {
                 if let Ok(mut proven) = self.proven.lock() {
                     *proven = Some(Proven {
                         pid: server.pid,
+                        peer_pid: peer,
                         host_id: server.host_id.clone(),
                     });
                 }

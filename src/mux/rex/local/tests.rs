@@ -155,6 +155,19 @@ fn the_peer_pid_of_a_socket_pair_is_this_process() {
 }
 
 #[test]
+fn proc_stat_ppid_handles_spaces_and_parens_in_comm() {
+    assert_eq!(
+        parse_proc_ppid("1780 (rex) S 1258 1780 1780 0 -1"),
+        Some(1258)
+    );
+    assert_eq!(
+        parse_proc_ppid("99 (weird (name) with spaces) S 42 99"),
+        Some(42)
+    );
+    assert_eq!(parse_proc_ppid("broken"), None);
+}
+
+#[test]
 fn a_server_whose_pid_is_the_peer_is_local_and_named_by_its_primary_unix_listener() {
     let scratch = Scratch::new("direct");
     let socket = scratch.0.join("s.sock");

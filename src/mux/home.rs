@@ -275,7 +275,10 @@ pub fn resolve(flags: &Flags<'_>, inherited: &dyn Inherited) -> Result<Home, Str
             ));
         }
         let claimed = inherited.claimed(&claim.socket, &block)?;
-        if claimed.server != peer {
+        let expected_server = claimed.server == peer
+            || (ancestors.contains(&claimed.server)
+                && crate::mux::rex::is_socket_activated_child(claimed.server, peer));
+        if !expected_server {
             return Err(format!(
                 "the Rex server at {} is process {}, not expected ancestor {peer}",
                 claim.socket.display(),

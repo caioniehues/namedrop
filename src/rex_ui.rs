@@ -233,9 +233,9 @@ pub fn server_start_endpoint(
 ) -> Option<Endpoint> {
     let socket = crate::mux::home::rex_socket(inherited)?;
     let peer = inherited.peer(&socket).ok()?;
-    (peer == parent && parent > 1)
-        .then(|| prove(&socket))
-        .flatten()
+    let from_server =
+        parent > 1 && (peer == parent || crate::mux::rex::is_socket_activated_child(parent, peer));
+    from_server.then(|| prove(&socket)).flatten()
 }
 
 /// The endpoint the local Rex server at `socket` names itself by.

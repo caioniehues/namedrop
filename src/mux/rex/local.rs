@@ -173,7 +173,7 @@ pub(super) fn prove_local(
         .as_u64()
         .and_then(|pid| u32::try_from(pid).ok())
         .ok_or_else(|| refuse(format!("its status names no pid: {status}")))?;
-    if pid != peer {
+    if pid != peer && !is_socket_activated_child(pid, peer) {
         return Err(refuse(format!(
             "the server is process {pid}, and the connection's peer is process {peer}"
         )));
@@ -198,6 +198,50 @@ pub(super) fn prove_local(
         pid,
         host_id: status["host_id"].as_str().map(str::to_owned),
     })
+}
+
+/// On Linux, systemd socket activation creates and listens on the Unix socket
+/// in `systemd` (so `SO_PEERCRED` reports systemd's pid) before passing the
+/// listening fd to its direct child `rex server run`. Accept `child` only when
+/// `peer` is literally `systemd`, `child`'s parent pid is `peer`, and both
+/// processes belong to the same local UID (so SSH/socat forwarders are still
+/// refused).
+#[cfg(target_os = "linux")]
+pub(crate) fn is_socket_activated_child(child: u32, peer: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if child <= 1 || peer == 0 {
+        return false;
+    }
+    let Ok(comm) = std::fs::read_to_string(format!("/proc/{peer}/comm")) else {
+        return false;
+    };
+    if comm.trim() != "systemd" {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) else {
+        return false;
+    };
+    if parse_proc_ppid(&stat) != Some(peer) {
+        return false;
+    }
+    match (
+        std::fs::metadata(format!("/proc/{child}")),
+        std::fs::metadata(format!("/proc/{peer}")),
+    ) {
+        (Ok(child_meta), Ok(peer_meta)) => child_meta.uid() == peer_meta.uid(),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_socket_activated_child(_child: u32, _peer: u32) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_ppid(stat: &str) -> Option<u32> {
+    let (_, after_comm) = stat.rsplit_once(") ")?;
+    after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(test)]
