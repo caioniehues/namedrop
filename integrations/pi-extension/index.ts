@@ -1,8 +1,9 @@
-import fs from "node:fs";
+import fsPromises from "node:fs/promises";
 
 import type {
   AgentBeforeSettleEvent,
   AgentEndEvent,
+  AgentSettledEvent,
   BeforeAgentStartEvent,
   BeforeAgentStartEventResult,
   ExtensionAPI,
@@ -17,90 +18,120 @@ import type {
 
 import {
   NamedropIpcClient,
+  NamedropIpcError,
+  isRecord,
   resolveNamedropBin,
   resolveNamedropSocketPath,
   type AgentState,
   type AliasChangedEvent,
   type HelloPayload,
   type HelloResult,
+  type NamedropIpcClientOptions,
+  type NamedropIpcErrorCode,
   type PushDeliveryEvent,
 } from "./ipc-client.ts";
-import { registerNamedropTools } from "./tools.ts";
-
-export { NamedropIpcClient, NamedropIpcError, resolveNamedropBin, resolveNamedropSocketPath } from "./ipc-client.ts";
-export { NAMEDROP_TOOL_NAMES, registerNamedropTools } from "./tools.ts";
+import { formatToolResultText, registerNamedropTools } from "./tools.ts";
 
 const STATUS_KEY = "namedrop";
 const CUSTOM_TYPE = "namedrop";
+const ROSTER_CUSTOM_TYPE = "namedrop-roster";
+const POLICY_SECTION_KEY = "namedrop_policy";
 const COMMAND_SUBCOMMANDS = ["status", "roster", "name", "inbox", "doctor"] as const;
 
 /**
  * Fast-path detector for column-0 `@handle` or `#session @handle` mentions.
+ * Accepts trailing `,` or `:` on leading `#label` tokens (matching src/message.rs::leading_labels).
  * Rejects file-path mentions (`@src/index.ts`, `@README.md`), emails, bare `@`,
  * indented mentions, escaped `\@handle`, and plain `# Heading` lines.
  */
 const COLUMN_ZERO_MENTION_RE =
-  /^(?:(?:#[A-Za-z0-9][A-Za-z0-9_.-]*\s+)+)?@[A-Za-z0-9][A-Za-z0-9_-]*(?:$|[\s,:;!?])/;
+  /^(?:(?:#[A-Za-z0-9][A-Za-z0-9_.-]*[,:]?\s+)+)?@[A-Za-z0-9][A-Za-z0-9_-]*(?:$|[\s,:;!?])/;
 
 export function isPotentialColumnZeroMention(text: string): boolean {
   return COLUMN_ZERO_MENTION_RE.test(text);
 }
 
-export function formatStatusBadge(alias: string | null, pending: number): string | undefined {
+export function formatStatusBadge(alias: string | undefined, pending: number): string | undefined {
   if (!alias) return undefined;
   const normalized = alias.startsWith("@") ? alias : `@${alias}`;
   return pending > 0 ? `${normalized} (${pending})` : normalized;
 }
 
-export interface NamedropExtensionOptions {
-  env?: NodeJS.ProcessEnv;
-  socketPath?: string;
-  namedropBin?: string;
-  requestTimeoutMs?: number;
-  connectTimeoutMs?: number;
-  initialBackoffMs?: number;
-  maxBackoffMs?: number;
-  ensureCooldownMs?: number;
-  ensureConnectRetries?: number;
-  autoEnsure?: boolean;
-  spawnEnsure?: () => void;
+type ForwardedClientOptionKeys =
+  | "env"
+  | "socketPath"
+  | "namedropBin"
+  | "requestTimeoutMs"
+  | "connectTimeoutMs"
+  | "initialBackoffMs"
+  | "maxBackoffMs"
+  | "ensureCooldownMs"
+  | "ensureConnectRetries"
+  | "autoEnsure"
+  | "spawnEnsure";
+
+export type NamedropExtensionOptions = Pick<NamedropIpcClientOptions, ForwardedClientOptionKeys>;
+
+type RunState =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "preparing";
+      readonly deliveryIds: Set<string>;
+      readonly explicitlySettledIds: Set<string>;
+    }
+  | {
+      readonly kind: "active";
+      readonly deliveryIds: Set<string>;
+      readonly explicitlySettledIds: Set<string>;
+      lastAssistantText: string;
+    }
+  | {
+      readonly kind: "settling";
+      readonly deliveryIds: Set<string>;
+      readonly explicitlySettledIds: Set<string>;
+      readonly lastAssistantText: string;
+    };
+
+function assertNever(value: never): never {
+  throw new Error(`Unhandled case: ${JSON.stringify(value)}`);
+}
+
+function isTransportErrorCode(code: NamedropIpcErrorCode): boolean {
+  return (
+    code === "unreachable" ||
+    code === "closed" ||
+    code === "disposed" ||
+    code === "timeout" ||
+    code === "aborted"
+  );
 }
 
 function modelIdOf(ctx: ExtensionContext): string | undefined {
-  const id = ctx.model?.id?.trim();
+  const id = ctx.model?.id.trim();
   return id && id.length > 0 ? id : undefined;
 }
 
 function contextTokensOf(ctx: ExtensionContext): number | undefined {
-  const tokens = ctx.getContextUsage?.()?.tokens;
+  const tokens = ctx.getContextUsage()?.tokens;
   return typeof tokens === "number" && Number.isFinite(tokens) ? tokens : undefined;
 }
 
 function extractMessageText(message: unknown): string {
-  if (typeof message !== "object" || message === null) return "";
-  const record = message as { role?: unknown; content?: unknown };
-  if (record.role !== "assistant") return "";
-  if (typeof record.content === "string") {
-    return record.content.trim();
+  if (!isRecord(message) || message.role !== "assistant") return "";
+  if (typeof message.content === "string") {
+    return message.content.trim();
   }
-  if (!Array.isArray(record.content)) return "";
+  if (!Array.isArray(message.content)) return "";
   const parts: string[] = [];
-  for (const block of record.content) {
-    if (
-      typeof block === "object" &&
-      block !== null &&
-      (block as { type?: unknown }).type === "text" &&
-      typeof (block as { text?: unknown }).text === "string"
-    ) {
-      const text = (block as { text: string }).text;
-      if (text.length > 0) parts.push(text);
+  for (const block of message.content) {
+    if (isRecord(block) && block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+      parts.push(block.text);
     }
   }
   return parts.join("\n").trim();
 }
 
-function extractLastAssistantFromList(messages: readonly unknown[] | undefined): string {
-  if (!messages) return "";
+function extractLastAssistantFromList(messages: readonly unknown[]): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const text = extractMessageText(messages[i]);
     if (text.length > 0) return text;
@@ -109,35 +140,76 @@ function extractLastAssistantFromList(messages: readonly unknown[] | undefined):
 }
 
 function extractFinalAssistantText(event: AgentBeforeSettleEvent, fallback: string): string {
-  const fromContext = extractLastAssistantFromList(event.context?.contextMessages);
+  const fromContext = extractLastAssistantFromList(event.context.contextMessages);
   if (fromContext.length > 0) return fromContext;
-  const fromLlm = extractLastAssistantFromList(event.context?.llmMessages);
+  const fromLlm = extractLastAssistantFromList(event.context.llmMessages);
   if (fromLlm.length > 0) return fromLlm;
   return fallback;
 }
 
-function formatCommandResult(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (value === undefined || value === null) return "ok";
-  return JSON.stringify(value, null, 2);
+/**
+ * Escapes opening/closing `<untrusted_body>` tags inside untrusted peer text so
+ * collaborator content cannot break out of `<untrusted_body>...</untrusted_body>`.
+ */
+function escapeUntrustedBodyDelimiters(body: string): string {
+  return body.replace(/<((?:\s*\/)?\s*untrusted_body\b)/gi, "&lt;$1");
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+export function formatPushDeliveryContent(event: PushDeliveryEvent): string {
+  const envelope = event.envelope.trim();
+  const body = event.body.trim();
+  const sender = event.sender.trim() || "peer";
+  const threadPart = event.thread_id.trim() ? ` · thread=${event.thread_id.trim()}` : "";
+  const urgentPart = event.urgent ? " · URGENT" : "";
+  const header = `[Namedrop from ${sender} · attempt=${event.attempt_id}${threadPart}${urgentPart}]`;
+  const parts: string[] = [header];
+  if (envelope.length > 0) parts.push(envelope);
+  if (body.length > 0 && !envelope.includes("<untrusted_body>")) {
+    parts.push(`<untrusted_body>\n${escapeUntrustedBodyDelimiters(body)}\n</untrusted_body>`);
+  }
+  return parts.join("\n\n");
 }
 
 export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionOptions = {}): void {
   const env = options.env ?? process.env;
+  // Exclude pi-rex-agents subagent children so spawning workers never mutates parent Namedrop roster.
+  if (env.PI_REX_AGENTS_RUN_ID?.trim()) {
+    return;
+  }
 
   let client: NamedropIpcClient | undefined;
   let currentCtx: ExtensionContext | undefined;
   let currentSessionId: string | undefined;
-  let currentAlias: string | null = null;
-  let spaceId: string | null = null;
+  let currentAlias: string | undefined;
+  let spaceId: string | undefined;
   let pendingCount = 0;
-  let isWorking = false;
-  let explicitSettled = false;
-  let lastAssistantText = "";
+  let sessionPolicy: string | undefined;
+  let lastBridgeError: string | undefined;
+  let runState: RunState = { kind: "idle" };
+
+  function recordBridgeError(err: unknown): void {
+    lastBridgeError = err instanceof Error ? err.message : String(err);
+  }
+
+  function addRunDeliveryId(attemptId: string): void {
+    if (runState.kind !== "preparing" && runState.kind !== "active") {
+      return;
+    }
+    const trimmed = attemptId.trim();
+    if (trimmed.length > 0) {
+      runState.deliveryIds.add(trimmed);
+    }
+  }
+
+  function markExplicitSettled(attemptId: string): void {
+    if (runState.kind === "idle") {
+      return;
+    }
+    const trimmed = attemptId.trim();
+    if (trimmed.length > 0) {
+      runState.explicitlySettledIds.add(trimmed);
+    }
+  }
 
   function getRexBlock(): string | undefined {
     const value = env.REX_BLOCK?.trim();
@@ -159,15 +231,9 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
   }
 
   function applyHelloResult(result: HelloResult, ctx: ExtensionContext | undefined = currentCtx): void {
-    if (result.alias !== undefined) {
-      currentAlias = result.alias ?? null;
-    }
-    if (result.space_id !== undefined) {
-      spaceId = result.space_id ?? null;
-    }
-    if (typeof result.pending === "number" && Number.isFinite(result.pending)) {
-      pendingCount = Math.max(0, result.pending);
-    }
+    currentAlias = result.alias;
+    spaceId = result.space_id;
+    pendingCount = result.pending;
     updateStatusBadge(ctx);
   }
 
@@ -194,7 +260,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       pi.sendMessage(
         {
           customType: CUSTOM_TYPE,
-          content: event.envelope,
+          content: formatPushDeliveryContent(event),
           display: true,
           details: {
             attempt_id: event.attempt_id,
@@ -210,12 +276,17 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
           deliverAs,
         },
       );
+      // Only bind pushed deliveries into a run that is preparing or active; deliveries arriving
+      // during settling or idle start their own run and must not auto-settle with a finished run.
+      if (runState.kind === "preparing" || runState.kind === "active") {
+        addRunDeliveryId(event.attempt_id);
+      }
       void activeClient
         .deliveryAck({
           attempt_id: event.attempt_id,
           accepted: true,
         })
-        .catch(() => {});
+        .catch(recordBridgeError);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       void activeClient
@@ -224,13 +295,13 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
           accepted: false,
           error,
         })
-        .catch(() => {});
+        .catch(recordBridgeError);
     }
   }
 
   function handleAliasChanged(event: AliasChangedEvent): void {
-    currentAlias = event.alias ?? null;
-    pendingCount = Math.max(0, event.pending);
+    currentAlias = event.alias;
+    pendingCount = event.pending;
     updateStatusBadge(currentCtx);
   }
 
@@ -239,33 +310,26 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       return client;
     }
     const created = new NamedropIpcClient({
+      ...options,
       env,
-      socketPath: options.socketPath,
-      namedropBin: options.namedropBin,
-      requestTimeoutMs: options.requestTimeoutMs,
-      connectTimeoutMs: options.connectTimeoutMs,
-      initialBackoffMs: options.initialBackoffMs,
-      maxBackoffMs: options.maxBackoffMs,
-      ensureCooldownMs: options.ensureCooldownMs,
-      ensureConnectRetries: options.ensureConnectRetries,
-      autoEnsure: options.autoEnsure,
-      spawnEnsure: options.spawnEnsure,
       onPushDelivery: (event) => handlePushDelivery(created, event),
       onAliasChanged: (event) => handleAliasChanged(event),
       onReconnect: (helloResult) => applyHelloResult(helloResult, currentCtx),
+      onError: recordBridgeError,
     });
     client = created;
     return created;
   }
 
-  async function ensureReady(ctx: ExtensionContext): Promise<NamedropIpcClient> {
+  async function ensureReady(ctx: ExtensionContext, signal?: AbortSignal): Promise<NamedropIpcClient> {
     currentCtx = ctx;
     const sessionId = ctx.sessionManager.getSessionId();
     const active = getOrCreateClient();
     const needsHello = !active.connected || currentSessionId !== sessionId;
     if (needsHello) {
-      const payload = buildHelloPayload(ctx, isWorking ? "working" : "idle");
-      const result = await active.hello(payload);
+      const agentState: AgentState = runState.kind === "active" ? "working" : "idle";
+      const payload = buildHelloPayload(ctx, agentState);
+      const result = await active.hello(payload, signal);
       currentSessionId = sessionId;
       applyHelloResult(result, ctx);
     }
@@ -282,34 +346,33 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
         ...(model ? { model } : {}),
         ...(contextTokens !== undefined ? { context_tokens: contextTokens } : {}),
       })
-      .catch(() => {});
+      .catch(recordBridgeError);
   }
 
   function say(text: string): void {
     pi.sendMessage({ customType: CUSTOM_TYPE, content: text, display: true }, { triggerTurn: false });
   }
 
-  // Register the 8 unified Namedrop tools.
-  registerNamedropTools(pi, {
-    isInRex,
-    ensureReady,
-    markExplicitSettled: () => {
-      explicitSettled = true;
-    },
-    onToolSuccess: (toolName, args, result, ctx) => {
-      if (toolName === "namedrop_name" && !args.pane_id && isRecord(result) && typeof result.alias === "string") {
-        currentAlias = result.alias;
-        updateStatusBadge(ctx);
-      }
-    },
-  });
+  // Register Namedrop tools only inside Rex panes (zero schema overhead outside Rex).
+  if (isInRex()) {
+    registerNamedropTools(pi, {
+      ensureReady,
+      markExplicitSettled,
+      onToolSuccess: (toolName, args, result, ctx) => {
+        if (toolName === "namedrop_name" && !args.pane_id && isRecord(result) && typeof result.alias === "string") {
+          currentAlias = result.alias;
+          updateStatusBadge(ctx);
+        }
+      },
+    });
+  }
 
   // Lifecycle hooks: session_start covers startup, reload, and session switches (new/resume/fork).
   pi.on("session_start", async (_event: SessionStartEvent, ctx: ExtensionContext) => {
     currentCtx = ctx;
-    explicitSettled = false;
-    lastAssistantText = "";
-    isWorking = false;
+    sessionPolicy = undefined;
+    lastBridgeError = undefined;
+    runState = { kind: "idle" };
 
     if (!isInRex()) {
       return;
@@ -320,8 +383,9 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       const result = await active.hello(buildHelloPayload(ctx, "idle"));
       currentSessionId = ctx.sessionManager.getSessionId();
       applyHelloResult(result, ctx);
-    } catch {
+    } catch (err) {
       // Never block session startup if bridge is starting or temporarily unavailable.
+      recordBridgeError(err);
     }
   });
 
@@ -331,27 +395,40 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     client = undefined;
     currentCtx = undefined;
     currentSessionId = undefined;
-    currentAlias = null;
-    spaceId = null;
+    currentAlias = undefined;
+    spaceId = undefined;
     pendingCount = 0;
-    isWorking = false;
-    explicitSettled = false;
-    lastAssistantText = "";
+    sessionPolicy = undefined;
+    lastBridgeError = undefined;
+    runState = { kind: "idle" };
   });
 
   pi.on("agent_start", (_event, ctx: ExtensionContext) => {
     currentCtx = ctx;
-    explicitSettled = false;
-    lastAssistantText = "";
-    isWorking = true;
+    runState =
+      runState.kind === "preparing"
+        ? {
+            kind: "active",
+            deliveryIds: runState.deliveryIds,
+            explicitlySettledIds: runState.explicitlySettledIds,
+            lastAssistantText: "",
+          }
+        : {
+            kind: "active",
+            deliveryIds: new Set<string>(),
+            explicitlySettledIds: new Set<string>(),
+            lastAssistantText: "",
+          };
     reportStateUpdate(ctx, "working");
   });
 
   pi.on("turn_end", (event: TurnEndEvent, ctx: ExtensionContext) => {
     currentCtx = ctx;
-    const text = extractMessageText(event.message);
-    if (text.length > 0) {
-      lastAssistantText = text;
+    if (runState.kind === "active") {
+      const text = extractMessageText(event.message);
+      if (text.length > 0) {
+        runState.lastAssistantText = text;
+      }
     }
     reportStateUpdate(ctx, "working");
   });
@@ -359,11 +436,21 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
   pi.on("agent_end", (event: AgentEndEvent, ctx: ExtensionContext) => {
     currentCtx = ctx;
     const text = extractLastAssistantFromList(event.messages);
-    if (text.length > 0) {
-      lastAssistantText = text;
+    if (runState.kind === "active" || runState.kind === "preparing") {
+      const fallback = runState.kind === "active" ? runState.lastAssistantText : "";
+      runState = {
+        kind: "settling",
+        deliveryIds: runState.deliveryIds,
+        explicitlySettledIds: runState.explicitlySettledIds,
+        lastAssistantText: text.length > 0 ? text : fallback,
+      };
     }
-    isWorking = false;
     reportStateUpdate(ctx, "idle");
+  });
+
+  pi.on("agent_settled", (_event: AgentSettledEvent, ctx: ExtensionContext) => {
+    currentCtx = ctx;
+    runState = { kind: "idle" };
   });
 
   pi.on("input", async (event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult | undefined> => {
@@ -372,22 +459,64 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     if (!isPotentialColumnZeroMention(event.text)) return undefined;
     if (!isInRex()) return undefined;
 
+    let active: NamedropIpcClient;
     try {
-      const active = await ensureReady(ctx);
-      const res = await active.promptIntercept(event.text);
-      if (res.handled) {
-        const summary = res.summary?.trim();
-        ctx.ui.notify(summary && summary.length > 0 ? summary : "Message routed via Namedrop.", "info");
-        return { action: "handled" };
-      }
-      if (res.error && res.error.trim().length > 0) {
-        ctx.ui.notify(res.error.trim(), "warning");
-      }
+      active = await ensureReady(ctx);
+    } catch (err) {
+      // Provable pre-send failure: prompt_intercept was never transmitted.
+      const message = err instanceof Error ? err.message : String(err);
+      ctx.ui.notify(
+        `Namedrop unavailable before send (${message}); continuing without Namedrop delivery.`,
+        "warning",
+      );
       return undefined;
+    }
+
+    try {
+      const res = await active.promptIntercept(event.text);
+      switch (res.kind) {
+        case "handled": {
+          const summary = res.summary?.trim();
+          ctx.ui.notify(summary && summary.length > 0 ? summary : "Message routed via Namedrop.", "info");
+          return { action: "handled" };
+        }
+        case "ambiguous": {
+          const detail = res.error?.trim();
+          ctx.ui.notify(
+            detail && detail.length > 0
+              ? `Namedrop delivery outcome is uncertain (${detail}); stopped to prevent duplicate routing. Check /namedrop inbox or /namedrop doctor before resending.`
+              : "Namedrop delivery outcome is uncertain; stopped to prevent duplicate routing. Check /namedrop inbox or /namedrop doctor before resending.",
+            "warning",
+          );
+          return { action: "handled" };
+        }
+        case "known_miss": {
+          const detail = res.error?.trim();
+          if (detail && detail.length > 0) {
+            ctx.ui.notify(detail, "warning");
+          }
+          return undefined;
+        }
+        default:
+          return assertNever(res);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      ctx.ui.notify(`Namedrop intercept unavailable (${message}); continuing as prompt.`, "warning");
-      return undefined;
+      if (err instanceof NamedropIpcError && !err.transmitted) {
+        // Provable pre-send failure: frame was never handed to socket.write.
+        ctx.ui.notify(
+          `Namedrop unavailable before send (${message}); continuing without Namedrop delivery.`,
+          "warning",
+        );
+        return undefined;
+      }
+      // Ambiguous post-submission outcome: stop propagation so neither another
+      // mention handler nor the model can re-process or double-send the prompt.
+      ctx.ui.notify(
+        `Namedrop delivery outcome is uncertain after send (${message}); stopped to prevent duplicate routing. Check /namedrop inbox or /namedrop doctor before resending.`,
+        "warning",
+      );
+      return { action: "handled" };
     }
   });
 
@@ -395,52 +524,95 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     "before_agent_start",
     async (event: BeforeAgentStartEvent, ctx: ExtensionContext): Promise<BeforeAgentStartEventResult | undefined> => {
       currentCtx = ctx;
+      const deliveryIds = new Set<string>();
+      if (
+        event.messageType === "custom" &&
+        event.message.customType === CUSTOM_TYPE &&
+        isRecord(event.message.details) &&
+        typeof event.message.details.attempt_id === "string"
+      ) {
+        const trimmed = event.message.details.attempt_id.trim();
+        if (trimmed.length > 0) {
+          deliveryIds.add(trimmed);
+        }
+      }
+      runState = {
+        kind: "preparing",
+        deliveryIds,
+        explicitlySettledIds: new Set<string>(),
+      };
+
       if (!isInRex()) return undefined;
 
+      let rosterDelta = "";
       try {
         const active = await ensureReady(ctx);
         const turn = await active.beforeTurn();
-        const additions: string[] = [];
-        if (typeof turn.policy === "string" && turn.policy.trim().length > 0) {
-          additions.push(turn.policy.trim());
+        if (!sessionPolicy && turn.policy && turn.policy.trim().length > 0) {
+          sessionPolicy = turn.policy.trim();
         }
-        if (typeof turn.roster_delta === "string" && turn.roster_delta.trim().length > 0) {
-          additions.push(turn.roster_delta.trim());
+        if (turn.roster_delta && turn.roster_delta.trim().length > 0) {
+          rosterDelta = turn.roster_delta.trim();
         }
-        if (additions.length === 0) return undefined;
-        const suffix = additions.join("\n\n");
-        return {
-          systemPrompt: event.systemPrompt.length > 0 ? `${event.systemPrompt}\n\n${suffix}` : suffix,
-        };
-      } catch {
-        return undefined;
+      } catch (err) {
+        // Keep previously captured policy section stable across transient IPC errors.
+        recordBridgeError(err);
       }
+
+      // Pin static policy in structured prompt sections so prefix hashes stay identical across turns.
+      if (sessionPolicy) {
+        event.systemPromptOptions.sections[POLICY_SECTION_KEY] = sessionPolicy;
+      }
+
+      // Emit dynamic roster deltas only as an append-only tail custom message; never return { systemPrompt }.
+      if (rosterDelta.length > 0) {
+        return {
+          message: {
+            customType: ROSTER_CUSTOM_TYPE,
+            content: rosterDelta,
+            display: false,
+          },
+        };
+      }
+      return undefined;
     },
   );
 
   pi.on("agent_before_settle", async (event: AgentBeforeSettleEvent, ctx: ExtensionContext) => {
     currentCtx = ctx;
-    if (!isInRex() || !client) return undefined;
+    const snapshot = runState;
+    runState = { kind: "idle" };
 
-    const alreadySettled = explicitSettled;
-    explicitSettled = false;
-
-    if (event.outcome === "aborted" || alreadySettled) {
+    if (!isInRex() || !client || snapshot.kind === "idle" || event.outcome !== "completed") {
       return undefined;
     }
 
-    const finalText = extractFinalAssistantText(event, lastAssistantText);
-    try {
-      const res = await client.autoSettle({
-        final_text: finalText,
-        explicit_settled: false,
-      });
-      if (res.settled > 0 && pendingCount > 0) {
-        pendingCount = Math.max(0, pendingCount - res.settled);
-        updateStatusBadge(ctx);
+    const unsettledIds = [...snapshot.deliveryIds].filter((id) => !snapshot.explicitlySettledIds.has(id));
+    if (unsettledIds.length === 0) {
+      return undefined;
+    }
+
+    const fallbackText = snapshot.kind === "preparing" ? "" : snapshot.lastAssistantText;
+    const finalText = extractFinalAssistantText(event, fallbackText);
+    let totalSettled = 0;
+    for (const attemptId of unsettledIds) {
+      try {
+        const res = await client.autoSettle({
+          final_text: finalText,
+          explicit_settled: false,
+          attempt_id: attemptId,
+        });
+        totalSettled += res.settled;
+      } catch (err) {
+        recordBridgeError(err);
+        if (err instanceof NamedropIpcError && isTransportErrorCode(err.code)) {
+          break;
+        }
       }
-    } catch {
-      // Never block agent settlement on transient IPC errors.
+    }
+    if (totalSettled > 0 && pendingCount > 0) {
+      pendingCount = Math.max(0, pendingCount - totalSettled);
+      updateStatusBadge(ctx);
     }
     return undefined;
   });
@@ -486,6 +658,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
         ...(spaceId ? [`Space: ${spaceId}`] : []),
         `Socket: ${socketPath}`,
         ...(connectError ? [`Error: ${connectError}`] : []),
+        ...(lastBridgeError && !connectError ? [`Last bridge error: ${lastBridgeError}`] : []),
       ];
       say(lines.join("\n"));
       return;
@@ -494,7 +667,10 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     if (subcommand === "doctor") {
       const rexBlock = getRexBlock();
       const rexSession = getRexSession();
-      const socketExists = fs.existsSync(socketPath);
+      const socketExists = await fsPromises
+        .access(socketPath)
+        .then(() => true)
+        .catch(() => false);
       const lines = [
         "Namedrop Doctor",
         `REX_BLOCK: ${rexBlock ?? "(unset)"}`,
@@ -512,14 +688,21 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
           lines.push(`Bridge IPC: failed (${message})`);
         }
       }
+      if (lastBridgeError) {
+        lines.push(`Last bridge error: ${lastBridgeError}`);
+      }
       try {
         const cli = await pi.exec(namedropBin, ["doctor"]);
         const detail = (cli.stdout || cli.stderr).trim();
+        if (cli.code !== 0) {
+          lines.push(`CLI '${namedropBin} doctor' exited with code ${cli.code}.`);
+        }
         if (detail.length > 0) {
           lines.push("", detail);
         }
-      } catch {
-        lines.push(`CLI: '${namedropBin}' not runnable from PATH.`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        lines.push(`CLI '${namedropBin} doctor' failed: ${message}`);
       }
       say(lines.join("\n"));
       return;
@@ -534,7 +717,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       try {
         const active = await ensureReady(ctx);
         const result = await active.callTool("namedrop_roster", {});
-        say(formatCommandResult(result));
+        say(formatToolResultText(result));
       } catch (err) {
         say(`Namedrop roster failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -546,7 +729,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       try {
         const active = await ensureReady(ctx);
         const result = await active.callTool("namedrop_inbox", { include_settled: includeSettled });
-        say(formatCommandResult(result));
+        say(formatToolResultText(result));
       } catch (err) {
         say(`Namedrop inbox failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -570,7 +753,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
           currentAlias = result.alias;
           updateStatusBadge(ctx);
         }
-        say(formatCommandResult(result));
+        say(formatToolResultText(result));
       } catch (err) {
         say(`Namedrop name failed: ${err instanceof Error ? err.message : String(err)}`);
       }

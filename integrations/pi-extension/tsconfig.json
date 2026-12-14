@@ -4,10 +4,11 @@
     "module": "Preserve",
     "moduleResolution": "Bundler",
     "lib": ["ESNext", "ESNext.Disposable"],
-    "types": ["node"],
+    "types": [],
     "strict": true,
     "noEmit": true,
     "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "allowImportingTsExtensions": true,
@@ -18,5 +19,5 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true
   },
-  "include": ["*.ts", "test/*.ts"]
+  "include": ["*.ts", "test/*.ts", "test/*.d.ts"]
 }

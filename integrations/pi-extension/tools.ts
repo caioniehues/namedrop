@@ -4,15 +4,14 @@ import { Type } from "typebox";
 import { NamedropIpcError, type NamedropIpcClient } from "./ipc-client.ts";
 
 export interface NamedropToolBridge {
-  isInRex(): boolean;
-  ensureReady(ctx: ExtensionContext): Promise<NamedropIpcClient>;
-  markExplicitSettled(): void;
-  onToolSuccess?(
-    toolName: string,
+  readonly ensureReady: (ctx: ExtensionContext, signal?: AbortSignal) => Promise<NamedropIpcClient>;
+  readonly markExplicitSettled: (attemptId: string) => void;
+  readonly onToolSuccess: (
+    toolName: NamedropToolName,
     args: Record<string, unknown>,
     result: unknown,
     ctx: ExtensionContext,
-  ): void;
+  ) => void;
 }
 
 export const NAMEDROP_TOOL_NAMES = [
@@ -28,6 +27,11 @@ export const NAMEDROP_TOOL_NAMES = [
 
 export type NamedropToolName = (typeof NAMEDROP_TOOL_NAMES)[number];
 
+export const NAMEDROP_TOOL_NAMESPACE = {
+  name: "namedrop",
+  description: "Namedrop peer management, handoffs, shared context, and reminders",
+} as const;
+
 function stringEnum<T extends readonly string[]>(values: T, description: string) {
   return Type.Unsafe<T[number]>({
     type: "string",
@@ -36,7 +40,7 @@ function stringEnum<T extends readonly string[]>(values: T, description: string)
   });
 }
 
-function formatToolResultText(result: unknown): string {
+export function formatToolResultText(result: unknown): string {
   if (typeof result === "string") {
     return result;
   }
@@ -54,46 +58,42 @@ function toolError(text: string, details: Record<string, unknown>): AgentToolRes
   };
 }
 
-function cleanArgs(params: Record<string, unknown>): Record<string, unknown> {
-  const cleaned: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) {
-      cleaned[key] = value;
-    }
-  }
-  return cleaned;
-}
-
 async function invokeBridgeTool(
   bridge: NamedropToolBridge,
   ctx: ExtensionContext,
   toolName: NamedropToolName,
   params: Record<string, unknown>,
+  signal: AbortSignal | undefined,
   onSuccess?: (result: unknown) => void,
 ): Promise<AgentToolResult<unknown>> {
-  if (!bridge.isInRex()) {
-    return toolError(
-      "Namedrop requires a Rex pane (REX_BLOCK is not set). Launch pi inside Rex to collaborate with peers.",
-      { error: "not_in_rex", tool: toolName },
-    );
+  if (signal?.aborted) {
+    return toolError(`Namedrop tool '${toolName}' was cancelled.`, {
+      error: "aborted",
+      tool: toolName,
+    });
   }
 
   let client: NamedropIpcClient;
   try {
-    client = await bridge.ensureReady(ctx);
+    client = await bridge.ensureReady(ctx, signal);
   } catch (err) {
+    if (err instanceof NamedropIpcError && err.code === "aborted") {
+      return toolError(`Namedrop tool '${toolName}' was cancelled.`, {
+        error: "aborted",
+        tool: toolName,
+      });
+    }
     const message = err instanceof Error ? err.message : String(err);
     return toolError(
-      `Namedrop bridge is unreachable (${message}). Run /namedrop doctor or start the bridge with \`namedrop rex ensure --from-server\`.`,
+      `Namedrop bridge is unreachable (${message}). Run /namedrop doctor or start the bridge with \`namedrop rex ensure\`.`,
       { error: "unreachable", detail: message, tool: toolName },
     );
   }
 
-  const args = cleanArgs(params);
   try {
-    const result = await client.callTool(toolName, args);
+    const result = await client.callTool(toolName, params, signal);
     onSuccess?.(result);
-    bridge.onToolSuccess?.(toolName, args, result, ctx);
+    bridge.onToolSuccess(toolName, params, result, ctx);
     return {
       content: [{ type: "text", text: formatToolResultText(result) }],
       details: result,
@@ -123,12 +123,18 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
     name: "namedrop_roster",
     label: "Namedrop Roster",
     description:
-      "List named agents, terminals, and panes reachable from this Rex space, including their aliases, personas, pane IDs, and current status.",
+      "List named agents, terminals, and panes reachable from this Rex space (or all activated Rex sessions when all_sessions is true), including their aliases, personas, pane IDs, and current status.",
     promptSnippet: "List reachable Namedrop agents and panes",
     annotations: { readOnlyHint: true },
-    parameters: Type.Object({}),
-    execute: async (_toolCallId, _params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_roster", {}),
+    parameters: Type.Object({
+      all_sessions: Type.Optional(
+        Type.Boolean({
+          description: "When true, list named panes across all activated Rex sessions on this server.",
+        }),
+      ),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_roster", params, signal),
   });
 
   // 2. namedrop_send
@@ -136,34 +142,38 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
     name: "namedrop_send",
     label: "Namedrop Send",
     description:
-      "Send a message to one or more Namedrop recipients (aliases, groups, or cross-session handles), optionally marking it urgent, attaching context references, or starting/joining a handoff.",
+      "Send a message to one or more Namedrop recipients (aliases, groups, terminals, or cross-session handles), optionally marking it urgent, attaching context references/evidence, or starting/joining a handoff.",
     promptSnippet: "Send a message to Namedrop peers",
     parameters: Type.Object({
-      recipients: Type.Array(Type.String(), {
+      recipients: Type.Array(Type.String({ minLength: 1 }), {
         minItems: 1,
-        description: "One or more recipient aliases or handles (e.g. '@backend', '#session @backend', '@group').",
+        description:
+          "One or more recipient aliases or handles (e.g. '@backend', '#session @backend', '#all @backend', '@group', '@terminal').",
       }),
       body: Type.String({
+        minLength: 1,
         description: "Message body to deliver to the recipients.",
       }),
       urgent: Type.Optional(
         Type.Boolean({
-          description: "If true, deliver immediately as a steering interrupt instead of a follow-up.",
+          description:
+            "If true, deliver immediately as a steering interrupt (pi: steer; agy: mid-turn urgent queue) instead of a follow-up.",
         }),
       ),
       context_refs: Type.Optional(
-        Type.Array(Type.String(), {
-          description: "Optional file paths or context grant IDs to attach with the message.",
+        Type.Array(Type.String({ minLength: 1 }), {
+          description:
+            "Optional @alias context references, worktree-relative file paths (pinned as diff evidence), or pending context-grant IDs to attach with the message.",
         }),
       ),
       handoff: Type.Optional(
-        Type.Union([Type.Boolean(), Type.String()], {
-          description: "Optional handoff flag (true to begin tracked delegation) or existing handoff/coordination ID.",
+        Type.Union([Type.Boolean(), Type.String({ minLength: 1 })], {
+          description: "Optional handoff flag (true to begin tracked delegation) or existing coordination ID.",
         }),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_send", params),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_send", params, signal),
   });
 
   // 3. namedrop_reply
@@ -175,6 +185,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
     promptSnippet: "Reply to or settle a Namedrop delivery",
     parameters: Type.Object({
       attempt_id: Type.String({
+        minLength: 1,
         description: "Delivery attempt ID from the incoming Namedrop envelope.",
       }),
       body: Type.Optional(
@@ -192,10 +203,10 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
           description: "Optional reason when settling with no_reply or declining.",
         }),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_reply", params, () => {
-        bridge.markExplicitSettled();
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_reply", params, signal, () => {
+        bridge.markExplicitSettled(params.attempt_id);
       }),
   });
 
@@ -213,20 +224,23 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
           description: "If true, include already-settled deliveries in addition to pending ones.",
         }),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_inbox", params),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_inbox", params, signal),
   });
 
   // 5. namedrop_name
   pi.registerTool({
     name: "namedrop_name",
     label: "Namedrop Name",
+    exposure: "deferred",
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "Assign or update a Namedrop alias (and optional persona or pane type) for the current Rex pane or a specified pane_id.",
     promptSnippet: "Name a Rex pane in Namedrop",
     parameters: Type.Object({
       alias: Type.String({
+        minLength: 1,
         description: "Alias to assign (with or without leading '@').",
       }),
       persona: Type.Optional(
@@ -236,122 +250,143 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
       ),
       pane_id: Type.Optional(
         Type.String({
+          minLength: 1,
           description: "Optional Rex pane/block ID to name; defaults to the current pane.",
         }),
       ),
       pane_type: Type.Optional(
         stringEnum(["agent", "terminal"] as const, "Optional pane type override: 'agent' or 'terminal'."),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_name", params),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_name", params, signal),
   });
 
   // 6. namedrop_handoff
   pi.registerTool({
     name: "namedrop_handoff",
     label: "Namedrop Handoff",
+    exposure: "deferred",
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "Manage multi-step coordinated handoffs: begin, inspect status/results, adopt, preview, or resolve a handoff.",
     promptSnippet: "Manage Namedrop coordinated handoffs",
     parameters: Type.Object({
-      action: Type.String({
-        description: "Handoff action: 'begin', 'status', 'results', 'resolve', 'adopt', or 'preview'.",
-      }),
+      action: stringEnum(
+        ["begin", "status", "results", "resolve", "adopt", "preview"] as const,
+        "Handoff action: 'begin', 'status', 'results', 'resolve', 'adopt', or 'preview'.",
+      ),
       handoff_id: Type.Optional(
         Type.String({
-          description: "Handoff or coordination ID (required for results, resolve, adopt).",
+          minLength: 1,
+          description: "Coordination ID or message ID (for results, resolve, or adopt).",
         }),
       ),
       body: Type.Optional(
         Type.String({
-          description: "Deliverable description (for 'begin') or report/body text (for 'resolve').",
+          description:
+            "Authored send source (for 'preview'), deliverable description (for 'begin'), or consolidated report/reason (for 'resolve').",
         }),
       ),
       resolution: Type.Optional(
-        Type.String({
-          description: "Resolution outcome when resolving a handoff (e.g. 'completed', 'blocked', 'cancelled').",
-        }),
+        stringEnum(
+          ["completed", "blocked", "cancelled"] as const,
+          "Resolution outcome when resolving a handoff (defaults to 'completed').",
+        ),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_handoff", params),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_handoff", params, signal),
   });
 
   // 7. namedrop_context
   pi.registerTool({
     name: "namedrop_context",
     label: "Namedrop Context",
+    exposure: "deferred",
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
-      "Share, inspect, read, publish, request, grant, revoke, or decline working-tree context across Namedrop peers.",
+      "List/inspect, grant/publish, request, read, or decline working-tree context across Namedrop peers in the same workspace.",
     promptSnippet: "Manage Namedrop shared context",
     parameters: Type.Object({
-      action: Type.String({
-        description: "Context action: 'inspect', 'read', 'publish', 'grant', 'revoke', 'request', or 'decline'.",
-      }),
+      action: stringEnum(
+        ["list", "inspect", "read", "publish", "grant", "request", "decline"] as const,
+        "Context action: 'list' (alias 'inspect'), 'grant' (alias 'publish'), 'request', 'read', or 'decline'.",
+      ),
       target: Type.Optional(
         Type.String({
-          description: "Target alias or pane for context sharing or requests.",
+          minLength: 1,
+          description: "Target @alias, address_id, or thread_id for context sharing or inspection.",
         }),
       ),
       paths: Type.Optional(
-        Type.Array(Type.String(), {
-          description: "File or directory paths to include in a snapshot or grant.",
+        Type.Array(Type.String({ minLength: 1 }), {
+          description: "Worktree-relative paths to pin as diff evidence or read.",
         }),
       ),
       grant_id: Type.Optional(
         Type.String({
-          description: "Context grant ID to read, revoke, or decline.",
+          minLength: 1,
+          description: "Context grant ID to read, fulfill on grant/publish, or decline.",
         }),
       ),
       attempt_id: Type.Optional(
         Type.String({
-          description: "Optional delivery attempt ID associated with the context operation.",
+          minLength: 1,
+          description: "Delivery attempt ID associated with the context operation.",
         }),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_context", params),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_context", params, signal),
   });
 
   // 8. namedrop_remind
   pi.registerTool({
     name: "namedrop_remind",
     label: "Namedrop Remind",
+    exposure: "deferred",
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "Schedule, list, or cancel delayed Namedrop reminders that wake this session after a delay or at a timestamp.",
     promptSnippet: "Schedule or manage Namedrop reminders",
     parameters: Type.Object({
-      action: Type.String({
-        description: "Reminder action: 'set', 'list', or 'cancel'.",
-      }),
+      action: stringEnum(
+        ["set", "list", "cancel"] as const,
+        "Reminder action: 'set', 'list', or 'cancel'.",
+      ),
       delay_seconds: Type.Optional(
-        Type.Number({
-          description: "Delay in seconds from now before the reminder fires (for action 'set').",
+        Type.Integer({
+          minimum: 60,
+          description: "Delay in seconds from now before the reminder fires (minimum 60, for action 'set').",
         }),
       ),
       at_unix_ms: Type.Optional(
-        Type.Number({
+        Type.Integer({
+          minimum: 1,
           description: "Absolute Unix timestamp in milliseconds when the reminder fires (for action 'set').",
         }),
       ),
       message: Type.Optional(
         Type.String({
+          minLength: 1,
           description: "Short reminder note to deliver when the reminder fires.",
         }),
       ),
       reminder_id: Type.Optional(
         Type.String({
+          minLength: 1,
           description: "Reminder ID to cancel (for action 'cancel').",
         }),
       ),
       attempt_id: Type.Optional(
         Type.String({
+          minLength: 1,
           description: "Optional delivery attempt ID to associate with the reminder.",
         }),
       ),
-    }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) =>
-      invokeBridgeTool(bridge, ctx, "namedrop_remind", params),
+    }, { additionalProperties: false }),
+    execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+      invokeBridgeTool(bridge, ctx, "namedrop_remind", params, signal),
   });
 }
