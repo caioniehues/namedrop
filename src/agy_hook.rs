@@ -599,6 +599,13 @@ where
         let Some(cid) = conversation_id else {
             return json!({});
         };
+        crate::turn_phase::record(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            cid,
+            crate::turn_phase::TurnEdge::Prompt,
+            runtime.clock.now_unix_ms(),
+        );
         let urgent = take_urgent_deliveries(runtime.state_directory, cid);
         return match format_urgent_steer(&urgent) {
             Some(text) => inject_system_message(&text),
@@ -606,8 +613,16 @@ where
         };
     }
 
+    let prompt_ms = runtime.clock.now_unix_ms();
     if let Some(cid) = conversation_id {
         bind_if_matching_rex_block(runtime, cid);
+        crate::turn_phase::record(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            cid,
+            crate::turn_phase::TurnEdge::Prompt,
+            prompt_ms,
+        );
     }
 
     let prompt = parsed.last_user_input.as_deref().unwrap_or("");
@@ -627,9 +642,15 @@ where
             .and_then(|active| active.continuation_attempt_id.as_deref())
             .is_some_and(|attempt_id| prompt.trim().is_empty() || prompt.contains(attempt_id));
         if is_same_continuation {
-            return match urgent_text {
-                Some(text) => inject_system_message(&text),
-                None => json!({}),
+            let held_warning = held_deliveries_warning(runtime);
+            let parts: Vec<&str> = [urgent_text.as_deref(), held_warning.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            return if parts.is_empty() {
+                json!({})
+            } else {
+                inject_system_message(&parts.join("\n\n"))
             };
         }
         let fresh = runtime.ids.next_id("agy-turn");
@@ -667,6 +688,13 @@ where
         {
             if let Some(cid) = conversation_id {
                 clear_active_turn(runtime.state_directory, runtime.session_socket_id, cid);
+                crate::turn_phase::record(
+                    runtime.state_directory,
+                    runtime.session_socket_id,
+                    cid,
+                    crate::turn_phase::TurnEdge::Blocked,
+                    prompt_ms,
+                );
             }
             let confirmation = format_mention_confirmation(prompt);
             terminate_with_markdown(&confirmation)
@@ -755,12 +783,26 @@ where
 }
 
 /// Outcome of running Antigravity CLI's `Stop` hook, including whether an
-/// armed final-reply delivery was settled and therefore needs a mailbox wake.
+/// armed final-reply delivery was settled or the parent stopped between turns
+/// while background work continues and therefore needs a mailbox wake.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StopRun {
+    /// Strict camelCase protojson response emitted to `agy`.
     pub output: Value,
+    /// `true` when an armed final-reply claim was auto-settled during `Stop`.
     pub settled_delivery: bool,
+    /// `true` when a root turn stopped with `fullyIdle: false` while background
+    /// tasks continue, allowing prompt-ready delivery to check the prompt box.
+    pub entered_between_turns: bool,
+}
+
+impl StopRun {
+    /// Returns `true` when callers should wake the space mailbox worker.
+    #[must_use]
+    pub fn should_wake_mailboxes(&self) -> bool {
+        self.settled_delivery || self.entered_between_turns
+    }
 }
 
 /// Handle Antigravity CLI's `Stop` hook.
@@ -802,6 +844,7 @@ where
         return StopRun {
             output: json!({}),
             settled_delivery: false,
+            entered_between_turns: false,
         };
     };
     let conversation_id = non_empty_trimmed(parsed.conversation_id.as_deref());
@@ -815,33 +858,74 @@ where
         return StopRun {
             output: json!({}),
             settled_delivery: false,
-        };
-    }
-    if parsed.fully_idle != Some(true) {
-        return StopRun {
-            output: json!({}),
-            settled_delivery: false,
+            entered_between_turns: false,
         };
     }
     let Some(conversation_id) = conversation_id else {
         return StopRun {
             output: json!({}),
             settled_delivery: false,
+            entered_between_turns: false,
         };
     };
+    if parsed.fully_idle == Some(false) {
+        // Parent execution loop stopped while background subagents/tasks run on.
+        // Leave claims/mail untouched for Stop, record the Stopped phase so
+        // delivery checks the prompt box instead of holding on Rex `working`,
+        // and signal callers to wake the mailbox.
+        crate::turn_phase::record(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            conversation_id,
+            crate::turn_phase::TurnEdge::Stop,
+            runtime.clock.now_unix_ms(),
+        );
+        return StopRun {
+            output: json!({}),
+            settled_delivery: false,
+            entered_between_turns: true,
+        };
+    }
+    if parsed.fully_idle != Some(true) {
+        return StopRun {
+            output: json!({}),
+            settled_delivery: false,
+            entered_between_turns: false,
+        };
+    }
 
     // Step 1: auto-settle any armed final-reply claim from this turn.
     let settled_delivery =
         settle_pending_final_reply(conversation_id, parsed.transcript_path.as_deref(), runtime);
 
     // Step 2: pick up queued mail natively via `decision: "continue"`.
+    let now_ms = runtime.clock.now_unix_ms();
     let output = match pickup_queued_mail_for_continue(conversation_id, runtime) {
-        Some(reason) => stop_continue(&reason),
-        None => json!({}),
+        Some(reason) => {
+            crate::turn_phase::record(
+                runtime.state_directory,
+                runtime.session_socket_id,
+                conversation_id,
+                crate::turn_phase::TurnEdge::Prompt,
+                now_ms,
+            );
+            stop_continue(&reason)
+        }
+        None => {
+            crate::turn_phase::record(
+                runtime.state_directory,
+                runtime.session_socket_id,
+                conversation_id,
+                crate::turn_phase::TurnEdge::Stop,
+                now_ms,
+            );
+            json!({})
+        }
     };
     StopRun {
         output,
         settled_delivery,
+        entered_between_turns: false,
     }
 }
 

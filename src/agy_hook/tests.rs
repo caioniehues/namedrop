@@ -2590,6 +2590,7 @@ fn agy_subagent_hooks_are_isolated_and_preserve_parent_delivery_and_settlement()
             StopRun {
                 output: json!({}),
                 settled_delivery: false,
+                entered_between_turns: false,
             },
             "{sub_cid} Stop must be a no-op"
         );
@@ -3012,4 +3013,145 @@ fn pre_invocation_warns_when_pane_has_held_delivery_and_fails_open_on_store_erro
         &agy_rt,
     );
     assert_strict_protojson(&corrupt, &["injectSteps"]);
+}
+
+#[test]
+fn stop_with_background_work_records_between_turns_and_mention_preserves_it() {
+    let fx = Fixture::two_agents();
+    let agy_rt = fx.runtime_for("pane-agy");
+    let socket = agy_rt.session_socket_id;
+
+    // 1. Ordinary user prompt transitions session to Prompted.
+    let _ = run_pre_invocation(
+        &json!({
+            "conversationId": "conv-agy-1",
+            "invocationNum": 0,
+            "lastUserInput": "spawn research subagent",
+        })
+        .to_string(),
+        &agy_rt,
+    );
+    assert!(matches!(
+        crate::turn_phase::read(&fx.state, socket, "conv-agy-1"),
+        Some(crate::turn_phase::TurnPhase::Prompted { .. })
+    ));
+
+    // 2. Stop with fullyIdle: false keeps Stop output {} while recording Stopped
+    //    and signalling mailbox wake so prompt-ready delivery can proceed.
+    let stop_run = run_stop_with_report(
+        &json!({
+            "conversationId": "conv-agy-1",
+            "fullyIdle": false,
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string(),
+        &agy_rt,
+    );
+    assert_eq!(stop_run.output, json!({}));
+    assert!(!stop_run.settled_delivery);
+    assert!(stop_run.entered_between_turns);
+    assert!(matches!(
+        crate::turn_phase::read(&fx.state, socket, "conv-agy-1"),
+        Some(crate::turn_phase::TurnPhase::Stopped { .. })
+    ));
+
+    // 3. Column-0 @mention terminated by PreInvocation rolls back via Blocked
+    //    so the parent pane stays Stopped.
+    let mention = run_pre_invocation(
+        &json!({
+            "conversationId": "conv-agy-1",
+            "invocationNum": 0,
+            "lastUserInput": "@reviewer quick ping while subagents run",
+        })
+        .to_string(),
+        &agy_rt,
+    );
+    assert!(is_mention_terminated(&mention));
+    assert!(matches!(
+        crate::turn_phase::read(&fx.state, socket, "conv-agy-1"),
+        Some(crate::turn_phase::TurnPhase::Stopped { .. })
+    ));
+}
+
+#[test]
+fn pre_invocation_continuation_still_surfaces_held_delivery_warning() {
+    let fx = Fixture::two_agents();
+    let pi_rt = fx.runtime_for("pane-pi");
+    let agy_rt = fx.runtime_for("pane-agy");
+
+    // Queue a message and move its attempt to Held on @lead (pane-agy).
+    crate::execute_message_operation(
+        "send",
+        json!({
+            "request_id": "req-cont-held-1",
+            "source": "@lead held attempt before continuation",
+            "author_kind": "agent_session"
+        }),
+        &pi_rt,
+    )
+    .unwrap();
+    let mut store = StateStore::open(&fx.state).unwrap();
+    let ns = crate::StateNamespace::for_space(agy_rt.session_socket_id, "space-1");
+    store
+        .transaction(|tx| {
+            let now = 2_000;
+            let attr = MutationAttribution::new(ActorKind::Plugin, "test", now);
+            let candidate = tx
+                .dispatch_candidate(&ns, &crate::PaneAddressId::new("addr-agy"))?
+                .expect("queued candidate");
+            let leased = tx
+                .lease_mailbox_head(
+                    &ns,
+                    &crate::PaneAddressId::new("addr-agy"),
+                    &LeaseDraft {
+                        attempt_id: DeliveryAttemptId::new("attempt-cont-held"),
+                        binding_id: candidate.binding_id,
+                        agent_session_id: candidate.agent_session_id,
+                        retry_of_attempt_id: None,
+                        owner: "test".to_owned(),
+                        acquired_at_ms: now,
+                        expires_at_ms: now + 30_000,
+                    },
+                    &attr,
+                )?
+                .expect("leased");
+            tx.transition_delivery_attempt(
+                &ns,
+                &leased.attempt_id,
+                DeliveryState::Submitted,
+                &attr,
+            )?;
+            tx.transition_delivery_attempt(&ns, &leased.attempt_id, DeliveryState::Held, &attr)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Simulate an active Stop-armed continuation turn for another attempt.
+    save_active_turn(
+        &fx.state,
+        agy_rt.session_socket_id,
+        "conv-agy-1",
+        &ActiveTurn {
+            turn_id: "agy-turn-cont-1".to_owned(),
+            continuation_attempt_id: Some("attempt-active-cont".to_owned()),
+        },
+    );
+
+    let cont = run_pre_invocation(
+        &json!({
+            "conversationId": "conv-agy-1",
+            "invocationNum": 0,
+            "lastUserInput": "",
+        })
+        .to_string(),
+        &agy_rt,
+    );
+    assert_strict_protojson(&cont, &["injectSteps"]);
+    let msg = cont
+        .pointer("/injectSteps/0/systemMessage/systemMessage")
+        .and_then(Value::as_str)
+        .expect("continuation turn must surface held warning");
+    assert!(msg.contains("attempt-cont-held"), "{msg}");
+    assert!(msg.contains("namedrop_reply"), "{msg}");
+    assert!(msg.contains("delivery cancel-held"), "{msg}");
 }

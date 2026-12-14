@@ -1180,7 +1180,8 @@ fn run_agy_hook(
             }
             AgyHookEvent::Stop => {
                 let run = namedrop::agy_hook::run_stop_with_report(&input, runtime);
-                (run.output, run.settled_delivery)
+                let wake = run.should_wake_mailboxes();
+                (run.output, wake)
             }
         })
     })

@@ -1145,7 +1145,8 @@ pub(crate) enum AgentWait {
     /// The agent's prompt box holds a draft the person hasn't sent. Rex
     /// types at the cursor, so a prompt typed now would be sent inside it.
     Draft(crate::AgentRuntime),
-    #[expect(dead_code, reason = "variant preserved for delivery wait diagnostics")]
+    /// The parent finished its turn while background work keeps Rex `working`,
+    /// but Namedrop could not recognize its prompt box to confirm it is empty.
     PromptBoxUnseen,
     /// A Rex screen could not be read, or held an escape sequence Namedrop
     /// does not read, so the box was never seen: the mail waits for a read
@@ -1192,6 +1193,19 @@ where
         };
     }
     if !pane.accepts_prompt() {
+        if agent == Some(crate::AgentRuntime::Agy)
+            && pane.agent_status == Some(AgentState::Working)
+            && agy_between_turns(runtime, pane)
+        {
+            return match read_prompt_box(runtime, &pane.pane_id, crate::AgentRuntime::Agy) {
+                PromptBox::Empty => None,
+                PromptBox::Draft => Some(AgentWait::Draft(crate::AgentRuntime::Agy)),
+                PromptBox::Unseen => Some(AgentWait::PromptBoxUnseen),
+                PromptBox::Unread(why) => {
+                    Some(AgentWait::ScreenUnread(crate::AgentRuntime::Agy, why))
+                }
+            };
+        }
         return Some(AgentWait::Status(pane.agent_status.clone()));
     }
     let agent = agent?;
@@ -1200,6 +1214,23 @@ where
         PromptBox::Draft => Some(AgentWait::Draft(agent)),
         PromptBox::Unread(why) => Some(AgentWait::ScreenUnread(agent, why)),
     }
+}
+
+#[must_use]
+fn agy_between_turns<M, C, I>(
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+    pane: &DiscoveredPane,
+) -> bool {
+    pane.agent_session_id().is_some_and(|session| {
+        matches!(
+            crate::turn_phase::read(
+                runtime.state_directory,
+                runtime.session_socket_id,
+                session.as_str(),
+            ),
+            Some(crate::turn_phase::TurnPhase::Stopped { .. })
+        )
+    })
 }
 
 /// Reads the prompt boxes again whose drafts held mail, one pane read each,
@@ -1358,17 +1389,79 @@ fn prompt_content(line: &[Cell]) -> Option<&[Cell]> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PromptBoxSpan {
+    open: usize,
+    close: usize,
+}
+
+#[must_use]
+fn is_task_drawer_glyph(character: char) -> bool {
+    matches!(
+        character,
+        '\u{25cf}' | '\u{25cb}' | '\u{2713}' | '\u{2717}' | '\u{2715}' | '\u{2800}'..='\u{28ff}'
+    )
+}
+
+/// Returns `true` when `content` (the slice after `> `) looks like the
+/// selected row of Antigravity CLI's background-task drawer (`> ● [HH:MM:SS] ...`).
+#[must_use]
+fn is_task_drawer_entry(content: &[Cell]) -> bool {
+    let Some(start) = content
+        .iter()
+        .position(|cell| !cell.character.is_whitespace())
+    else {
+        return false;
+    };
+    if !is_task_drawer_glyph(content[start].character) {
+        return false;
+    }
+    matches!(
+        content.get(start + 1),
+        None | Some(Cell {
+            character: ' ' | '\u{a0}',
+            ..
+        })
+    )
+}
+
 /// Antigravity CLI draws its prompt box as a `> ` line below a horizontal rule
 /// (`─`, at least 4 characters), with any multi-line draft between it and the
-/// closing horizontal rule below.
+/// closing horizontal rule below. When background subagents or tasks run, a
+/// second rule-bounded drawer can appear directly below the prompt box whose
+/// selected row also begins with `> ● ...`; skip that drawer when a real
+/// prompt box sits immediately above it.
 fn agy_box(lines: &[Vec<Cell>]) -> Option<Vec<&Cell>> {
-    let open = (1..lines.len())
-        .rev()
-        .find(|&index| prompt_content(&lines[index]).is_some() && is_rule(&lines[index - 1]))?;
-    let close = lines[open + 1..].iter().position(|line| is_rule(line))?;
-    let first = prompt_content(&lines[open])?;
+    /// Maximum line distance from the prompt box's closing rule to the drawer's
+    /// opening `> ●` row: 1 for a shared horizontal rule, up to 3 when a short
+    /// hint line and separate drawer rule sit between them.
+    const MAX_DRAWER_GAP_LINES: usize = 3;
+    let boxes: Vec<PromptBoxSpan> = (1..lines.len())
+        .filter_map(|open| {
+            if prompt_content(&lines[open]).is_none() || !is_rule(&lines[open - 1]) {
+                return None;
+            }
+            let close_offset = lines[open + 1..].iter().position(|line| is_rule(line))?;
+            Some(PromptBoxSpan {
+                open,
+                close: open + 1 + close_offset,
+            })
+        })
+        .collect();
+    let mut selected = *boxes.last()?;
+    if let Some(first) = prompt_content(&lines[selected.open])
+        && is_task_drawer_entry(first)
+        && let Some(&above) = boxes[..boxes.len() - 1].iter().rev().find(|&&candidate| {
+            selected.open.saturating_sub(candidate.close) <= MAX_DRAWER_GAP_LINES
+                && prompt_content(&lines[candidate.open])
+                    .is_some_and(|content| !is_task_drawer_entry(content))
+        })
+    {
+        selected = above;
+    }
+    let first = prompt_content(&lines[selected.open])?;
     let mut held: Vec<&Cell> = first.iter().collect();
-    for line in &lines[open + 1..open + 1 + close] {
+    for line in &lines[selected.open + 1..selected.close] {
         held.extend(line.iter());
     }
     Some(held)

@@ -20,7 +20,7 @@ Contract guardrails: `tests/integrations.rs::pi_extension_tool_schemas_match_mcp
 
 Four entry points can bind `<state>/rex/sessions/<block-uuid>.json`; all four enforce `agy` subagent isolation:
 
-1. `src/main.rs::run_agy_hook` — runs `agy_hook::is_subagent_hook_input` before `home::context_hook`, reminder clock, or runtime setup; wakes mailboxes on mention termination and `Stop` settlement.
+1. `src/main.rs::run_agy_hook` — runs `agy_hook::is_subagent_hook_input` before `home::context_hook`, reminder clock, or runtime setup; wakes mailboxes on mention termination, `Stop` settlement, and `Stop(fullyIdle: false)` between-turns transitions.
 2. `src/mux/home.rs::context_hook_on` — resolves `REX_BLOCK` and skips `Place::bind` when `agy_hook::is_subagent_hook_context` returns `true`.
 3. `src/agy_hook.rs` (`run_session_start`, `run_pre_invocation`, `run_stop_with_report`, `bind_if_matching_rex_block`) — strict camelCase protojson hooks; tests in `src/agy_hook/tests.rs`.
 4. `src/mcp.rs::McpContext::from_env` — skips `Place::bind` when `ANTIGRAVITY_CONVERSATION_ID` belongs to an `agy` subagent.
@@ -31,7 +31,7 @@ Block binding storage and `previous_session` rollover tracking live in `src/mux/
 
 | Concern | Files |
 | :--- | :--- |
-| Mailbox draining, `PaneEffects` flock, observer grace & holds | `src/delivery.rs`, `src/delivery/tests.rs`, `src/pane_effects.rs` |
+| Mailbox draining, `PaneEffects` flock, `agy` between-turns prompt-box check & holds | `src/delivery.rs`, `src/delivery/tests.rs`, `src/turn_phase.rs`, `src/pane_effects.rs` |
 | Pointer presentation, `PreInvocation` rollover claim & fail-closed hold | `src/integration.rs`, `src/store/delivery_pointer.rs` |
 | Rex block observation & `SameProcessRollover` provenance | `src/mux/model.rs`, `src/mux/rex/agent.rs`, `src/mux/rex/binding.rs`, `src/mux/rex/tests.rs` |
 | Rex bridge daemon, Unix socket IPC lifecycle, Linux `(deleted)` re-exec | `src/rex_bridge.rs`, `src/rex_bridge/tests.rs`, `src/rex_ui/install.rs` |

@@ -160,6 +160,148 @@ mod prompt_box_tests {
             Some(AgentWait::ScreenUnread(crate::AgentRuntime::Agy, _))
         ));
     }
+
+    #[test]
+    fn agy_background_task_drawer_does_not_mask_empty_or_draft_prompt_box() {
+        // Shared horizontal rule between empty prompt box and background-task drawer.
+        let empty_with_drawer = format!(
+            "{RULE}\n> \u{1b}[2mAsk Antigravity anything...\u{1b}[0m\n{RULE}\n> \u{25cf} [12:58:39] Namedrop Codebase Researcher\n  \u{25cf} Agent(research)\n{RULE}\n"
+        );
+        assert_eq!(prompt_box(&empty_with_drawer, AGY), PromptBox::Empty);
+
+        // One hint line between prompt box and background-task drawer.
+        let empty_with_gap_drawer = format!(
+            "{RULE}\n> \n{RULE}\nctrl+t to hide tasks\n{RULE}\n> \u{280b} Running tests\n{RULE}\n"
+        );
+        assert_eq!(prompt_box(&empty_with_gap_drawer, AGY), PromptBox::Empty);
+
+        // Unsent user draft above the background-task drawer still reads as Draft.
+        let draft_with_drawer = format!(
+            "{RULE}\n> hold on let me edit\n{RULE}\n> \u{25cf} [12:58:39] Worker\n{RULE}\n"
+        );
+        assert_eq!(prompt_box(&draft_with_drawer, AGY), PromptBox::Draft);
+
+        // A lone prompt box where the person typed a bullet still reads as Draft.
+        let lone_bullet_draft = boxed("> \u{25cf} my bullet draft");
+        assert_eq!(prompt_box(&lone_bullet_draft, AGY), PromptBox::Draft);
+
+        // Far-away scrollback prose is never mistaken for the live prompt box.
+        let far_scrollback_then_drawer = format!(
+            "{RULE}\n> \n{RULE}\nline1\nline2\nline3\nline4\n{RULE}\n> \u{25cf} [12:58:39] Worker\n{RULE}\n"
+        );
+        assert_eq!(
+            prompt_box(&far_scrollback_then_drawer, AGY),
+            PromptBox::Draft
+        );
+    }
+
+    #[test]
+    fn agy_working_between_turns_uses_prompt_box_and_delivers_when_empty() {
+        let state = std::env::temp_dir().join(format!(
+            "namedrop-delivery-between-turns-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).expect("create temp state dir");
+
+        let socket = "rex:/tmp/between-turns-test.sock";
+        let empty_with_drawer = format!(
+            "{RULE}\n> \u{1b}[2mAsk Antigravity anything...\u{1b}[0m\n{RULE}\n> \u{25cf} [12:58:39] Worker\n{RULE}\n"
+        );
+        let draft_with_drawer =
+            format!("{RULE}\n> unsent draft\n{RULE}\n> \u{25cf} [12:58:39] Worker\n{RULE}\n");
+
+        let make_pane = |pane_id: &str, status: AgentState| DiscoveredPane {
+            pane_id: pane_id.to_owned(),
+            terminal_id: "terminal-1".to_owned(),
+            tab_id: "tab-1".to_owned(),
+            workspace_id: "workspace-1".to_owned(),
+            cwd: None,
+            pane_label: None,
+            agent: Some(crate::mux::AgentIdentity {
+                kind: crate::mux::AgentKind::Known(AGY),
+                label: Some("agy".to_owned()),
+                session: crate::mux::SessionClaim::Reported(crate::AgentSessionId::new(
+                    "sess-between",
+                )),
+            }),
+            agent_status: Some(status),
+            idle_state_label: None,
+            same_process_rollover: None,
+        };
+
+        let mux = crate::mux::fake::FakeMux::world()
+            .endpoint(socket)
+            .space("workspace-1")
+            .pane("pane-empty")
+            .screen(&empty_with_drawer)
+            .pane("pane-draft")
+            .screen(&draft_with_drawer)
+            .pane("pane-unseen")
+            .screen("plain output without box\n")
+            .build();
+        let runtime = LifecycleRuntime {
+            state_directory: &state,
+            home_directory: None,
+            agent_config: crate::AgentConfigDirectories::default(),
+            cwd: &state,
+            workspace_id: Some("workspace-1"),
+            current_pane_id: None,
+            session_socket_id: socket,
+            mux: &mux,
+            clock: &crate::SystemClock,
+            ids: &crate::ProcessIds::default(),
+        };
+
+        // Before any Stop edge, Working waits on status.
+        assert_eq!(
+            agent_wait(&runtime, &make_pane("pane-empty", AgentState::Working)),
+            Some(AgentWait::Status(Some(AgentState::Working)))
+        );
+
+        // Prompted turn still waits on status.
+        crate::turn_phase::record(
+            &state,
+            socket,
+            "sess-between",
+            crate::turn_phase::TurnEdge::Prompt,
+            100,
+        );
+        assert_eq!(
+            agent_wait(&runtime, &make_pane("pane-empty", AgentState::Working)),
+            Some(AgentWait::Status(Some(AgentState::Working)))
+        );
+
+        // Once Stop recorded between turns, empty box delivers despite Working + task drawer.
+        crate::turn_phase::record(
+            &state,
+            socket,
+            "sess-between",
+            crate::turn_phase::TurnEdge::Stop,
+            200,
+        );
+        assert_eq!(
+            agent_wait(&runtime, &make_pane("pane-empty", AgentState::Working)),
+            None
+        );
+        // User draft still holds safely.
+        assert_eq!(
+            agent_wait(&runtime, &make_pane("pane-draft", AgentState::Working)),
+            Some(AgentWait::Draft(AGY))
+        );
+        // Unseen box fails closed with PromptBoxUnseen.
+        assert_eq!(
+            agent_wait(&runtime, &make_pane("pane-unseen", AgentState::Working)),
+            Some(AgentWait::PromptBoxUnseen)
+        );
+        // Blocked status (permission prompt) never bypasses via between-turns.
+        assert_eq!(
+            agent_wait(&runtime, &make_pane("pane-empty", AgentState::Blocked)),
+            Some(AgentWait::Status(Some(AgentState::Blocked)))
+        );
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
 }
 
 mod observation_tests {
