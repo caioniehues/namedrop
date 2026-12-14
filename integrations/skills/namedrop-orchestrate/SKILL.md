@@ -13,6 +13,7 @@ Coordinate a multi-pane task across named `pi`, `agy`, and `@terminal` panes in 
 Call `namedrop_roster` (pass `all_sessions: true` only when the user asks to span Rex sessions). Account for every candidate pane's runtime (`pi`, `agy`, or `terminal`), persona, live availability, and `context_tokens`.
 
 - Match each slice to an available pane whose persona fits the work; among equally fitting peers, route unrelated work to the lowest `context_tokens` and follow-ups to the peer already holding that task context.
+- Before you dispatch a review or delegated task to an `agy` pane, verify `namedrop_roster` reports a registered Agent Session. If it shows `no registered Agent Session`, warm the pane first so the delivery does not transition to `held`.
 - When a needed pane is missing or unnamed, stop and ask the user to name it (`Ctrl+Alt+N i`) or spawn it (`Ctrl+Alt+N a`) so every recipient comes directly from the live roster.
 
 **Done when:** every planned slice maps to a verified live handle from `namedrop_roster`, or the turn has stopped to ask the user for the missing pane(s).

@@ -23,7 +23,7 @@ When assisting on Doctor output:
 | `ND-INTEGRATION-002` | `notice` | `~/.config/namedrop/state-directory` differs from the state dir baked into hooks/MCP config. | Activate Namedrop or rerun `sh scripts/install.sh` to rewrite them together. |
 | `ND-INTEGRATION-003` | `blocked` | Installed hook wrapper lacks `NAMEDROP_HOOK_RUNTIME`. | Activate Namedrop or rerun `sh scripts/install.sh`, then restart the agent. |
 | `ND-SESSION-001` | `blocked` | `@alias` disconnected (agent restarted or unregistered). | Reconnect with `namedrop name @alias` in its pane. |
-| `ND-SESSION-002` | `blocked` | No session identity recorded yet for a `pi`/`agy` pane. | Submit one prompt in that pane; if still missing, reactivate and restart the agent. |
+| `ND-SESSION-002` | `blocked` | No session identity recorded yet in `<state>/rex/sessions/` for a `pi`/`agy` pane. | For `pi`, verify `ipc.sock` + live bridge (re-sends `hello` on reconnect). For `agy`, submit one prompt; if still missing, verify flat `hooks.json` via `namedrop install --yes` and restart `agy`. |
 | `ND-SESSION-004` | `blocked` | Refused to bind agent session in a Rex block (see refusal causes below). | Launch `pi` or `agy` directly as the block's foreground program, then submit one prompt. |
 | `ND-ADDRESS-001` | `notice` | `@alias` collaboration is disabled. | Enable via `Ctrl+Alt+N m` or `namedrop address enable --input-json '{"address_id":"<id>"}'`. |
 | `ND-ADDRESS-002` | `blocked` | Mention name's pane binding is ambiguous. | Human decision: rebind the mention name (`address.bind`). |
@@ -85,7 +85,8 @@ Additional thread controls: `namedrop thread pause`, `namedrop thread resume`, a
 1. **`pi` shows `disconnected` in `/namedrop status`:**
    - Run `/namedrop doctor` inside `pi` to verify `REX_BLOCK`, `<state>/ipc.sock` presence, and IPC round-trip latency.
    - Verify the socket exists at `<state>/ipc.sock` (default `~/.local/state/namedrop/ipc.sock`, mode `0600`).
-   - `namedrop rex bridge` starts automatically when Rex loads `namedrop.lua` (`namedrop rex ensure --from-server`) and exits after 2 minutes if the Rex server disappears or `<state>/rex-bridge/<sha256>.lock` is removed. Reload Rex with `rex config check && rex config reload` to restart it.
+   - `namedrop rex bridge` starts automatically when Rex loads `namedrop.lua` (`namedrop rex ensure --from-server`) or from inside a Rex pane (`namedrop rex ensure`), and exits after 2 minutes if the Rex server disappears or `<state>/rex-bridge/<sha256>.lock` is removed.
+   - On Linux, verify the running bridge is not pinned to a `(deleted)` executable (`readlink -f /proc/<pid>/exe`) with undrained `pending-*` files under `<state>/agent-status-reconciliation/`. Running `namedrop install --yes` (or `sh scripts/install.sh`) restarts a stale bridge automatically.
 2. **Linux systemd socket activation (`ND-INSPECT-001`):**
    - Namedrop verifies the Rex Unix socket's `SO_PEERCRED` PID matches `server.status`'s PID so forwarded sockets are rejected.
    - On Linux with systemd socket activation, Namedrop accepts `rex server run` when `SO_PEERCRED` belongs to `systemd` (`/proc/<peer>/comm == "systemd"`), `rex`'s PPID equals `<peer>`, and both share the same local UID.
@@ -95,7 +96,7 @@ Additional thread controls: `namedrop thread pause`, `namedrop thread resume`, a
 
 - **Draft-hold (`ND-DELIVERY-005`, `held_by: "draft"`):** Before waking an idle `agy` pane via `com.superlogical.terminal.input`, Namedrop checks the screen and holds the wake if an unsent human draft is in the prompt box. Send or clear the draft; queued mail delivers automatically within ~10 seconds.
 - **Fresh-session hook verification:** `namedrop doctor` reports `hook_verification: "unverified"` because hooks load only when a session starts. After installing or upgrading, open a fresh `pi` or `agy` session and verify one live `@alias` send and reply.
-- **`agy` hook silent drops:** `agy` discards hook output on any non-camelCase key or extra stdout. Confirm `~/.gemini/config/plugins/namedrop/hooks.json` points at the installed `namedrop` binary and state dir (`namedrop doctor`), and test `namedrop hook agy session-start` emits clean JSON.
+- **`agy` hook silent drops:** `agy` requires flat handler arrays under a named hook spec (e.g. `{"namedrop": {"SessionStart": [{"type":"command",...}], "PreInvocation": [...], "Stop": [...]}}`) and discards hook output on any non-camelCase key or extra stdout. Confirm `~/.gemini/config/plugins/namedrop/hooks.json` matches this flat schema and points at the installed binary/state dir (`namedrop install --yes`), then test `namedrop hook agy session-start` emits clean JSON.
 
 ## Rex Rune `Ctrl+Alt+N` Verification
 

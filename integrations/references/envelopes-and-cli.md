@@ -40,15 +40,15 @@ Installed at `~/.pi/agent/extensions/namedrop/` (`PI_CODING_AGENT_DIR` / `PI_AGE
 | `pi` event | IPC message | Behavior |
 | :--- | :--- | :--- |
 | `session_start` | `hello` | Sends `{ runtime: "pi", session_id, rex_block, rex_session?, cwd, model?, state: "idle", context_tokens? }`. Auto-activates Rex session; updates footer badge `@alias` / `@alias (N)`. |
-| `before_agent_start` | `before_turn` | Appends once-per-session `policy` and diff-only `roster_delta` to `systemPrompt`. |
+| `before_agent_start` | `before_turn` | Pins static `policy` once in `event.systemPromptOptions.sections.namedrop_policy` and emits diff-only `roster_delta` as an append-only `customType: "namedrop-roster"` tail custom message (`display: false`). Never returns `{ systemPrompt }`. |
 | `agent_start` / `turn_end` / `agent_end` | `state_update` | Reports live `state` (`"working"` \| `"idle"`), `model`, and `context_tokens` from `ctx.getContextUsage()?.tokens`. |
-| `input` (interactive) | `prompt_intercept` | Fast-path tests column-0 `@mention` / `#session @mention`; routes directly and returns `{ action: "handled" }` without an LLM turn. |
-| Bridge push (`push_delivery`) | `delivery_ack` | Calls `pi.sendMessage({ customType: "namedrop", content: envelope, display: true, details }, { triggerTurn: true, deliverAs })` where `deliverAs` is `"steer"` (`urgent || mode === "steer"`) or `"followUp"`, then replies `delivery_ack` within the 2s ack window. Zero PTY pasting. |
+| `input` (interactive) | `prompt_intercept` | Fast-path tests column-0 `@mention` / `#session @mention`; routes directly and returns `{ action: "handled" }` without an LLM turn. Confirmed misses and provable pre-send transport failures return `undefined`; ambiguous post-submission outcomes fail closed (`{ action: "handled" }` with an actionable warning) so neither another handler nor the model re-routes the prompt. |
+| Bridge push (`push_delivery`) | `delivery_ack` | Renders sender alias, attempt/thread metadata, trusted envelope, and escaped `<untrusted_body>` text directly into `pi.sendMessage({ customType: "namedrop", content, display: true, details }, { triggerTurn: true, deliverAs })`, where `deliverAs` is `"steer"` (`urgent || mode === "steer"`) or `"followUp"`. Replies `delivery_ack` within the 2s ack window. Zero PTY pasting. |
 | Bridge push (`alias_changed`) | *(none)* | Updates footer badge via `ctx.ui.setStatus("namedrop", ...)`. |
-| `agent_before_settle` | `auto_settle` | Unless `namedrop_reply` already marked `explicitSettled` or `outcome === "aborted"`, settles an armed claim or single unambiguous outstanding attempt from final assistant text. |
+| `agent_before_settle` | `auto_settle` | Skips settlement when `event.outcome !== "completed"` or when `namedrop_reply` already settled the attempt. Otherwise sends `auto_settle` with the bound `attempt_id` and final assistant text. |
 | `session_shutdown` | *(close)* | Clears footer badge and disposes socket. |
 
-If `<state>/ipc.sock` is absent or refuses connection, `NamedropIpcClient` spawns `namedrop rex ensure --from-server` detached (with cooldown) and retries with exponential backoff (150 ms → 5 s).
+If `<state>/ipc.sock` is absent or refuses connection, `NamedropIpcClient` spawns `namedrop rex ensure` detached (with cooldown) and retries with exponential backoff (150 ms → 5 s).
 
 ## `agy` Plugin Lifecycle (Strict CamelCase Hooks + MCP)
 
@@ -62,6 +62,8 @@ Installed at `~/.gemini/config/plugins/namedrop/` (`AGY_CONFIG_DIR` / `GEMINI_CO
 | `Stop` | `NAMEDROP_REX_TIMEOUT_MS=250 namedrop hook agy stop` (2s) | `{}` or `{"decision":"continue","reason":"<trusted envelope>"}` | Exits `{}` unless `fullyIdle == true`. Scans the `agy` transcript backwards (up to 8 MiB, `O_NOFOLLOW`, stopping at `USER_INPUT`) for the latest `PLANNER_RESPONSE` to auto-settle any armed delivery not already settled by `namedrop_reply`; then leases/acknowledges ready queued mail natively (zero PTY). |
 
 - **Strict protojson rule:** `agy` drops the entire hook output if any unrecognized key or stray stdout appears. Only verified camelCase fields (plus `metadata.user_markdown`) are emitted.
+- **Same-process `/new` / `/clear` rollover:** Starting a fresh root conversation inside the same live `agy` process preserves `previous_session` on the Rex block binding so an in-flight pointer wake rebinds onto the rolled-over root conversation on `PreInvocation`, while genuine process restarts or mismatched nonces still fail closed to `held`.
+- **Subagent hook isolation:** Spawned `agy` subagents (including nested grandchildren) are detected via hook metadata, `<appDataDir>/brain/<parent>/.system_generated/subagents/`, parent-agent message markers, and read-only `conversation_summaries.db` lookup; their hooks exit `{}` immediately without modifying the foreground pane binding, injecting parent policies/owed deliveries, or touching the parent's turns or mailboxes.
 - **Idle wake outside an active turn:** Mailbox dispatch checks the pane screen for unsent user drafts and submits an atomic pointer wake via Rex rev 20–41 `com.superlogical.terminal.input` (falling back to guarded `block.event` on rev 12–19).
 
 ## Bound CLI Invocation and Flags
@@ -80,6 +82,7 @@ When running a bound CLI operation from `control.tool` or a hook line:
 - **Long or formatted JSON (`--input-json-file`):** For multi-line replies or context snapshots, write and verify a JSON file in a separate tool call, then pass `--input-json-file <absolute-path>` instead of `--input-json` (the two flags conflict). Keep every bound ID intact and replace only authored placeholders (`<reply body>`, snapshot text, `<new-assignment-key>`).
 - **Output format flags:** `--json` prints the full `collab/v1` JSON response; `--human` forces readable text even when piped.
 - **Discovery outside deliveries:** Run `namedrop describe` or `namedrop describe <operation-token>` (dot-separated, e.g. `handoff.results`).
+- **CLI parity shortcuts:** `namedrop roster` aliases `namedrop address list`. Pass `--urgent` on `namedrop send` (or `"urgent": true` in `--input-json`) to queue an immediate mid-turn interrupt for active recipients.
 - **State directory resolution order:** `--plugin-state` → `$NAMEDROP_STATE_DIR` → `~/.config/namedrop/state-directory` → `$XDG_STATE_HOME/namedrop` → `~/.local/state/namedrop`.
 - **Registration & schema:** `register` requires the complete 20-operation capability profile (legacy 17/16/14 remain accepted; 14 supports ordinary messaging). Writable commands upgrade SQLite state live to schema 8.
 

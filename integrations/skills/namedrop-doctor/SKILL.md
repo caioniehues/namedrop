@@ -22,10 +22,12 @@ Verify the Rex host layer and bridge transport:
 
 - Run `rex config check` to confirm `init.lua` and `namedrop.lua` parse cleanly.
 - Resolve `<state>` (`$NAMEDROP_STATE_DIR`, `~/.config/namedrop/state-directory`, `$XDG_STATE_HOME/namedrop`, or `~/.local/state/namedrop`) and verify `<state>/ipc.sock` exists with mode `0600` (hosted by `namedrop rex bridge`).
+- On Linux, check that the running `namedrop rex bridge` is not executing a `(deleted)` binary (`readlink -f /proc/<pid>/exe`) and that `<state>/agent-status-reconciliation/*/` has no backlog of undrained `pending-*` markers.
+- When `ND-SESSION-002` appears for a running `pi` or `agy` pane, inspect `<state>/rex/sessions/` and `<state>/rex/refusals/` to verify whether the pane wrote a session binding or recorded a bind refusal.
 - Run read-only `namedrop rex sessions` to confirm live `pi` and `agy` panes report their runtime, session ID, and status.
 - On Linux, note that systemd socket-activated Rex servers (`SO_PEERCRED` peer `systemd`, direct parent of `rex server run`, same local UID) are supported by Namedrop's local-server proof; forwarded Unix sockets (SSH/`socat`) are rejected by design.
 
-**Done when:** `rex config check` status, `<state>/ipc.sock` existence/permissions (`0600`), and live pane discovery from `namedrop rex sessions` are each verified and recorded.
+**Done when:** `rex config check` status, `<state>/ipc.sock` existence/permissions (`0600`), bridge binary/queue health, session binding/refusal state, and live pane discovery from `namedrop rex sessions` are each verified and recorded.
 
 ## 3. Inspect inbox & held work
 
@@ -40,7 +42,7 @@ Cross-reference each surfaced `attempt_id`, `delivery_id`, `thread_id`, and `coo
 Present the complete findings with exact repair commands matched to each issue:
 
 - **Rex module stale or unconfirmed (`ND-REX-001`):** `rex config reload`, or reinstall if `init.lua` lacks `pcall(require, "namedrop");`.
-- **Integration drift or missing hooks (`ND-INTEGRATION-001`–`003`, `ND-INSTALL-003`):** `namedrop install --input-json '{"confirmed":true}'` (or `sh scripts/install.sh` from the Namedrop repo).
+- **Integration drift or missing hooks (`ND-INTEGRATION-001`–`003`, `ND-INSTALL-003`):** `namedrop install --yes` (or `--input-json '{"confirmed":true}'`, or `sh scripts/install.sh` from the Namedrop repo).
 - **Session inactive or paused (`ND-SETUP-001`, `ND-SPACE-001`):** `namedrop activate --input-json '{"confirmed":true}'` or `namedrop space resume`.
 - **Automatic Reply Limit (`ND-THREAD-001`):** `namedrop thread continue --input-json '{"thread_id":"<id>"}'`, or have the user send a message in the thread.
 - **Held or expired delivery (`ND-DELIVERY-001`):** inspect the target pane first, then `namedrop delivery cancel-held --input-json '{"attempt_id":"<id>","confirmed":true}'` (or `{"delivery_id":"<id>","confirmed":true}`). Cancelling a hold clears the hold only; it leaves the target agent untouched with zero retry or retraction.
