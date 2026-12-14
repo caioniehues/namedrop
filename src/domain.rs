@@ -768,6 +768,9 @@ pub(crate) struct InflightDeliveryAttempt {
     pub agent_session_id: AgentSessionId,
     pub created_at_ms: u64,
     pub lease_expires_at_ms: Option<u64>,
+    /// True while this attempt carries a pointer nonce that no prompt hook has
+    /// attested yet.
+    pub unpresented_pointer: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -1,7 +1,8 @@
 //! Which multiplexer timeouts a daemon keeps. A caller's
-//! `NAMEDROP_REX_TIMEOUT_MS` is one a person set, so the daemons it starts
-//! keep it. The Stop hook's wrapper sets 250 ms for the hook's own deadline,
-//! so the Stop worker and the reminder clock the hook starts drop it.
+//! `NAMEDROP_REX_TIMEOUT_MS` is one a person set, so a reminder clock started
+//! by a normal caller keeps it. The Stop hook's wrapper sets 250 ms for the
+//! hook's own deadline, and detached background workers (`mailbox-wake`,
+//! `agent-status-worker`, `rex bridge`) outlive any caller, so they scrub it.
 #![cfg(target_os = "linux")]
 
 #[path = "support/binary.rs"]
@@ -175,6 +176,31 @@ fn proc_env_var(pid: i32, name: &str) -> Option<String> {
     })
 }
 
+fn proc_cmdline_contains(pid: i32, needle: &[u8]) -> bool {
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline.split(|b| *b == 0).any(|arg| arg == needle)
+}
+
+fn hold_bridge_lock(fixture: &Fixture) -> fs::File {
+    let bridge_dir = fixture.state().join("rex-bridge");
+    fs::create_dir_all(&bridge_dir).unwrap();
+    let bridge_lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(bridge_dir.join(format!(
+            "{}.lock",
+            namedrop::lower_hex(&Sha256::digest(fixture.endpoint().as_bytes()))
+        )))
+        .unwrap();
+    bridge_lock.try_lock().unwrap();
+    bridge_lock
+}
+
 fn peer_pid(stream: &UnixStream) -> Option<i32> {
     let mut cred = libc::ucred {
         pid: 0,
@@ -272,6 +298,229 @@ fn the_stop_hook_s_clock_and_its_worker_drop_the_wrapper_s_timeouts() {
         "Stop hook's detached stop-worker must drop NAMEDROP_REX_TIMEOUT_MS"
     );
 
+    done.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&socket);
+    let _ = server.join();
+    drop(bridge_lock);
+}
+
+#[test]
+fn mailbox_wake_command_scrubs_rex_timeout() {
+    let location = namedrop::mux::home::Location {
+        endpoint: Some(namedrop::mux::Endpoint::parse("rex:/tmp/r.sock")),
+        space: Some(namedrop::SpaceId::new("session:1")),
+        pane: Some(namedrop::mux::PaneId::new("block:1")),
+        names: namedrop::locator::Name::Neutral,
+    };
+    let command = namedrop::daemon::mailbox_wake_command(Path::new("/state"), Some(&location))
+        .expect("build mailbox-wake command");
+    let env = namedrop::daemon::command_env(&command);
+    assert_eq!(
+        env.get("NAMEDROP_REX_TIMEOUT_MS"),
+        Some(&None),
+        "mailbox-wake must scrub inherited NAMEDROP_REX_TIMEOUT_MS=250"
+    );
+    assert_eq!(
+        env.get("NAMEDROP_ENDPOINT"),
+        Some(&Some("rex:/tmp/r.sock".to_owned()))
+    );
+    assert_eq!(
+        env.get("NAMEDROP_SPACE_ID"),
+        Some(&Some("session:1".to_owned()))
+    );
+    assert_eq!(env.get("NAMEDROP_PANE_ID"), Some(&None));
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        vec!["hook", "mailbox-wake", "--state-directory", "/state"]
+    );
+}
+
+#[test]
+fn rex_bridge_command_scrubs_rex_timeout() {
+    let endpoint = namedrop::mux::Endpoint::parse("rex:/tmp/r.sock");
+    let command = namedrop::rex_bridge::bridge_command(Path::new("/state"), &endpoint)
+        .expect("build rex bridge command");
+    let env = namedrop::daemon::command_env(&command);
+    assert_eq!(
+        env.get("NAMEDROP_REX_TIMEOUT_MS"),
+        Some(&None),
+        "rex bridge must scrub inherited NAMEDROP_REX_TIMEOUT_MS=250"
+    );
+    assert_eq!(
+        env.get("NAMEDROP_ENDPOINT"),
+        Some(&Some("rex:/tmp/r.sock".to_owned()))
+    );
+    assert_eq!(
+        env.get("NAMEDROP_STATE_DIR"),
+        Some(&Some("/state".to_owned()))
+    );
+    assert_eq!(env.get("NAMEDROP_PANE_ID"), Some(&None));
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args, vec!["rex", "bridge", "--endpoint", "rex:/tmp/r.sock"]);
+}
+
+#[test]
+fn agent_status_worker_spawned_by_mailbox_wake_scrubs_rex_timeout() {
+    let fixture = Fixture::new("agent-status-worker-spawn");
+    let bridge_lock = hold_bridge_lock(&fixture);
+    let socket = fixture.socket();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker_timeout: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::clone(&worker_timeout);
+    let stop = Arc::clone(&done);
+    let server = thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(pid) = peer_pid(&stream)
+                && proc_cmdline_contains(pid, b"agent-status-worker")
+            {
+                let value = proc_env_var(pid, "NAMEDROP_REX_TIMEOUT_MS");
+                *recorded.lock().unwrap() = Some(value);
+                break;
+            }
+        }
+    });
+
+    // Launch `namedrop hook mailbox-wake` with `NAMEDROP_REX_TIMEOUT_MS=250` in its
+    // live OS environment so it spawns a real `agent-status-worker` child process.
+    let mut wake_child = binary::namedrop()
+        .args(["hook", "mailbox-wake", "--state-directory"])
+        .arg(fixture.state())
+        .env("HOME", fixture.0.join("home"))
+        .env("TMPDIR", &fixture.0)
+        .env("NAMEDROP_ENDPOINT", fixture.endpoint())
+        .env("NAMEDROP_SPACE_ID", "w1")
+        .env("NAMEDROP_REX_TIMEOUT_MS", "250")
+        .env_remove("NAMEDROP_STATE_DIR")
+        .env_remove("NAMEDROP_PANE_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let observed_worker = loop {
+        if let Some(value) = worker_timeout.lock().unwrap().clone() {
+            break value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent-status-worker spawned by mailbox-wake never connected to Rex"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        observed_worker, None,
+        "agent-status-worker spawned from NAMEDROP_REX_TIMEOUT_MS=250 must scrub the timeout"
+    );
+
+    let _ = wake_child.kill();
+    let _ = wake_child.wait();
+    done.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&socket);
+    let _ = server.join();
+    drop(bridge_lock);
+}
+
+#[test]
+fn mailbox_wake_subprocess_scrubs_rex_timeout() {
+    let fixture = Fixture::new("mailbox-wake-spawn");
+    let bridge_lock = hold_bridge_lock(&fixture);
+    let socket = fixture.socket();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker_timeout: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::clone(&worker_timeout);
+    let stop = Arc::clone(&done);
+    let server = thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(pid) = peer_pid(&stream)
+                && proc_cmdline_contains(pid, b"agent-status-worker")
+            {
+                let value = proc_env_var(pid, "NAMEDROP_REX_TIMEOUT_MS");
+                *recorded.lock().unwrap() = Some(value);
+                break;
+            }
+        }
+    });
+
+    // Apply `mailbox_wake_command`'s exact args and env mutations onto the real
+    // `namedrop` binary after seeding `NAMEDROP_REX_TIMEOUT_MS=250`, proving both
+    // `mailbox-wake` (via its Starter::Caller reminder-clock) and its spawned
+    // `agent-status-worker` run with `NAMEDROP_REX_TIMEOUT_MS` scrubbed.
+    let location = namedrop::mux::home::Location {
+        endpoint: Some(namedrop::mux::Endpoint::parse(&fixture.endpoint())),
+        space: Some(namedrop::SpaceId::new("w1")),
+        pane: Some(namedrop::mux::PaneId::new("block:1")),
+        names: namedrop::locator::Name::Neutral,
+    };
+    let template = namedrop::daemon::mailbox_wake_command(&fixture.state(), Some(&location))
+        .expect("build mailbox-wake command");
+    let mut wake_cmd = binary::namedrop();
+    wake_cmd
+        .env("HOME", fixture.0.join("home"))
+        .env("TMPDIR", &fixture.0)
+        .env("NAMEDROP_REX_TIMEOUT_MS", "250")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(template.get_args());
+    for (key, value) in template.get_envs() {
+        match value {
+            Some(val) => {
+                wake_cmd.env(key, val);
+            }
+            None => {
+                wake_cmd.env_remove(key);
+            }
+        }
+    }
+    let mut wake_child = wake_cmd.spawn().unwrap();
+
+    assert_eq!(
+        fixture.wait_for_clock_timeout(),
+        None,
+        "mailbox-wake started via mailbox_wake_command must scrub NAMEDROP_REX_TIMEOUT_MS=250"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let observed_worker = loop {
+        if let Some(value) = worker_timeout.lock().unwrap().clone() {
+            break value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent-status-worker never connected to Rex"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        observed_worker, None,
+        "agent-status-worker started by mailbox-wake must scrub NAMEDROP_REX_TIMEOUT_MS"
+    );
+
+    let _ = wake_child.kill();
+    let _ = wake_child.wait();
     done.store(true, Ordering::SeqCst);
     let _ = UnixStream::connect(&socket);
     let _ = server.join();

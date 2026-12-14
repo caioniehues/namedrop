@@ -8,7 +8,7 @@ mod popup_input;
 mod stop_hook;
 use namedrop::{
     Clock, CommandResult, LifecycleRuntime, ProcessIds, SystemClock, agent_result_view,
-    cli::{AgyHookEvent, Cli, ResultFormat, RuntimeOptions},
+    cli::{AgyHookEvent, Cli, InstallOptions, ResultFormat, RuntimeOptions},
     daemon::Starter,
     diagnose_collaboration, execute_context_operation, execute_control_operation,
     execute_group_operation, execute_handoff_operation, execute_integration_operation,
@@ -162,6 +162,22 @@ fn main() -> ExitCode {
             namedrop::rex_bridge::ensure(&state, &endpoint).map(|_| serde_json::Value::Null)
         }));
     }
+    if cli.is_rex_ensure() {
+        let result = (|| -> Result<serde_json::Value, String> {
+            let state = selected_state.ok_or_else(state_required)?;
+            let Home::Rex(place) = home::resolve(&cli.runtime.flags(), inherited)?;
+            let socket = place
+                .endpoint
+                .unix_socket()
+                .ok_or("Namedrop needs a Rex Unix socket")?;
+            let endpoint = namedrop::rex_ui::local_endpoint(socket).ok_or_else(|| {
+                format!("could not prove local Rex server at {}", socket.display())
+            })?;
+            namedrop::rex_bridge::ensure(&state, &endpoint)?;
+            Ok(serde_json::Value::Null)
+        })();
+        return rex_action_result(result);
+    }
     if let Some(name) = cli.rex_action()
         && let Err(error) = namedrop::rex_ui::action(name)
     {
@@ -199,37 +215,42 @@ fn main() -> ExitCode {
         }
         return run_agent_status_worker(inherited);
     }
-    if cli.install_options() == Some((false, true)) {
-        let result = (|| {
-            let state = selected_state.as_deref().ok_or_else(state_required)?;
-            let input = cli.input()?;
-            namedrop::rex_ui::confirm_remove(&input)?;
-            let directories = namedrop::InheritedDirectories::from_environment();
-            namedrop::rex_ui::remove(state, &directories, inherited)
-        })();
-        return finish(
-            "install.remove",
-            result,
-            cli.result_format(io::stdout().is_terminal()),
-        );
-    }
-    if let Some((print_config, false)) = cli.install_options() {
-        return finish(
-            "install",
-            selected_state
-                .as_deref()
-                .ok_or_else(state_required)
-                .and_then(|state| {
-                    namedrop::rex_ui::install(
-                        state,
-                        &namedrop::InheritedDirectories::from_environment(),
-                        inherited,
-                        print_config,
-                        cli.input()?,
-                    )
-                }),
-            cli.result_format(io::stdout().is_terminal()),
-        );
+    if let Some(options) = cli.install_options() {
+        if options.remove && !options.print_config {
+            let result = (|| {
+                let state = selected_state.as_deref().ok_or_else(state_required)?;
+                let directories = namedrop::InheritedDirectories::from_environment();
+                let input = confirm_install_input(&cli, options, state, &directories, inherited)?;
+                namedrop::rex_ui::confirm_remove(&input)?;
+                namedrop::rex_ui::remove(state, &directories, inherited)
+            })();
+            return finish(
+                "install.remove",
+                result,
+                cli.result_format(io::stdout().is_terminal()),
+            );
+        }
+        if !options.remove {
+            return finish(
+                "install",
+                selected_state
+                    .as_deref()
+                    .ok_or_else(state_required)
+                    .and_then(|state| {
+                        let directories = namedrop::InheritedDirectories::from_environment();
+                        let input =
+                            confirm_install_input(&cli, options, state, &directories, inherited)?;
+                        namedrop::rex_ui::install(
+                            state,
+                            &directories,
+                            inherited,
+                            options.print_config,
+                            input,
+                        )
+                    }),
+                cli.result_format(io::stdout().is_terminal()),
+            );
+        }
     }
     if let Some(state) = selected_state.as_deref() {
         let socket = cli
@@ -365,7 +386,7 @@ fn main() -> ExitCode {
                 64,
             );
         }
-        let report = match with_runtime_options(&cli.runtime, inherited, |runtime| {
+        let mut report = match with_runtime_options(&cli.runtime, inherited, |runtime| {
             Ok(diagnose_collaboration(runtime))
         }) {
             Ok(report) => report,
@@ -376,6 +397,9 @@ fn main() -> ExitCode {
                 );
             }
         };
+        if cli.doctor_ignore_unnamed() {
+            report = report.without_unnamed_panes();
+        }
         let exit_code = match report.status {
             namedrop::HealthStatus::Healthy => 0,
             namedrop::HealthStatus::NeedsAttention => 1,
@@ -760,6 +784,57 @@ fn finish_for(
     }
 }
 
+fn confirm_install_input(
+    cli: &Cli,
+    options: InstallOptions,
+    state: &Path,
+    directories: &namedrop::InheritedDirectories,
+    inherited: &dyn Inherited,
+) -> Result<serde_json::Value, String> {
+    let mut input = cli.input()?;
+    let Some(object) = input.as_object_mut() else {
+        return Err("invalid operation input: expected a JSON object".to_owned());
+    };
+    if options.yes {
+        object.insert("confirmed".to_owned(), serde_json::json!(true));
+        return Ok(input);
+    }
+    if object.get("confirmed") != Some(&serde_json::Value::Bool(true))
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && !cli.json
+    {
+        if options.remove {
+            eprintln!(
+                "Remove Namedrop's Rex module, inserted init.lua line, shared agent packages, shell command, and install record (preserving {})?",
+                state.display()
+            );
+        } else {
+            eprintln!("Install Namedrop (state_directory={}):", state.display());
+            if let Ok(preview) = namedrop::rex_ui::install_preview(directories, inherited)
+                && let Some(targets) = preview["targets"].as_array()
+            {
+                for target in targets {
+                    if let (Some(what), Some(path)) =
+                        (target["what"].as_str(), target["path"].as_str())
+                    {
+                        eprintln!("  - {what}: {path}");
+                    }
+                }
+            }
+        }
+        eprint!("Proceed? [y/N] ");
+        let _ = io::stderr().flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_ok()
+            && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        {
+            object.insert("confirmed".to_owned(), serde_json::json!(true));
+        }
+    }
+    Ok(input)
+}
+
 fn rex_action_result(result: Result<serde_json::Value, String>) -> ExitCode {
     match result {
         Ok(_) => ExitCode::SUCCESS,
@@ -1084,23 +1159,33 @@ fn run_agy_hook(
         println!("{{}}");
         return ExitCode::SUCCESS;
     }
-    namedrop::agy_hook::bind_session_from_env(state_directory, &input);
+    if namedrop::agy_hook::is_subagent_hook_input(state_directory, &input, inherited) {
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
     let home::HookHome { location, .. } = home::context_hook(state_directory, &input, inherited);
     if event == AgyHookEvent::Stop {
         let _ = namedrop::reminder::ensure_clock(state_directory, None, Starter::StopHook);
     }
-    let output = with_runtime_at(state_directory, inherited, |runtime| {
+    let (output, wake_mailboxes) = with_runtime_at(state_directory, inherited, |runtime| {
         Ok(match event {
-            AgyHookEvent::SessionStart => namedrop::agy_hook::run_session_start(&input, runtime),
-            AgyHookEvent::PreInvocation => namedrop::agy_hook::run_pre_invocation(&input, runtime),
-            AgyHookEvent::Stop => namedrop::agy_hook::run_stop(&input, runtime),
+            AgyHookEvent::SessionStart => (
+                namedrop::agy_hook::run_session_start(&input, runtime),
+                false,
+            ),
+            AgyHookEvent::PreInvocation => {
+                let output = namedrop::agy_hook::run_pre_invocation(&input, runtime);
+                let wake = namedrop::agy_hook::is_mention_terminated(&output);
+                (output, wake)
+            }
+            AgyHookEvent::Stop => {
+                let run = namedrop::agy_hook::run_stop_with_report(&input, runtime);
+                (run.output, run.settled_delivery)
+            }
         })
     })
-    .unwrap_or_else(|_| serde_json::json!({}));
-    if event == AgyHookEvent::PreInvocation
-        && namedrop::agy_hook::is_mention_terminated(&output)
-        && let Err(error) = start_mailbox_wake(state_directory, location.as_ref())
-    {
+    .unwrap_or_else(|_| (serde_json::json!({}), false));
+    if wake_mailboxes && let Err(error) = start_mailbox_wake(state_directory, location.as_ref()) {
         eprintln!("could not wake Namedrop delivery: {error}");
     }
     let _ = serde_json::to_writer(io::stdout().lock(), &output);
@@ -1108,23 +1193,9 @@ fn run_agy_hook(
     ExitCode::SUCCESS
 }
 
-/// The wake after a prompt sent a mention. It outlives the hook, so it gets
-/// the hook's endpoint and space through the daemon door rather than proving
-/// a block or pane of its own.
+/// The wake after a prompt sent a mention or a Stop hook settled a delivery.
 fn start_mailbox_wake(state: &Path, location: Option<&Location>) -> Result<(), String> {
-    let executable = PathBuf::from(namedrop::collaboration_executable()?);
-    use namedrop::daemon::Scope;
-    let endpoint = location.and_then(|location| location.endpoint.as_ref());
-    let space = location.and_then(|location| location.space.as_ref());
-    let scope = match (endpoint, space, location) {
-        (Some(endpoint), Some(space), _) => Scope::Space(endpoint, space),
-        (Some(endpoint), None, _) => Scope::Endpoint(endpoint),
-        (None, Some(space), Some(location)) => Scope::SpaceAlone(location.names, space),
-        (None, _, _) => Scope::None,
-    };
-    namedrop::daemon::command(&executable, scope, Starter::Caller)
-        .args(["hook", "mailbox-wake", "--state-directory"])
-        .arg(state)
+    namedrop::daemon::mailbox_wake_command(state, location)?
         .spawn()
         .map(drop)
         .map_err(|error| error.to_string())
@@ -2760,6 +2831,44 @@ mod worker_shutdown_tests {
         finished
             .recv_timeout(Duration::from_secs(1))
             .expect("a removed queue must stop the worker before its grace deadline");
+    }
+
+    #[test]
+    fn confirm_install_input_rejects_non_object_json_without_panicking() {
+        use clap::Parser as _;
+
+        let directories = namedrop::InheritedDirectories::default();
+        let inherited = Unclaimed;
+        for raw in ["[]", "123", "\"x\"", "true", "null"] {
+            let cli = Cli::try_parse_from(["namedrop", "install", "-y", "--input-json", raw])
+                .expect("cli parses non-object json");
+            let options = cli.install_options().expect("install options");
+            let error = confirm_install_input(
+                &cli,
+                options,
+                Path::new("/tmp/namedrop-test-state"),
+                &directories,
+                &inherited,
+            )
+            .expect_err("non-object install input must return Err");
+            assert!(
+                error.contains("expected a JSON object"),
+                "raw={raw}: {error}"
+            );
+        }
+
+        let valid_cli = Cli::try_parse_from(["namedrop", "install", "-y", "--input-json", "{}"])
+            .expect("cli parses object json");
+        let options = valid_cli.install_options().expect("install options");
+        let confirmed = confirm_install_input(
+            &valid_cli,
+            options,
+            Path::new("/tmp/namedrop-test-state"),
+            &directories,
+            &inherited,
+        )
+        .expect("object input with -y succeeds");
+        assert_eq!(confirmed["confirmed"], serde_json::json!(true));
     }
 }
 

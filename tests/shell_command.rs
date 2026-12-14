@@ -618,3 +618,23 @@ fn human_health_and_errors_preserve_failure_status_and_json_can_be_forced() {
     let invalid: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
     assert_eq!(invalid["status"], "rejected");
 }
+
+#[test]
+fn activation_succeeds_when_running_from_installed_binary_in_local_bin() {
+    let f = Fixture::new("installed-binary");
+    let local_bin = f.home().join(".local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let installed = local_bin.join("namedrop");
+    executable::copy_executable(Path::new(crate::binary::namedrop_path()), &installed);
+    let original_bytes = fs::read(&installed).unwrap();
+
+    let output = f.activate(&installed);
+    let stdout = success(output);
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["data"]["activated"], true, "{parsed}");
+    assert_eq!(
+        parsed["data"]["shell_command"]["installed_binary"], true,
+        "{parsed}"
+    );
+    assert_eq!(fs::read(&installed).unwrap(), original_bytes);
+}

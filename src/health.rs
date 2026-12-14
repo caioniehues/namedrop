@@ -57,6 +57,34 @@ pub struct HealthIssue {
     pub diagnostic: serde_json::Value,
 }
 
+/// Read-only snapshot of one Rex block's session binding file (`rex/sessions/<uuid>.json`).
+#[non_exhaustive]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BindingDiagnostic {
+    pub block: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub runtime: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session: Option<String>,
+    pub foreground: String,
+    pub bound_at_ms: u64,
+}
+
+/// Read-only summary of one held delivery in this workspace.
+#[non_exhaustive]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HeldDeliveryDiagnostic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    pub delivery_id: String,
+    pub address_id: String,
+    pub alias: String,
+    pub message_id: String,
+    pub thread_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HealthReport {
     pub status: HealthStatus,
@@ -68,6 +96,28 @@ pub struct HealthReport {
     pub pending_reminders: u64,
     pub issues: Vec<HealthIssue>,
     pub hook_verification: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<BindingDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_deliveries: Vec<HeldDeliveryDiagnostic>,
+}
+
+impl HealthReport {
+    /// Drop unnamed-pane notices (`ND-SETUP-002`) and promote `NeedsAttention`
+    /// back to `Healthy` when no non-info findings remain.
+    #[must_use]
+    pub fn without_unnamed_panes(mut self) -> Self {
+        self.issues.retain(|item| item.code != "ND-SETUP-002");
+        if self.status == HealthStatus::NeedsAttention
+            && self
+                .issues
+                .iter()
+                .all(|item| item.severity == HealthSeverity::Info)
+        {
+            self.status = HealthStatus::Healthy;
+        }
+        self
+    }
 }
 
 /// Inspect Namedrop without reconciling, retrying, cancelling, or changing state.
@@ -134,6 +184,8 @@ where
             pending_reminders: 0,
             hook_verification: "unverified".to_owned(),
             issues: vec![inactive],
+            bindings: Vec::new(),
+            held_deliveries: Vec::new(),
         };
     }
 
@@ -597,6 +649,50 @@ where
             "Restart the reminder clock.",
         ));
     }
+    let mut bindings: Vec<BindingDiagnostic> = setup
+        .panes
+        .iter()
+        .filter_map(|pane| {
+            let crate::mux::rex::BindingSnapshot {
+                block,
+                runtime,
+                session,
+                previous_session,
+                foreground,
+                bound_at_ms,
+            } = crate::mux::rex::read_binding(runtime.state_directory, &pane.pane_id)?;
+            let alias = setup
+                .addresses
+                .iter()
+                .find(|addr| {
+                    !addr.retired && addr.pane_id.as_deref() == Some(pane.pane_id.as_str())
+                })
+                .map(|addr| addr.alias.clone());
+            Some(BindingDiagnostic {
+                block,
+                alias,
+                runtime,
+                session,
+                previous_session,
+                foreground,
+                bound_at_ms,
+            })
+        })
+        .collect();
+    bindings.sort_by(|left, right| left.block.cmp(&right.block));
+
+    let held_summary: Vec<HeldDeliveryDiagnostic> = held_deliveries
+        .iter()
+        .map(|held| HeldDeliveryDiagnostic {
+            attempt_id: held.attempt_id.as_ref().map(|id| id.as_str().to_owned()),
+            delivery_id: held.delivery_id.as_str().to_owned(),
+            address_id: held.address_id.as_str().to_owned(),
+            alias: held.alias.clone(),
+            message_id: held.message_id.as_str().to_owned(),
+            thread_id: held.thread_id.as_str().to_owned(),
+        })
+        .collect();
+
     HealthReport {
         status: if issues
             .iter()
@@ -612,6 +708,8 @@ where
         pending_reminders,
         issues,
         hook_verification: "unverified".to_owned(),
+        bindings,
+        held_deliveries: held_summary,
     }
 }
 
@@ -970,6 +1068,8 @@ fn unavailable_report(error: &str) -> HealthReport {
             HealthRepairKind::AgentRepair,
             "Ask an agent to diagnose it?",
         )],
+        bindings: Vec::new(),
+        held_deliveries: Vec::new(),
     }
 }
 
@@ -1468,10 +1568,105 @@ mod tests {
                 HealthRepairKind::ProductAction,
                 "Name it?",
             )],
+            bindings: Vec::new(),
+            held_deliveries: Vec::new(),
         };
         let rendered = render_health_report_to_text(&report);
         assert!(rendered.contains(r"builder\n\u{1b}[2J is not ready."));
         assert!(!rendered.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn diagnose_collaboration_surfaces_live_bindings_in_json_read_only() {
+        let dir =
+            std::env::temp_dir().join(format!("namedrop-health-bindings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let block_uuid = "01a26e70-179b-714b-883f-ed8ac9315126";
+        let block = format!("block:{block_uuid}");
+        std::fs::create_dir_all(state.join("rex/sessions")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            state.join(format!("rex/sessions/{block_uuid}.json")),
+            serde_json::json!({
+                "block": block,
+                "endpoint": "rex:/tmp/health-bindings.sock",
+                "space": "space-1",
+                "foreground": "4242@100",
+                "agent": "4242@100",
+                "runtime": "agy",
+                "session": "conv-root-2",
+                "previous_session": "conv-root-1",
+                "bound_at_ms": 9_999,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mux = crate::mux::fake::FakeMux::world()
+            .endpoint("rex:/tmp/health-bindings.sock")
+            .space("space-1")
+            .checkout(&repo)
+            .pane(&block)
+            .agy()
+            .session("conv-root-2")
+            .idle()
+            .build();
+        let ns = crate::StateNamespace::for_space("rex:/tmp/health-bindings.sock", "space-1");
+        let attr = crate::MutationAttribution::new(crate::ActorKind::Human, "test", 1_000);
+        crate::StateStore::open(&state)
+            .unwrap()
+            .transaction(|tx| {
+                tx.activate_worktree(&ns, &attr)?;
+                tx.complete_reconciliation(&ns)?;
+                let id = crate::PaneAddressId::new("addr-agy");
+                tx.create_pane_address(
+                    &ns,
+                    &crate::PaneAddressDraft {
+                        id: id.clone(),
+                        role_id: crate::PaneRoleId::new("role-agy"),
+                        role_name: "lead".to_owned(),
+                        role_description: "Lead".to_owned(),
+                        alias: "lead".to_owned(),
+                    },
+                    &attr,
+                )?;
+                tx.bind_pane(
+                    &ns,
+                    &crate::PaneBindingId::new("bind-1"),
+                    &id,
+                    &block,
+                    &attr,
+                )
+            })
+            .unwrap();
+
+        let clock = crate::SystemClock;
+        let ids = crate::ProcessIds::default();
+        let runtime = LifecycleRuntime {
+            state_directory: &state,
+            home_directory: Some(&dir),
+            agent_config: crate::AgentConfigDirectories::default(),
+            cwd: &repo,
+            workspace_id: Some("space-1"),
+            current_pane_id: Some(&block),
+            session_socket_id: "rex:/tmp/health-bindings.sock",
+            mux: &mux,
+            clock: &clock,
+            ids: &ids,
+        };
+        let report = diagnose_collaboration(&runtime);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(report.bindings.len(), 1);
+        assert_eq!(value["bindings"][0]["block"], block);
+        assert_eq!(value["bindings"][0]["alias"], "lead");
+        assert_eq!(value["bindings"][0]["runtime"], "agy");
+        assert_eq!(value["bindings"][0]["session"], "conv-root-2");
+        assert_eq!(value["bindings"][0]["previous_session"], "conv-root-1");
+        assert_eq!(value["bindings"][0]["foreground"], "4242@100");
+        assert_eq!(value["bindings"][0]["bound_at_ms"], 9_999);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1565,5 +1760,65 @@ mod tests {
             crate::integration_package_attention_source(crate::AgentRuntime::Agy),
             "integration-package-agy"
         );
+    }
+
+    #[test]
+    fn without_unnamed_panes_promotes_only_when_no_other_issues_remain() {
+        let unnamed = issue(
+            "ND-SETUP-002",
+            HealthSeverity::Blocked,
+            "shell does not have a mention name.",
+            "Name it before another agent can mention it.",
+            HealthRepairKind::ProductAction,
+            "Choose a name.",
+        );
+        let info = issue(
+            "ND-REX-000",
+            HealthSeverity::Info,
+            "The Rex module is confirmed.",
+            "Loaded.",
+            HealthRepairKind::ProductAction,
+            "No action needed.",
+        );
+        let real = issue(
+            "ND-DELIVERY-001",
+            HealthSeverity::Blocked,
+            "Held delivery waiting.",
+            "Ask the human.",
+            HealthRepairKind::HumanDecision,
+            "Review.",
+        );
+
+        let only_unnamed = HealthReport {
+            status: HealthStatus::NeedsAttention,
+            available_agents: 1,
+            available_terminals: 0,
+            waiting_messages: 0,
+            pending_reminders: 0,
+            issues: vec![unnamed.clone(), info.clone()],
+            hook_verification: String::new(),
+            bindings: Vec::new(),
+            held_deliveries: Vec::new(),
+        }
+        .without_unnamed_panes();
+        assert_eq!(only_unnamed.status, HealthStatus::Healthy);
+        assert_eq!(only_unnamed.issues.len(), 1);
+        assert_eq!(only_unnamed.issues[0].code, "ND-REX-000");
+
+        let with_real = HealthReport {
+            status: HealthStatus::NeedsAttention,
+            available_agents: 1,
+            available_terminals: 0,
+            waiting_messages: 0,
+            pending_reminders: 0,
+            issues: vec![unnamed, real],
+            hook_verification: String::new(),
+            bindings: Vec::new(),
+            held_deliveries: Vec::new(),
+        }
+        .without_unnamed_panes();
+        assert_eq!(with_real.status, HealthStatus::NeedsAttention);
+        assert_eq!(with_real.issues.len(), 1);
+        assert_eq!(with_real.issues[0].code, "ND-DELIVERY-001");
     }
 }

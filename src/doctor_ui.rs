@@ -312,6 +312,8 @@ mod tests {
             pending_reminders: 0,
             issues: Vec::new(),
             hook_verification: "unverified".to_owned(),
+            bindings: Vec::new(),
+            held_deliveries: Vec::new(),
         }
     }
 

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     AgentRuntime, AgentSessionId,
     mux::{
-        AgentIdentity, AgentKind, AgentState, SessionClaim,
+        AgentIdentity, AgentKind, AgentState, SameProcessRollover, SessionClaim,
         processes::{LocalProcesses, LocalRead, is_shell},
     },
 };
@@ -64,6 +64,7 @@ pub(super) struct PaneAgent {
     pub agent: Option<AgentIdentity>,
     pub state: Option<AgentState>,
     pub reports_session: bool,
+    pub same_process_rollover: Option<SameProcessRollover>,
 }
 
 impl PaneAgent {
@@ -71,6 +72,7 @@ impl PaneAgent {
         agent: None,
         state: None,
         reports_session: true,
+        same_process_rollover: None,
     };
 
     fn known(kind: AgentRuntime, session: SessionClaim, state: &str) -> Self {
@@ -82,6 +84,7 @@ impl PaneAgent {
                 session,
             }),
             state: Some(AgentState::parse(state)),
+            same_process_rollover: None,
         }
     }
 }
@@ -142,7 +145,13 @@ pub(super) fn pane_agent(observed: Observed<'_>) -> PaneAgent {
     };
     if lives(binding, foreground.group, bound_agent.as_ref()) && binding.runtime == kind.as_str() {
         let session = SessionClaim::Reported(AgentSessionId::new(&binding.session));
-        PaneAgent::known(kind, session, &record.state)
+        let mut pane = PaneAgent::known(kind, session, &record.state);
+        pane.same_process_rollover =
+            previous_session_of(binding).map(|previous_session| SameProcessRollover {
+                runtime: kind,
+                previous_session,
+            });
+        pane
     } else {
         PaneAgent::FREE
     }
@@ -171,10 +180,26 @@ fn unreported_kind(binding: Option<&Binding>, locality: &Locality) -> PaneAgent 
                 }),
                 state: None,
                 reports_session: true,
+                same_process_rollover: previous_session_of(binding).and_then(|previous_session| {
+                    AgentRuntime::parse(&binding.runtime)
+                        .ok()
+                        .map(|runtime| SameProcessRollover {
+                            runtime,
+                            previous_session,
+                        })
+                }),
             }
         }
         _ => PaneAgent::FREE,
     }
+}
+
+fn previous_session_of(binding: &Binding) -> Option<AgentSessionId> {
+    binding
+        .previous_session
+        .as_deref()
+        .filter(|previous| !previous.is_empty() && *previous != binding.session)
+        .map(AgentSessionId::new)
 }
 
 /// The bound agent is the foreground itself, or it is alive with its bound

@@ -209,6 +209,8 @@ impl Wire for Script {
 pub(super) struct Local {
     pub reads: Mutex<HashMap<u32, LocalRead>>,
     pub groups: Mutex<HashMap<u32, Vec<u32>>>,
+    pub parents: Mutex<HashMap<u32, u32>>,
+    pub executables: Mutex<HashMap<u32, PathBuf>>,
     /// A remote block's pids name nothing here, so reading one fails the test.
     pub forbidden: bool,
 }
@@ -282,12 +284,12 @@ impl LocalProcesses for Local {
         self.groups.lock().unwrap().get(&group).cloned()
     }
 
-    fn parent(&self, _pid: u32) -> Option<u32> {
-        None
+    fn parent(&self, pid: u32) -> Option<u32> {
+        self.parents.lock().unwrap().get(&pid).copied()
     }
 
-    fn executable(&self, _pid: u32) -> Option<PathBuf> {
-        None
+    fn executable(&self, pid: u32) -> Option<PathBuf> {
+        self.executables.lock().unwrap().get(&pid).cloned()
     }
 }
 
@@ -406,6 +408,7 @@ pub(super) fn binding(foreground: &str, agent: &str, runtime: &str) -> Binding {
         runtime: runtime.into(),
         session: "session-1".into(),
         bound_at_ms: 0,
+        previous_session: None,
     }
 }
 
@@ -418,6 +421,7 @@ fn pi(session: SessionClaim, state: &str) -> PaneAgent {
             session,
         }),
         state: Some(AgentState::parse(state)),
+        same_process_rollover: None,
     }
 }
 
@@ -426,6 +430,7 @@ fn free() -> PaneAgent {
         agent: None,
         state: None,
         reports_session: true,
+        same_process_rollover: None,
     }
 }
 
@@ -621,6 +626,7 @@ fn a_bound_agent_with_no_record_yet_reports_its_session_and_no_kind() {
             }),
             state: None,
             reports_session: true,
+            same_process_rollover: None,
         }
     );
     assert_eq!(observe(&fixture, None, &local, Some(HOST)), free());
@@ -828,6 +834,7 @@ fn a_survey_maps_a_block_to_a_pane_and_a_session_to_a_space() {
             idle_label: None,
             viewport_rows: None,
             reports_session: true,
+            same_process_rollover: None,
         }]
     );
 }
@@ -1596,4 +1603,468 @@ fn a_session_list_that_leaves_out_a_session_closes_it_only_on_session_not_found(
             );
         }
     }
+}
+
+#[test]
+fn bind_ipc_session_writes_binding_for_valid_peer_and_rejects_spoofed_peer() {
+    let state = State::new();
+    let fixture = fixture("stale-before");
+    let local = Local::from_fixture(&fixture);
+    // 75361 (pi/node) -> 70944 (zsh) -> 70930 (login / block child)
+    {
+        let mut parents = local.parents.lock().unwrap();
+        parents.insert(75361, 70944);
+        parents.insert(70944, 70930);
+    }
+    local
+        .executables
+        .lock()
+        .unwrap()
+        .insert(75361, PathBuf::from("/usr/local/bin/node"));
+    let block = "block:01a26da4-4677-7280-b89e-96b505e58714";
+    let script_payload = fixture.clone();
+    let make_claimed = || {
+        let process: ProcessReply =
+            serde_json::from_value(script_payload["process"].clone()).unwrap();
+        let record = root_record(script_payload["program_status"].clone()).unwrap();
+        crate::mux::home::Claimed {
+            endpoint: Endpoint::parse(&format!("rex:{SOCKET}")),
+            session: "session:s".to_owned(),
+            server: PEER,
+            child: process.child.unwrap().pid,
+            caller: Caller {
+                foreground: process.foreground,
+                record,
+                ancestors: Vec::new(),
+            },
+        }
+    };
+
+    // Spoofed peer whose ancestors do not contain claimed.child (70930) is refused.
+    local.alive(99_999, 99_999_000, 99_999);
+    let err = bind_ipc_session_with(
+        &state.0,
+        block,
+        99_999,
+        &AgentSessionId::new("pi-sess-spoof"),
+        AgentRuntime::Pi,
+        make_claimed(),
+        &local,
+        100,
+    )
+    .unwrap_err();
+    assert!(err.contains("70930"), "{err}");
+    assert!(Bindings::new(&state.0).read(block).is_none());
+
+    // Real peer (75361) writes <state>/rex/sessions/<uuid>.json and survey reports it.
+    let space = bind_ipc_session_with(
+        &state.0,
+        block,
+        75361,
+        &AgentSessionId::new("pi-sess-1"),
+        AgentRuntime::Pi,
+        make_claimed(),
+        &local,
+        200,
+    )
+    .unwrap();
+    assert_eq!(space, "session:s");
+    let binding = Bindings::new(&state.0)
+        .read(block)
+        .expect("binding written");
+    assert_eq!(binding.session, "pi-sess-1");
+    assert_eq!(binding.runtime, "pi");
+
+    let process: ProcessReply = serde_json::from_value(script_payload["process"].clone()).unwrap();
+    let record = root_record(script_payload["program_status"].clone()).unwrap();
+    let locality = Locality::read(
+        &local,
+        Some(HOST),
+        Some(HOST),
+        process.foreground.as_ref(),
+        Some(&binding),
+    );
+    let observed = pane_agent(Observed {
+        record: record.as_ref(),
+        foreground: process.foreground.as_ref(),
+        binding: Some(&binding),
+        locality,
+    });
+    assert_eq!(
+        observed.agent.unwrap().session,
+        SessionClaim::Reported(AgentSessionId::new("pi-sess-1"))
+    );
+}
+
+#[test]
+fn place_bind_tracks_same_process_rollover_and_clears_on_process_restart() {
+    let state = State::new();
+    let mut fixture = fixture("stale-before");
+    fixture["program_status"]["records"][0]["app"] = json!("agy");
+    let local = Local::from_fixture(&fixture);
+    {
+        let mut parents = local.parents.lock().unwrap();
+        parents.insert(75361, 70944);
+        parents.insert(70944, 70930);
+    }
+    local
+        .executables
+        .lock()
+        .unwrap()
+        .insert(75361, PathBuf::from("/usr/local/bin/agy"));
+    let block = "block:01a26e40-f590-70a6-8e78-204bf64f1a79";
+    let process: ProcessReply = serde_json::from_value(fixture["process"].clone()).unwrap();
+    let record = root_record(fixture["program_status"].clone()).unwrap();
+    let place = crate::mux::home::Place {
+        endpoint: Endpoint::parse(&format!("rex:{SOCKET}")),
+        space: Some(SpaceId::new("session:s")),
+        pane: Some(PaneId::new(block)),
+        caller: Some(Box::new(Caller {
+            foreground: process.foreground.clone(),
+            record: record.clone(),
+            ancestors: vec![75361, 70944, 70930],
+        })),
+    };
+
+    // 1. Initial bind of conversation A has no previous_session.
+    place
+        .bind(
+            &state.0,
+            &AgentSessionId::new("conv-a"),
+            AgentRuntime::Agy,
+            &local,
+            1_000,
+        )
+        .unwrap();
+    let bindings = Bindings::new(&state.0);
+    let bound_a = bindings.read(block).unwrap();
+    assert_eq!(bound_a.session, "conv-a");
+    assert_eq!(bound_a.previous_session, None);
+
+    // 2. Same foreground + agent incarnation rolling over to conv-b records previous_session = Some("conv-a").
+    place
+        .bind(
+            &state.0,
+            &AgentSessionId::new("conv-b"),
+            AgentRuntime::Agy,
+            &local,
+            2_000,
+        )
+        .unwrap();
+    let bound_b = bindings.read(block).unwrap();
+    assert_eq!(bound_b.session, "conv-b");
+    assert_eq!(bound_b.previous_session.as_deref(), Some("conv-a"));
+    assert_eq!(bound_b.bound_at_ms, 2_000);
+
+    // 3. Re-binding conv-b in the same process (e.g. PreInvocation right after SessionStart) preserves previous_session and bound_at_ms.
+    place
+        .bind(
+            &state.0,
+            &AgentSessionId::new("conv-b"),
+            AgentRuntime::Agy,
+            &local,
+            2_030,
+        )
+        .unwrap();
+    let bound_b_again = bindings.read(block).unwrap();
+    assert_eq!(bound_b_again.session, "conv-b");
+    assert_eq!(bound_b_again.previous_session.as_deref(), Some("conv-a"));
+    assert_eq!(bound_b_again.bound_at_ms, 2_000);
+
+    // pane_agent exposes same_process_rollover only while the live foreground matches,
+    // including when Rex transiently has no root program_status record (AgentKind::Unreported).
+    let locality = Locality::read(
+        &local,
+        Some(HOST),
+        Some(HOST),
+        process.foreground.as_ref(),
+        Some(&bound_b_again),
+    );
+    let observed = pane_agent(Observed {
+        record: record.as_ref(),
+        foreground: process.foreground.as_ref(),
+        binding: Some(&bound_b_again),
+        locality: locality.clone(),
+    });
+    let expected_rollover = Some(crate::mux::SameProcessRollover {
+        runtime: AgentRuntime::Agy,
+        previous_session: AgentSessionId::new("conv-a"),
+    });
+    assert_eq!(observed.same_process_rollover, expected_rollover);
+    let unreported = pane_agent(Observed {
+        record: None,
+        foreground: process.foreground.as_ref(),
+        binding: Some(&bound_b_again),
+        locality,
+    });
+    assert_eq!(
+        unreported.agent.as_ref().map(|agent| &agent.kind),
+        Some(&AgentKind::Unreported)
+    );
+    assert_eq!(unreported.same_process_rollover, expected_rollover);
+
+    // 4. Genuine process restart (new start time on foreground PID) clears previous_session.
+    local.alive(75_361, 99_999_999, 75_361);
+    place
+        .bind(
+            &state.0,
+            &AgentSessionId::new("conv-c"),
+            AgentRuntime::Agy,
+            &local,
+            3_000,
+        )
+        .unwrap();
+    let bound_c = bindings.read(block).unwrap();
+    assert_eq!(bound_c.session, "conv-c");
+    assert_eq!(bound_c.previous_session, None);
+
+    // 5. Legacy binding JSON without `previous_session` deserializes cleanly.
+    let legacy = json!({
+        "block": block,
+        "endpoint": format!("rex:{SOCKET}"),
+        "space": "session:s",
+        "foreground": "75361@99999999",
+        "agent": "75361@99999999",
+        "runtime": "agy",
+        "session": "conv-legacy",
+        "bound_at_ms": 500
+    });
+    std::fs::write(
+        bindings.path(block).unwrap(),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let loaded = bindings.read(block).unwrap();
+    assert_eq!(loaded.session, "conv-legacy");
+    assert_eq!(loaded.previous_session, None);
+}
+
+#[test]
+fn agy_subagent_context_hook_does_not_clobber_foreground_binding_while_root_rollover_still_binds() {
+    use std::{collections::BTreeMap, ffi::OsString, io};
+
+    struct TestInherited {
+        vars: BTreeMap<String, OsString>,
+        pid: u32,
+        ancestors: Vec<u32>,
+        peer_pid: u32,
+        claimed: crate::mux::home::Claimed,
+    }
+
+    impl crate::mux::home::Inherited for TestInherited {
+        fn var(&self, name: &str) -> Option<OsString> {
+            self.vars.get(name).cloned()
+        }
+        fn id(&self) -> u32 {
+            self.pid
+        }
+        fn ancestors(&self) -> Vec<u32> {
+            self.ancestors.clone()
+        }
+        fn peer(&self, _socket: &Path) -> io::Result<u32> {
+            Ok(self.peer_pid)
+        }
+        fn claimed(
+            &self,
+            _socket: &Path,
+            _block: &str,
+        ) -> Result<crate::mux::home::Claimed, String> {
+            Ok(self.claimed.clone())
+        }
+        fn incarnation(&self, _pid: u32) -> Option<String> {
+            None
+        }
+    }
+
+    let state = State::new();
+    let app_data = state.0.join("antigravity-cli");
+    let brain = app_data.join("brain");
+    std::fs::create_dir_all(&brain).unwrap();
+
+    // Seed disposable conversation_summaries.db matching live agy schema.
+    let db_path = app_data.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE conversation_parents (
+            conversation_id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL
+         ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries (conversation_id, parent_conversation_id, nesting_depth)
+         VALUES ('conv-root', '', 0),
+                ('conv-db-sub', 'conv-root', 1),
+                ('conv-root-2', '', 0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Seed depth-1 and depth-2 subagent descriptors under <brain>/<parent>/.system_generated/subagents/
+    let root_subagents = brain.join("conv-root/.system_generated/subagents");
+    std::fs::create_dir_all(&root_subagents).unwrap();
+    std::fs::write(
+        root_subagents.join("conv-child-1.json"),
+        r#"{"conversationId":"conv-child-1","subagentDescriptor":{"typeName":"DeepCoder"}}"#,
+    )
+    .unwrap();
+    let child_subagents = brain.join("conv-child-1/.system_generated/subagents");
+    std::fs::create_dir_all(&child_subagents).unwrap();
+    std::fs::write(
+        child_subagents.join("conv-grandchild-2.json"),
+        r#"{"conversationId":"conv-grandchild-2","subagentDescriptor":{"typeName":"Worker"}}"#,
+    )
+    .unwrap();
+
+    // Seed parent-message-only subagent proof under <brain>/conv-msg-sub/.system_generated/messages/
+    let msg_sub_dir = brain.join("conv-msg-sub/.system_generated/messages");
+    std::fs::create_dir_all(&msg_sub_dir).unwrap();
+    std::fs::write(
+        msg_sub_dir.join("msg-1.json"),
+        r#"{"id":"msg-1","recipient":"conv-msg-sub","sender":"conv-root","renderDetails":{"messageTitle":"Message from Parent Agent"}}"#,
+    )
+    .unwrap();
+
+    let mut fixture = fixture("stale-before");
+    fixture["program_status"]["records"][0]["app"] = json!("agy");
+    let local = Local::from_fixture(&fixture);
+    local
+        .executables
+        .lock()
+        .unwrap()
+        .insert(75361, PathBuf::from("/usr/local/bin/agy"));
+    let block = "block:01a26e70-179b-714b-883f-ed8ac9315126";
+    let process: ProcessReply = serde_json::from_value(fixture["process"].clone()).unwrap();
+    let record = root_record(fixture["program_status"].clone()).unwrap();
+
+    let mut vars = BTreeMap::new();
+    vars.insert("REX_BLOCK".into(), block.into());
+    vars.insert("REX_SERVER".into(), format!("unix://{SOCKET}").into());
+    vars.insert("NAMEDROP_HOOK_RUNTIME".into(), "agy".into());
+    vars.insert(
+        "ANTIGRAVITY_APP_DATA_DIR".into(),
+        app_data.as_os_str().to_os_string(),
+    );
+    let inherited = TestInherited {
+        vars,
+        pid: 75362,
+        ancestors: vec![75361, 70944, 70930],
+        peer_pid: 70930,
+        claimed: crate::mux::home::Claimed {
+            endpoint: Endpoint::parse(&format!("rex:{SOCKET}")),
+            session: "session:s".into(),
+            server: 70930,
+            child: 70944,
+            caller: Caller {
+                foreground: process.foreground.clone(),
+                record: record.clone(),
+                ancestors: Vec::new(),
+            },
+        },
+    };
+
+    let transcript_for = |cid: &str| {
+        brain
+            .join(cid)
+            .join(".system_generated/logs/transcript.jsonl")
+    };
+
+    // 1. Root parent binds the Rex block.
+    crate::mux::home::context_hook_on(
+        &state.0,
+        &json!({
+            "conversationId": "conv-root",
+            "transcriptPath": transcript_for("conv-root"),
+        })
+        .to_string(),
+        &inherited,
+        &local,
+        1_000,
+    );
+    let bindings = Bindings::new(&state.0);
+    let bound = bindings.read(block).expect("root binding");
+    assert_eq!(bound.session, "conv-root");
+    assert_eq!(bound.previous_session, None);
+
+    // 2. Depth-1 child, depth-2 grandchild, DB-only subagent, message-only subagent,
+    // and explicit JSON-field subagent MUST NOT clobber the foreground binding.
+    for (label, payload) in [
+        (
+            "depth-1 child via subagents descriptor",
+            json!({
+                "conversationId": "conv-child-1",
+                "transcriptPath": transcript_for("conv-child-1"),
+            }),
+        ),
+        (
+            "depth-2 grandchild via nested subagents BFS",
+            json!({
+                "conversationId": "conv-grandchild-2",
+                "transcriptPath": transcript_for("conv-grandchild-2"),
+            }),
+        ),
+        (
+            "subagent via conversation_summaries.db",
+            json!({
+                "conversationId": "conv-db-sub",
+                "transcriptPath": transcript_for("conv-db-sub"),
+            }),
+        ),
+        (
+            "subagent via Message from Parent Agent",
+            json!({
+                "conversationId": "conv-msg-sub",
+                "transcriptPath": transcript_for("conv-msg-sub"),
+            }),
+        ),
+        (
+            "subagent via direct JSON fields",
+            json!({
+                "conversationId": "conv-json-sub",
+                "isSubagent": true,
+                "parentConversationId": "conv-root",
+            }),
+        ),
+    ] {
+        crate::mux::home::context_hook_on(
+            &state.0,
+            &payload.to_string(),
+            &inherited,
+            &local,
+            2_000,
+        );
+        let after = bindings.read(block).expect("binding must remain");
+        assert_eq!(
+            after.session, "conv-root",
+            "{label} clobbered foreground binding to {:?}",
+            after.session
+        );
+        assert_eq!(
+            after.previous_session, None,
+            "{label} polluted previous_session to {:?}",
+            after.previous_session
+        );
+    }
+
+    // 3. Negative control: genuine same-process /new root conversation STILL rolls over cleanly.
+    crate::mux::home::context_hook_on(
+        &state.0,
+        &json!({
+            "conversationId": "conv-root-2",
+            "transcriptPath": transcript_for("conv-root-2"),
+        })
+        .to_string(),
+        &inherited,
+        &local,
+        3_000,
+    );
+    let rolled = bindings.read(block).expect("rolled root binding");
+    assert_eq!(rolled.session, "conv-root-2");
+    assert_eq!(rolled.previous_session.as_deref(), Some("conv-root"));
 }

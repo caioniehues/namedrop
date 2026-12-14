@@ -492,10 +492,10 @@ fn packages_bake_another_state_with_config(
         .is_some_and(|manifest| match serde_json::from_str::<Value>(&manifest) {
             Ok(parsed) => {
                 let mut commands = Vec::new();
-                if let Some(hooks) = parsed.get("hooks").and_then(Value::as_object) {
-                    for entries in hooks.values() {
-                        for group in entries.as_array().into_iter().flatten() {
-                            for hook in group["hooks"].as_array().into_iter().flatten() {
+                if let Some(specs) = parsed.as_object() {
+                    for spec in specs.values().filter_map(Value::as_object) {
+                        for entries in spec.values() {
+                            for hook in entries.as_array().into_iter().flatten() {
                                 if let Some(cmd) = hook["command"].as_str() {
                                     commands.push(cmd);
                                 }
@@ -843,27 +843,21 @@ fn agy_hooks_manifest(executable: &Path, state_directory: &Path) -> Result<Strin
         )
     };
     let manifest = json!({
-        "hooks": {
+        "namedrop": {
             "SessionStart": [{
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_cmd("session-start", ""),
-                    "timeout": 10,
-                }]
+                "type": "command",
+                "command": hook_cmd("session-start", ""),
+                "timeout": 10,
             }],
             "PreInvocation": [{
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_cmd("pre-invocation", ""),
-                    "timeout": 10,
-                }]
+                "type": "command",
+                "command": hook_cmd("pre-invocation", ""),
+                "timeout": 10,
             }],
             "Stop": [{
-                "hooks": [{
-                    "type": "command",
-                    "command": hook_cmd("stop", "NAMEDROP_REX_TIMEOUT_MS=250 "),
-                    "timeout": 2,
-                }]
+                "type": "command",
+                "command": hook_cmd("stop", "NAMEDROP_REX_TIMEOUT_MS=250 "),
+                "timeout": 2,
             }],
         }
     });
@@ -1412,24 +1406,24 @@ mod tests {
                         &fs::read_to_string(dir.join(AGY_HOOKS_FILE)).unwrap(),
                     )
                     .unwrap();
-                    assert!(
-                        hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-                            .as_str()
-                            .unwrap()
-                            .contains("hook agy session-start")
-                    );
-                    assert!(
-                        hooks["hooks"]["PreInvocation"][0]["hooks"][0]["command"]
-                            .as_str()
-                            .unwrap()
-                            .contains("hook agy pre-invocation")
-                    );
-                    assert!(
-                        hooks["hooks"]["Stop"][0]["hooks"][0]["command"]
-                            .as_str()
-                            .unwrap()
-                            .contains("hook agy stop")
-                    );
+                    assert!(hooks.get("hooks").is_none(), "{hooks}");
+                    for (event, needle) in [
+                        ("SessionStart", "hook agy session-start"),
+                        ("PreInvocation", "hook agy pre-invocation"),
+                        ("Stop", "hook agy stop"),
+                    ] {
+                        assert!(
+                            hooks["namedrop"][event][0].get("hooks").is_none(),
+                            "{event}: {hooks}"
+                        );
+                        assert!(
+                            hooks["namedrop"][event][0]["command"]
+                                .as_str()
+                                .unwrap()
+                                .contains(needle),
+                            "{event}: {hooks}"
+                        );
+                    }
                 }
             }
         }
@@ -1438,6 +1432,21 @@ mod tests {
         assert!(packages_bake_another_state(&home, Path::new("/elsewhere")));
         assert!(install_record_mismatch(&home, config).is_none());
         assert!(wrappers_without_runtime(&home).is_empty());
+
+        let agy_hooks = package_directory(&home, AgentRuntime::Agy, config).join(AGY_HOOKS_FILE);
+        let original_agy_hooks = fs::read(&agy_hooks).unwrap();
+        fs::write(
+            &agy_hooks,
+            json!({
+                "hooks": {
+                    "SessionStart": [{"hooks": [{"type": "command", "command": format!("--state-directory '{}'", state.display())}]}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(packages_bake_another_state(&home, &state));
+        fs::write(&agy_hooks, original_agy_hooks).unwrap();
 
         crate::locator::write_install_record(
             &crate::locator::install_record(&home),

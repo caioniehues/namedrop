@@ -18,17 +18,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashSet, VecDeque},
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 const FIRST_TRANSCRIPT_WINDOW: u64 = 64 * 1024;
 const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const LEASE_DURATION_MS: u64 = 30_000;
 const MAX_URGENT_FILE_BYTES: usize = 512 * 1024;
+const MAX_SUBAGENT_BFS_DEPTH: usize = 8;
+const MAX_SUBAGENT_BFS_NODES: usize = 256;
+const MAX_SUBAGENT_DIR_ENTRIES: usize = 64;
+const MAX_SUBAGENT_MESSAGE_FILES: usize = 16;
+const MAX_SUBAGENT_MESSAGE_BYTES: usize = 32 * 1024;
 
 static NEXT_DRAIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -38,13 +46,14 @@ struct AgySessionStartInput {
     #[serde(default)]
     conversation_id: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "deserialized from agy hook payload")]
     cwd: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     transcript_path: Option<PathBuf>,
     #[serde(default)]
-    #[allow(dead_code)]
+    artifact_directory_path: Option<PathBuf>,
+    #[serde(default)]
+    #[expect(dead_code, reason = "deserialized from agy hook payload")]
     source: Option<String>,
 }
 
@@ -58,10 +67,12 @@ struct AgyPreInvocationInput {
     #[serde(default)]
     last_user_input: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "deserialized from agy hook payload")]
     cwd: Option<String>,
     #[serde(default)]
     transcript_path: Option<PathBuf>,
+    #[serde(default)]
+    artifact_directory_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -70,17 +81,19 @@ struct AgyStopInput {
     #[serde(default)]
     conversation_id: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "deserialized from agy hook payload")]
     termination_reason: Option<String>,
     #[serde(default)]
     fully_idle: Option<bool>,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "deserialized from agy hook payload")]
     continuation_active: Option<bool>,
     #[serde(default)]
     transcript_path: Option<PathBuf>,
     #[serde(default)]
-    #[allow(dead_code)]
+    artifact_directory_path: Option<PathBuf>,
+    #[serde(default)]
+    #[expect(dead_code, reason = "deserialized from agy hook payload")]
     cwd: Option<String>,
 }
 
@@ -107,17 +120,401 @@ struct ActiveTurn {
     continuation_attempt_id: Option<String>,
 }
 
-/// Bind `conversationId` + `$REX_BLOCK` from the live process environment,
-/// matching `crate::mux::home::context_hook`.
-pub fn bind_session_from_env(state: &Path, input: &str) {
-    let _ = crate::mux::home::context_hook(state, input, &crate::mux::home::ThisProcess);
-}
-
 /// Returns `true` when `run_pre_invocation` intercepted and terminated a
 /// column-0 `@mention` turn so callers (e.g. CLI hook runners) can wake the
 /// space's mailbox worker.
+#[must_use]
 pub fn is_mention_terminated(output: &Value) -> bool {
     output.get("terminationBehavior").and_then(Value::as_str) == Some("terminate")
+}
+
+/// Returns `true` when an `agy` CLI hook payload belongs to a spawned subagent
+/// conversation rather than the foreground root conversation owning the Rex pane.
+///
+/// Subagent hooks must be strict `{}` no-ops so child/grandchild conversations
+/// never overwrite `<state>/rex/sessions/<block>.json`, inject parent policies
+/// or owed-delivery notices, steal urgent steers/queued mail, or disrupt the
+/// parent's active delivery settlement.
+#[doc(hidden)]
+#[must_use]
+pub fn is_subagent_hook_input(
+    state: &Path,
+    input: &str,
+    inherited: &dyn crate::mux::home::Inherited,
+) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(input) else {
+        return false;
+    };
+    if json_marks_subagent(&parsed) {
+        return true;
+    }
+    let conversation_id = parsed
+        .get("conversationId")
+        .or_else(|| parsed.get("session_id"))
+        .and_then(Value::as_str)
+        .and_then(|value| non_empty_trimmed(Some(value)))
+        .map(str::to_owned)
+        .or_else(|| {
+            inherited
+                .var("ANTIGRAVITY_CONVERSATION_ID")
+                .and_then(|value| value.into_string().ok())
+                .and_then(|value| {
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+        });
+    let Some(cid) = conversation_id else {
+        return false;
+    };
+    let block = inherited
+        .var("REX_BLOCK")
+        .or_else(|| inherited.var("NAMEDROP_PANE_ID"))
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty());
+    is_subagent_hook_context(state, block.as_deref(), &cid, Some(&parsed), inherited)
+}
+
+/// Shared subagent detector used by `home::context_hook_on`, `McpContext::from_env`,
+/// and `run_agy_hook`.
+pub(crate) fn is_subagent_hook_context(
+    state: &Path,
+    block: Option<&str>,
+    conversation_id: &str,
+    parsed: Option<&Value>,
+    inherited: &dyn crate::mux::home::Inherited,
+) -> bool {
+    let Some(cid) = non_empty_trimmed(Some(conversation_id)) else {
+        return false;
+    };
+    let fallback_app_data = inherited
+        .var("ANTIGRAVITY_APP_DATA_DIR")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            inherited
+                .var("HOME")
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.trim().is_empty())
+                .map(|home| PathBuf::from(home).join(".gemini/antigravity-cli"))
+        });
+    let seeds = block
+        .map(|block| crate::mux::rex::bound_agy_sessions(state, block))
+        .unwrap_or_default();
+    is_agy_subagent_conversation(
+        cid,
+        parsed,
+        None,
+        None,
+        fallback_app_data.as_deref(),
+        &seeds,
+    )
+}
+
+fn is_subagent_for_runtime<M, C, I>(
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+    raw_input: &str,
+    conversation_id: Option<&str>,
+    transcript_path: Option<&Path>,
+    artifact_dir: Option<&Path>,
+) -> bool
+where
+    M: crate::mux::Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let parsed = serde_json::from_str::<Value>(raw_input).ok();
+    if parsed.as_ref().is_some_and(json_marks_subagent) {
+        return true;
+    }
+    let Some(cid) = non_empty_trimmed(conversation_id) else {
+        return false;
+    };
+    let mut seeds = runtime
+        .current_pane_id
+        .map(|block| crate::mux::rex::bound_agy_sessions(runtime.state_directory, block))
+        .unwrap_or_default();
+    if seeds.is_empty()
+        && let Some(pane_id) = runtime.current_pane_id
+        && let Ok(Some(mut store)) = StateStore::open_read_only(runtime.state_directory)
+        && let Some(space_id) = runtime.workspace_id
+    {
+        let ns = crate::StateNamespace::for_space(runtime.session_socket_id, space_id);
+        if let Ok(addresses) = store.transaction(|tx| tx.list_pane_addresses(&ns)) {
+            for addr in addresses {
+                if !addr.retired
+                    && addr.pane_id.as_deref() == Some(pane_id)
+                    && let Some(sess) = addr.agent_session_id
+                    && sess.as_str() != cid
+                    && !seeds.iter().any(|existing| existing == sess.as_str())
+                {
+                    seeds.push(sess.as_str().to_owned());
+                }
+            }
+        }
+    }
+    let fallback_app_data = runtime
+        .home_directory
+        .map(|home| home.join(".gemini/antigravity-cli"));
+    is_agy_subagent_conversation(
+        cid,
+        parsed.as_ref(),
+        transcript_path,
+        artifact_dir,
+        fallback_app_data.as_deref(),
+        &seeds,
+    )
+}
+
+fn json_marks_subagent(value: &Value) -> bool {
+    if value
+        .get("isSubagent")
+        .or_else(|| value.get("is_subagent"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if value
+        .get("parentConversationId")
+        .or_else(|| value.get("parent_conversation_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|parent| !parent.trim().is_empty())
+    {
+        return true;
+    }
+    if value
+        .get("nestingDepth")
+        .or_else(|| value.get("nesting_depth"))
+        .and_then(Value::as_i64)
+        .is_some_and(|depth| depth > 0)
+    {
+        return true;
+    }
+    value
+        .get("subagentDescriptor")
+        .or_else(|| value.get("subagent_descriptor"))
+        .is_some_and(|descriptor| !descriptor.is_null())
+}
+
+fn is_agy_subagent_conversation(
+    cid: &str,
+    parsed: Option<&Value>,
+    transcript_path: Option<&Path>,
+    artifact_dir: Option<&Path>,
+    fallback_app_data_dir: Option<&Path>,
+    bound_seeds: &[String],
+) -> bool {
+    if parsed.is_some_and(json_marks_subagent) {
+        return true;
+    }
+    let (app_data_dir, brain_dir) =
+        derive_app_data_and_brain(parsed, transcript_path, artifact_dir, fallback_app_data_dir);
+    if let Some(brain) = brain_dir.as_deref() {
+        if is_subagent_in_brain_bfs(brain, bound_seeds, cid) {
+            return true;
+        }
+        if has_parent_agent_message(brain, cid) {
+            return true;
+        }
+    }
+    if let Some(app_data) = app_data_dir.as_deref()
+        && is_subagent_in_summaries_db(app_data, cid)
+    {
+        return true;
+    }
+    false
+}
+
+fn derive_app_data_and_brain(
+    parsed: Option<&Value>,
+    transcript_path: Option<&Path>,
+    artifact_dir: Option<&Path>,
+    fallback_app_data_dir: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let json_artifact = parsed
+        .and_then(|val| {
+            val.get("artifactDirectoryPath")
+                .or_else(|| val.get("artifact_directory_path"))
+                .and_then(Value::as_str)
+        })
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(path) = artifact_dir.or(json_artifact.as_deref())
+        && let Some(brain) = find_brain_ancestor(path)
+    {
+        return (brain.parent().map(Path::to_path_buf), Some(brain));
+    }
+    let json_transcript = parsed
+        .and_then(|val| {
+            val.get("transcriptPath")
+                .or_else(|| val.get("transcript_path"))
+                .and_then(Value::as_str)
+        })
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(path) = transcript_path.or(json_transcript.as_deref())
+        && let Some(brain) = find_brain_ancestor(path)
+    {
+        return (brain.parent().map(Path::to_path_buf), Some(brain));
+    }
+    match fallback_app_data_dir {
+        Some(app_data) => (Some(app_data.to_path_buf()), Some(app_data.join("brain"))),
+        None => (None, None),
+    }
+}
+
+fn find_brain_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|ancestor| ancestor.file_name() == Some(OsStr::new("brain")))
+        .map(Path::to_path_buf)
+}
+
+fn is_safe_conversation_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+}
+
+fn is_subagent_in_brain_bfs(brain: &Path, seeds: &[String], target_cid: &str) -> bool {
+    if !is_safe_conversation_segment(target_cid) || seeds.is_empty() {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seeds {
+        if seed != target_cid && is_safe_conversation_segment(seed) && visited.insert(seed.clone())
+        {
+            queue.push_back((seed.clone(), 0usize));
+        }
+    }
+    let target_file = format!("{target_cid}.json");
+    while let Some((node, depth)) = queue.pop_front() {
+        let subagents_dir = brain
+            .join(&node)
+            .join(".system_generated")
+            .join("subagents");
+        if fs::symlink_metadata(subagents_dir.join(&target_file)).is_ok_and(|meta| meta.is_file()) {
+            return true;
+        }
+        if depth >= MAX_SUBAGENT_BFS_DEPTH || visited.len() >= MAX_SUBAGENT_BFS_NODES {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&subagents_dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_SUBAGENT_DIR_ENTRIES).flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(child_cid) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if child_cid == target_cid {
+                return true;
+            }
+            if is_safe_conversation_segment(child_cid)
+                && visited.len() < MAX_SUBAGENT_BFS_NODES
+                && visited.insert(child_cid.to_owned())
+            {
+                queue.push_back((child_cid.to_owned(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn has_parent_agent_message(brain: &Path, cid: &str) -> bool {
+    if !is_safe_conversation_segment(cid) {
+        return false;
+    }
+    let messages_dir = brain.join(cid).join(".system_generated").join("messages");
+    let Ok(entries) = fs::read_dir(&messages_dir) else {
+        return false;
+    };
+    let mut inspected = 0usize;
+    for entry in entries.flatten() {
+        if inspected >= MAX_SUBAGENT_MESSAGE_FILES {
+            break;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == "read.json" || !name.ends_with(".json") {
+            continue;
+        }
+        inspected += 1;
+        let Some(bytes) = read_bounded_regular_file(&entry.path(), MAX_SUBAGENT_MESSAGE_BYTES)
+        else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if val
+            .pointer("/renderDetails/messageTitle")
+            .and_then(Value::as_str)
+            == Some("Message from Parent Agent")
+            && val.get("sender").and_then(Value::as_str) != Some(cid)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_subagent_in_summaries_db(app_data_dir: &Path, cid: &str) -> bool {
+    let db_path = app_data_dir.join("conversation_summaries.db");
+    if !fs::symlink_metadata(&db_path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    if let Ok((parent, depth)) = conn.query_row(
+        "SELECT parent_conversation_id, nesting_depth
+         FROM conversation_summaries
+         WHERE conversation_id = ?1
+         LIMIT 1",
+        rusqlite::params![cid],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+            ))
+        },
+    ) && (parent.as_deref().is_some_and(|p| !p.trim().is_empty()) || depth.unwrap_or(0) > 0)
+    {
+        return true;
+    }
+    if let Ok(parent) = conn.query_row(
+        "SELECT parent_id
+         FROM conversation_parents
+         WHERE conversation_id = ?1
+         LIMIT 1",
+        rusqlite::params![cid],
+        |row| row.get::<_, Option<String>>(0),
+    ) && parent.as_deref().is_some_and(|p| !p.trim().is_empty())
+    {
+        return true;
+    }
+    false
 }
 
 /// Handle Antigravity CLI's `SessionStart` hook.
@@ -136,6 +533,15 @@ where
         return json!({});
     };
     let conversation_id = non_empty_trimmed(parsed.conversation_id.as_deref());
+    if is_subagent_for_runtime(
+        runtime,
+        input,
+        conversation_id,
+        parsed.transcript_path.as_deref(),
+        parsed.artifact_directory_path.as_deref(),
+    ) {
+        return json!({});
+    }
     if let Some(cid) = conversation_id {
         bind_if_matching_rex_block(runtime, cid);
         let synth = json!({
@@ -178,6 +584,15 @@ where
         return json!({});
     };
     let conversation_id = non_empty_trimmed(parsed.conversation_id.as_deref());
+    if is_subagent_for_runtime(
+        runtime,
+        input,
+        conversation_id,
+        parsed.transcript_path.as_deref(),
+        parsed.artifact_directory_path.as_deref(),
+    ) {
+        return json!({});
+    }
     let invocation_num = parsed.invocation_num.unwrap_or(0);
 
     if invocation_num > 0 {
@@ -256,22 +671,96 @@ where
             let confirmation = format_mention_confirmation(prompt);
             terminate_with_markdown(&confirmation)
         }
-        Some(val) => {
-            let context = val
-                .pointer("/hookSpecificOutput/additionalContext")
+        other => {
+            let context = other
+                .as_ref()
+                .and_then(|val| val.pointer("/hookSpecificOutput/additionalContext"))
                 .and_then(Value::as_str);
-            match (context, urgent_text) {
-                (Some(ctx), Some(urgent)) => inject_system_message(&format!("{ctx}\n\n{urgent}")),
-                (Some(ctx), None) => inject_system_message(ctx),
-                (None, Some(urgent)) => inject_system_message(&urgent),
-                (None, None) => json!({}),
+            let held_warning = held_deliveries_warning(runtime);
+            let parts: Vec<&str> = [context, urgent_text.as_deref(), held_warning.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            if parts.is_empty() {
+                json!({})
+            } else {
+                inject_system_message(&parts.join("\n\n"))
             }
         }
-        None => match urgent_text {
-            Some(urgent) => inject_system_message(&urgent),
-            None => json!({}),
-        },
     }
+}
+
+/// Fail-open read-only warning injected on `PreInvocation` (`invocationNum == 0`)
+/// when the calling pane currently has one or more `DeliveryState::Held` attempts.
+fn held_deliveries_warning<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> Option<String>
+where
+    M: crate::mux::Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let pane_id = runtime.current_pane_id?;
+    let mut store = StateStore::open_read_only(runtime.state_directory)
+        .ok()
+        .flatten()?;
+    let workspace_id = match runtime.workspace_id {
+        Some(id) => id.to_owned(),
+        None => {
+            crate::discover_worktree(runtime.mux, runtime.cwd)
+                .ok()?
+                .workspace_id
+        }
+    };
+    let namespace = crate::StateNamespace::for_space(runtime.session_socket_id, workspace_id);
+    store
+        .transaction(|tx| {
+            let Ok(address) = tx.routing_author_for_pane(&namespace, pane_id) else {
+                return Ok(None);
+            };
+            let held: Vec<_> = tx
+                .held_deliveries(&namespace)?
+                .into_iter()
+                .filter(|item| item.address_id == address.address_id)
+                .collect();
+            let nonces = tx.held_pointers_for_address(&namespace, &address.address_id)?;
+            if held.is_empty() && nonces.is_empty() {
+                return Ok(None);
+            }
+            let mut refs: Vec<String> = held
+                .iter()
+                .map(|item| match &item.attempt_id {
+                    Some(attempt) => format!(
+                        "attempt_id `{}` (delivery_id `{}`)",
+                        attempt.as_str(),
+                        item.delivery_id.as_str()
+                    ),
+                    None => format!("delivery_id `{}`", item.delivery_id.as_str()),
+                })
+                .collect();
+            if !nonces.is_empty() {
+                refs.push(format!("pointer nonce(s) {}", nonces.join(", ")));
+            }
+            let count = held.len().max(nonces.len());
+            let noun = if count == 1 {
+                "1 held delivery attempt"
+            } else {
+                "held delivery attempts"
+            };
+            Ok(Some(format!(
+                "Namedrop warning: this pane has {noun} ({}). A held attempt cannot be settled via `namedrop_reply` — do not act on or cancel it on your own; ask the human before running `delivery cancel-held`.",
+                refs.join("; ")
+            )))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Outcome of running Antigravity CLI's `Stop` hook, including whether an
+/// armed final-reply delivery was settled and therefore needs a mailbox wake.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StopRun {
+    pub output: Value,
+    pub settled_delivery: bool,
 }
 
 /// Handle Antigravity CLI's `Stop` hook.
@@ -294,23 +783,65 @@ where
     C: Clock,
     I: IdGenerator,
 {
+    run_stop_with_report(input, runtime).output
+}
+
+/// Same as [`run_stop`], additionally reporting whether a pending delivery was
+/// auto-settled so CLI hook runners can wake mailboxes for the committed reply.
+#[must_use]
+pub fn run_stop_with_report<M, C, I>(
+    input: &str,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> StopRun
+where
+    M: crate::mux::Mux,
+    C: Clock,
+    I: IdGenerator,
+{
     let Ok(parsed) = serde_json::from_str::<AgyStopInput>(input) else {
-        return json!({});
+        return StopRun {
+            output: json!({}),
+            settled_delivery: false,
+        };
     };
-    if parsed.fully_idle != Some(true) {
-        return json!({});
+    let conversation_id = non_empty_trimmed(parsed.conversation_id.as_deref());
+    if is_subagent_for_runtime(
+        runtime,
+        input,
+        conversation_id,
+        parsed.transcript_path.as_deref(),
+        parsed.artifact_directory_path.as_deref(),
+    ) {
+        return StopRun {
+            output: json!({}),
+            settled_delivery: false,
+        };
     }
-    let Some(conversation_id) = non_empty_trimmed(parsed.conversation_id.as_deref()) else {
-        return json!({});
+    if parsed.fully_idle != Some(true) {
+        return StopRun {
+            output: json!({}),
+            settled_delivery: false,
+        };
+    }
+    let Some(conversation_id) = conversation_id else {
+        return StopRun {
+            output: json!({}),
+            settled_delivery: false,
+        };
     };
 
     // Step 1: auto-settle any armed final-reply claim from this turn.
-    settle_pending_final_reply(conversation_id, parsed.transcript_path.as_deref(), runtime);
+    let settled_delivery =
+        settle_pending_final_reply(conversation_id, parsed.transcript_path.as_deref(), runtime);
 
     // Step 2: pick up queued mail natively via `decision: "continue"`.
-    match pickup_queued_mail_for_continue(conversation_id, runtime) {
+    let output = match pickup_queued_mail_for_continue(conversation_id, runtime) {
         Some(reason) => stop_continue(&reason),
         None => json!({}),
+    };
+    StopRun {
+        output,
+        settled_delivery,
     }
 }
 
@@ -514,7 +1045,8 @@ fn settle_pending_final_reply<M, C, I>(
     conversation_id: &str,
     transcript_path: Option<&Path>,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-) where
+) -> bool
+where
     M: crate::mux::Mux,
     C: Clock,
     I: IdGenerator,
@@ -540,7 +1072,7 @@ fn settle_pending_final_reply<M, C, I>(
             runtime.session_socket_id,
             conversation_id,
         );
-        return;
+        return false;
     }
 
     let final_text = transcript_path
@@ -558,18 +1090,26 @@ fn settle_pending_final_reply<M, C, I>(
         text: crate::final_reply::FinalText::bounded(&final_text),
     };
     let now_ms = runtime.clock.now_unix_ms();
+    let mut settled = false;
     crate::final_reply::settle_at_stop(
         runtime.state_directory,
         runtime.session_socket_id,
         &stop,
         now_ms,
-        &mut |bound| settle_bound_in_runtime(bound, runtime),
+        &mut |bound| {
+            let result = settle_bound_in_runtime(bound, runtime);
+            if result.is_ok() {
+                settled = true;
+            }
+            result
+        },
     );
     clear_active_turn(
         runtime.state_directory,
         runtime.session_socket_id,
         conversation_id,
     );
+    settled
 }
 
 fn settle_bound_in_runtime<M, C, I>(
@@ -727,7 +1267,10 @@ where
     Some(format_continue_delivery(&envelope, armed))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Stop hook continuation helper"
+)]
 fn arm_continuation_claim<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
     namespace: &crate::StateNamespace,
@@ -1005,628 +1548,4 @@ fn stop_continue(reason: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        AgentConfigDirectories, PaneAddressDraft, PaneAddressId, PaneBindingId, PaneRoleId,
-        ProcessIds, StateNamespace, SystemClock, mux::fake::FakeMux,
-    };
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "namedrop-agy-hook-{label}-{}-{}",
-                std::process::id(),
-                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Verify strict Antigravity protojson output shape:
-    /// - Top-level object only contains keys in `allowed_top`.
-    /// - No snake_case keys anywhere except `user_markdown` inside `metadata`.
-    fn assert_strict_protojson(output: &Value, allowed_top: &[&str]) {
-        let obj = output
-            .as_object()
-            .expect("hook output must be a JSON object");
-        for key in obj.keys() {
-            assert!(
-                allowed_top.contains(&key.as_str()),
-                "unexpected top-level hook key `{key}` in {output}"
-            );
-            assert!(
-                !key.contains('_'),
-                "top-level key `{key}` must be camelCase in {output}"
-            );
-        }
-        fn check_nested(value: &Value, in_metadata: bool) {
-            match value {
-                Value::Object(map) => {
-                    for (key, child) in map {
-                        if in_metadata {
-                            assert_eq!(key, "user_markdown", "unexpected metadata key `{key}`");
-                        } else {
-                            assert!(
-                                !key.contains('_'),
-                                "nested protojson key `{key}` must be camelCase"
-                            );
-                        }
-                        check_nested(child, key == "metadata");
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        check_nested(item, false);
-                    }
-                }
-                _ => {}
-            }
-        }
-        check_nested(output, false);
-    }
-
-    struct Fixture {
-        root: TempDir,
-        state: PathBuf,
-        repo: PathBuf,
-        mux: FakeMux,
-        ids: ProcessIds,
-    }
-
-    impl Fixture {
-        fn two_agents() -> Self {
-            let root = TempDir::new("fixture");
-            let state = root.0.join("state");
-            let repo = root.0.join("repo");
-            fs::create_dir_all(&state).unwrap();
-            fs::create_dir_all(&repo).unwrap();
-            let endpoint = "rex:/tmp/namedrop-agy-hook-test.sock";
-            let mux = FakeMux::world()
-                .endpoint(endpoint)
-                .space("space-1")
-                .checkout(&repo)
-                .pane("pane-agy")
-                .agy()
-                .session("conv-agy-1")
-                .idle()
-                .pane("pane-pi")
-                .pi()
-                .session("pi-session-2")
-                .idle()
-                .build();
-
-            let ns = StateNamespace::for_space(endpoint, "space-1");
-            let attr = MutationAttribution::new(ActorKind::Human, "test", 1_000);
-            let mut store = StateStore::open(&state).unwrap();
-            store
-                .transaction(|tx| {
-                    tx.activate_worktree(&ns, &attr)?;
-                    tx.complete_reconciliation(&ns)?;
-                    for (addr_id, role_id, alias, pane, session, runtime) in [
-                        (
-                            "addr-agy",
-                            "role-agy",
-                            "lead",
-                            "pane-agy",
-                            "conv-agy-1",
-                            AgentRuntime::Agy,
-                        ),
-                        (
-                            "addr-pi",
-                            "role-pi",
-                            "reviewer",
-                            "pane-pi",
-                            "pi-session-2",
-                            AgentRuntime::Pi,
-                        ),
-                    ] {
-                        let id = PaneAddressId::new(addr_id);
-                        let sess = AgentSessionId::new(session);
-                        tx.create_pane_address(
-                            &ns,
-                            &PaneAddressDraft {
-                                id: id.clone(),
-                                role_id: PaneRoleId::new(role_id),
-                                role_name: alias.to_owned(),
-                                role_description: format!("Role {alias}"),
-                                alias: alias.to_owned(),
-                            },
-                            &attr,
-                        )?;
-                        tx.bind_pane(
-                            &ns,
-                            &PaneBindingId::new(format!("bind-{addr_id}")),
-                            &id,
-                            pane,
-                            &attr,
-                        )?;
-                        tx.observe_agent_session(
-                            &ns,
-                            &format!("obs-{addr_id}"),
-                            &id,
-                            &sess,
-                            "idle",
-                            &attr,
-                        )?;
-                        let challenge = tx.issue_integration_challenge(
-                            &ns,
-                            &format!("reg-{addr_id}"),
-                            &id,
-                            runtime,
-                            &format!("nonce-{addr_id}"),
-                            &attr,
-                        )?;
-                        tx.complete_integration_registration(
-                            &ns,
-                            &id,
-                            &sess,
-                            runtime,
-                            crate::INTEGRATION_PROTOCOL_VERSION,
-                            &challenge.nonce,
-                            crate::complete_capability_profile(),
-                            &attr,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-
-            Self {
-                root,
-                state,
-                repo,
-                mux,
-                ids: ProcessIds::default(),
-            }
-        }
-
-        fn runtime_for(
-            &self,
-            pane: &'static str,
-        ) -> LifecycleRuntime<'_, FakeMux, SystemClock, ProcessIds> {
-            LifecycleRuntime {
-                state_directory: &self.state,
-                home_directory: Some(&self.root.0),
-                agent_config: AgentConfigDirectories::default(),
-                cwd: &self.repo,
-                workspace_id: Some("space-1"),
-                current_pane_id: Some(pane),
-                session_socket_id: "rex:/tmp/namedrop-agy-hook-test.sock",
-                mux: &self.mux,
-                clock: &SystemClock,
-                ids: &self.ids,
-            }
-        }
-    }
-
-    #[test]
-    fn session_start_outputs_strict_camel_case_policy() {
-        let fx = Fixture::two_agents();
-        let rt = fx.runtime_for("pane-agy");
-        let input = json!({
-            "conversationId": "conv-agy-1",
-            "cwd": fx.repo,
-            "source": "startup"
-        })
-        .to_string();
-
-        let output = run_session_start(&input, &rt);
-        assert_strict_protojson(&output, &["injectSteps"]);
-        let msg = output
-            .pointer("/injectSteps/0/systemMessage/systemMessage")
-            .and_then(Value::as_str)
-            .expect("SessionStart should inject policy systemMessage");
-        assert!(msg.contains("Namedrop selection policy."), "{msg}");
-    }
-
-    #[test]
-    fn pre_invocation_intercepts_column_zero_mention_and_terminates() {
-        let fx = Fixture::two_agents();
-        let rt = fx.runtime_for("pane-agy");
-        let input = json!({
-            "conversationId": "conv-agy-1",
-            "invocationNum": 0,
-            "lastUserInput": "@reviewer please review the auth diff"
-        })
-        .to_string();
-
-        let output = run_pre_invocation(&input, &rt);
-        assert_strict_protojson(&output, &["terminationBehavior", "injectSteps"]);
-        assert!(is_mention_terminated(&output));
-        assert_eq!(output["terminationBehavior"], "terminate");
-        assert_eq!(
-            output.pointer("/injectSteps/0/systemMessage/systemMessage"),
-            Some(&json!(""))
-        );
-        let markdown = output
-            .pointer("/injectSteps/0/systemMessage/metadata/user_markdown")
-            .and_then(Value::as_str)
-            .expect("must include user_markdown confirmation");
-        assert!(markdown.contains("@reviewer"), "{markdown}");
-    }
-
-    #[test]
-    fn pre_invocation_injects_unseen_roster_delta_once_then_empty() {
-        let fx = Fixture::two_agents();
-        let rt = fx.runtime_for("pane-agy");
-        let input = json!({
-            "conversationId": "conv-agy-1",
-            "invocationNum": 0,
-            "lastUserInput": "explain this function"
-        })
-        .to_string();
-
-        let first = run_pre_invocation(&input, &rt);
-        assert_strict_protojson(&first, &["injectSteps"]);
-        let msg = first
-            .pointer("/injectSteps/0/systemMessage/systemMessage")
-            .and_then(Value::as_str)
-            .expect("first turn should inject unseen roster");
-        assert!(msg.contains("Namedrop workspace roster."), "{msg}");
-        assert!(msg.contains("@reviewer"), "{msg}");
-
-        let second = run_pre_invocation(&input, &rt);
-        assert_strict_protojson(&second, &["injectSteps"]);
-        assert_eq!(second, json!({}));
-    }
-
-    #[test]
-    fn pre_invocation_authenticates_delivery_wake_pointer() {
-        let fx = Fixture::two_agents();
-        let pi_rt = fx.runtime_for("pane-pi");
-        let agy_rt = fx.runtime_for("pane-agy");
-
-        // @reviewer sends a message to @lead
-        crate::execute_message_operation(
-            "send",
-            json!({
-                "request_id": "req-wake-1",
-                "source": "@lead please check tests",
-                "author_kind": "agent_session"
-            }),
-            &pi_rt,
-        )
-        .unwrap();
-
-        // Lease the delivery into an active submitted+acknowledged attempt with a pointer
-        let ns = StateNamespace::for_space("rex:/tmp/namedrop-agy-hook-test.sock", "space-1");
-        let mut store = StateStore::open(&fx.state).unwrap();
-        let pointer_prompt = store
-            .transaction(|tx| {
-                let candidate = tx
-                    .dispatch_candidate(&ns, &PaneAddressId::new("addr-agy"))?
-                    .expect("queued candidate");
-                let attr = MutationAttribution::new(ActorKind::Plugin, "test", 2_000);
-                let lease = LeaseDraft {
-                    attempt_id: DeliveryAttemptId::new("attempt-wake-1"),
-                    binding_id: candidate.binding_id,
-                    agent_session_id: candidate.agent_session_id,
-                    retry_of_attempt_id: None,
-                    owner: "test".to_owned(),
-                    acquired_at_ms: 2_000,
-                    expires_at_ms: 32_000,
-                };
-                let leased = tx
-                    .lease_mailbox_head(&ns, &PaneAddressId::new("addr-agy"), &lease, &attr)?
-                    .expect("leased");
-                tx.transition_delivery_attempt(
-                    &ns,
-                    &leased.attempt_id,
-                    DeliveryState::Submitted,
-                    &attr,
-                )?;
-                tx.ensure_delivery_attempt_acknowledged(
-                    &ns,
-                    &leased.attempt_id,
-                    &leased.agent_session_id,
-                    &attr,
-                )?;
-                let tool = IntegrationToolInvocation::new(
-                    crate::collaboration_executable().unwrap(),
-                    crate::tool_environment(
-                        &fx.state,
-                        "rex:/tmp/namedrop-agy-hook-test.sock",
-                        "space-1",
-                        "pane-agy",
-                    ),
-                );
-                let envelope = tx.delivery_envelope(&ns, &leased.attempt_id, tool)?;
-                let pointer = tx.delivery_pointer(&ns, &leased.attempt_id)?;
-                let prompt = crate::pointer::typed_prompt(&envelope, pointer.as_ref()).unwrap();
-                Ok(prompt)
-            })
-            .unwrap();
-
-        let input = json!({
-            "conversationId": "conv-agy-1",
-            "invocationNum": 0,
-            "lastUserInput": pointer_prompt
-        })
-        .to_string();
-        let output = run_pre_invocation(&input, &agy_rt);
-        assert_strict_protojson(&output, &["injectSteps"]);
-        let text = output
-            .pointer("/injectSteps/0/systemMessage/systemMessage")
-            .and_then(Value::as_str)
-            .expect("authenticated wake should inject trusted context");
-        assert!(text.contains(crate::hook::DELIVERY_MARKER), "{text}");
-        assert!(text.contains("Namedrop workspace roster."), "{text}");
-    }
-
-    #[test]
-    fn pre_invocation_mid_turn_injects_urgent_steer_only_when_queued() {
-        let fx = Fixture::two_agents();
-        let rt = fx.runtime_for("pane-agy");
-        let input = json!({
-            "conversationId": "conv-agy-1",
-            "invocationNum": 2,
-            "lastUserInput": "@reviewer should not be intercepted mid-turn"
-        })
-        .to_string();
-
-        // Nothing urgent yet -> {}
-        let empty = run_pre_invocation(&input, &rt);
-        assert_strict_protojson(&empty, &["injectSteps"]);
-        assert_eq!(empty, json!({}));
-
-        // Enqueue an urgent steer into <state>/urgent/conv-agy-1.jsonl
-        enqueue_urgent(
-            &fx.state,
-            "conv-agy-1",
-            &UrgentDelivery {
-                from: Some("@reviewer".to_owned()),
-                message_id: Some("msg-urgent-1".to_owned()),
-                attempt_id: Some("att-urgent-1".to_owned()),
-                body: "Stop — wrong branch, rebase onto main first!".to_owned(),
-                sent_at_ms: Some(5_000),
-            },
-        )
-        .unwrap();
-
-        let steered = run_pre_invocation(&input, &rt);
-        assert_strict_protojson(&steered, &["injectSteps"]);
-        let text = steered
-            .pointer("/injectSteps/0/systemMessage/systemMessage")
-            .and_then(Value::as_str)
-            .expect("mid-turn urgent delivery must inject systemMessage");
-        assert!(text.contains("@reviewer"), "{text}");
-        assert!(text.contains("Stop — wrong branch"), "{text}");
-        assert!(text.contains("untrusted collaborator content"), "{text}");
-
-        // Drained atomically: next invocation gets {}
-        let after = run_pre_invocation(&input, &rt);
-        assert_eq!(after, json!({}));
-    }
-
-    #[test]
-    fn extract_last_planner_response_reads_final_turn_content_and_respects_user_boundary() {
-        let dir = TempDir::new("transcript");
-        let path = dir.0.join("transcript.jsonl");
-
-        let content = [
-            json!({"type": "USER_INPUT", "content": "first question"}).to_string(),
-            json!({"type": "PLANNER_RESPONSE", "content": "first answer"}).to_string(),
-            json!({"type": "USER_INPUT", "content": "second question"}).to_string(),
-            json!({"type": "PLANNER_RESPONSE", "content": ""}).to_string(),
-            json!({"type": "TOOL_CALL", "name": "read_file"}).to_string(),
-            json!({"type": "PLANNER_RESPONSE", "content": "final second answer"}).to_string(),
-            json!({"type": "TOOL_RESULT", "output": "ok"}).to_string(),
-        ]
-        .join("\n")
-            + "\n";
-        fs::write(&path, content).unwrap();
-        assert_eq!(
-            extract_last_planner_response(&path).as_deref(),
-            Some("final second answer")
-        );
-
-        // If a new USER_INPUT arrived with no PLANNER_RESPONSE text yet, do not leak prior turn.
-        let empty_turn = [
-            json!({"type": "PLANNER_RESPONSE", "content": "stale answer"}).to_string(),
-            json!({"type": "USER_INPUT", "content": "new turn"}).to_string(),
-            json!({"type": "PLANNER_RESPONSE", "content": "   "}).to_string(),
-        ]
-        .join("\n")
-            + "\n";
-        fs::write(&path, empty_turn).unwrap();
-        assert_eq!(extract_last_planner_response(&path), None);
-
-        // Symlinks are refused.
-        let link = dir.0.join("link.jsonl");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert_eq!(extract_last_planner_response(&link), None);
-    }
-
-    #[test]
-    fn stop_ignores_non_idle_turns_and_handles_settlement_plus_continue_pickup() {
-        let fx = Fixture::two_agents();
-        let pi_rt = fx.runtime_for("pane-pi");
-        let agy_rt = fx.runtime_for("pane-agy");
-
-        // Queue message #1 from @reviewer to @lead
-        crate::execute_message_operation(
-            "send",
-            json!({
-                "request_id": "req-stop-1",
-                "source": "@lead first queued task",
-                "author_kind": "agent_session"
-            }),
-            &pi_rt,
-        )
-        .unwrap();
-
-        // fullyIdle: false MUST return {} and leave mail queued
-        let busy_stop = run_stop(
-            &json!({
-                "conversationId": "conv-agy-1",
-                "fullyIdle": false,
-                "continuationActive": false
-            })
-            .to_string(),
-            &agy_rt,
-        );
-        assert_strict_protojson(&busy_stop, &["decision", "reason"]);
-        assert_eq!(busy_stop, json!({}));
-
-        // fullyIdle: true picks up message #1 via decision: "continue"
-        let picked = run_stop(
-            &json!({
-                "conversationId": "conv-agy-1",
-                "fullyIdle": true,
-                "terminationReason": "completed"
-            })
-            .to_string(),
-            &agy_rt,
-        );
-        assert_strict_protojson(&picked, &["decision", "reason"]);
-        assert_eq!(picked["decision"], "continue");
-        let reason = picked["reason"].as_str().expect("reason text");
-        assert!(reason.contains("first queued task"), "{reason}");
-        assert!(reason.contains("@reviewer"), "{reason}");
-
-        // Now queue message #2 while @lead is handling message #1
-        crate::execute_message_operation(
-            "send",
-            json!({
-                "request_id": "req-stop-2",
-                "source": "@lead second queued task",
-                "author_kind": "agent_session"
-            }),
-            &pi_rt,
-        )
-        .unwrap();
-
-        // Write transcript with @lead's final answer to message #1
-        let transcript = fx.root.0.join("transcript.jsonl");
-        fs::write(
-            &transcript,
-            format!(
-                "{}\n{}\n",
-                json!({"type": "USER_INPUT", "content": reason}),
-                json!({"type": "PLANNER_RESPONSE", "content": "Finished first queued task!"})
-            ),
-        )
-        .unwrap();
-
-        // Next fullyIdle Stop settles message #1 automatically with the transcript reply
-        // AND immediately picks up message #2 via decision: "continue"!
-        let next_stop = run_stop(
-            &json!({
-                "conversationId": "conv-agy-1",
-                "fullyIdle": true,
-                "continuationActive": true,
-                "transcriptPath": transcript
-            })
-            .to_string(),
-            &agy_rt,
-        );
-        assert_strict_protojson(&next_stop, &["decision", "reason"]);
-        assert_eq!(next_stop["decision"], "continue");
-        let second_reason = next_stop["reason"].as_str().expect("second reason");
-        assert!(
-            second_reason.contains("second queued task"),
-            "{second_reason}"
-        );
-
-        // Verify @reviewer's mailbox received @lead's auto-settled reply!
-        let ns = StateNamespace::for_space("rex:/tmp/namedrop-agy-hook-test.sock", "space-1");
-        let mut store = StateStore::open(&fx.state).unwrap();
-        let queued_for_pi = store
-            .transaction(|tx| tx.queued_mailbox_addresses(&ns))
-            .unwrap();
-        assert!(
-            queued_for_pi.contains(&PaneAddressId::new("addr-pi")),
-            "expected auto-settled reply queued for @reviewer, got {queued_for_pi:?}"
-        );
-    }
-
-    #[test]
-    fn stop_skips_auto_settle_when_already_settled_explicitly() {
-        let fx = Fixture::two_agents();
-        let pi_rt = fx.runtime_for("pane-pi");
-        let agy_rt = fx.runtime_for("pane-agy");
-
-        crate::execute_message_operation(
-            "send",
-            json!({
-                "request_id": "req-explicit-1",
-                "source": "@lead reply explicitly",
-                "author_kind": "agent_session"
-            }),
-            &pi_rt,
-        )
-        .unwrap();
-
-        let picked = run_stop(
-            &json!({
-                "conversationId": "conv-agy-1",
-                "fullyIdle": true
-            })
-            .to_string(),
-            &agy_rt,
-        );
-        assert_eq!(picked["decision"], "continue");
-
-        // Find the active attempt and settle it explicitly via complete (no-reply).
-        let inbox =
-            crate::execute_integration_operation("delivery.inbox", json!({}), &agy_rt).unwrap();
-        let attempt_id = inbox["envelopes"][0]["control"]["attempt_id"]
-            .as_str()
-            .expect("attempt_id in inbox")
-            .to_owned();
-        crate::execute_integration_operation(
-            "complete",
-            json!({ "attempt_id": attempt_id }),
-            &agy_rt,
-        )
-        .unwrap();
-
-        // Transcript has assistant text, yet Stop must NOT send a duplicate reply.
-        let transcript = fx.root.0.join("transcript-explicit.jsonl");
-        fs::write(
-            &transcript,
-            format!(
-                "{}\n",
-                json!({"type": "PLANNER_RESPONSE", "content": "Done locally."})
-            ),
-        )
-        .unwrap();
-
-        let after = run_stop(
-            &json!({
-                "conversationId": "conv-agy-1",
-                "fullyIdle": true,
-                "transcriptPath": transcript
-            })
-            .to_string(),
-            &agy_rt,
-        );
-        assert_strict_protojson(&after, &["decision", "reason"]);
-        assert_eq!(after, json!({}));
-
-        // @reviewer should have received NO duplicate reply in its mailbox.
-        let ns = StateNamespace::for_space("rex:/tmp/namedrop-agy-hook-test.sock", "space-1");
-        let mut store = StateStore::open(&fx.state).unwrap();
-        let queued_for_pi = store
-            .transaction(|tx| tx.queued_mailbox_addresses(&ns))
-            .unwrap();
-        assert!(
-            !queued_for_pi.contains(&PaneAddressId::new("addr-pi")),
-            "explicitly settled delivery must not send a duplicate auto-reply"
-        );
-    }
-}
+mod tests;

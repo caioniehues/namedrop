@@ -53,8 +53,9 @@ pub use domain::*;
 pub use groups::execute_group_operation;
 pub use handoff::execute_handoff_operation;
 pub use health::{
-    HealthIssue, HealthRepair, HealthRepairKind, HealthReport, HealthSeverity, HealthStatus,
-    diagnose_collaboration, render_health_report_to_text, request_doctor_assistance,
+    BindingDiagnostic, HealthIssue, HealthRepair, HealthRepairKind, HealthReport, HealthSeverity,
+    HealthStatus, HeldDeliveryDiagnostic, diagnose_collaboration, render_health_report_to_text,
+    request_doctor_assistance,
 };
 pub use hook::{MESSAGE_SENT, execute_session_start_hook, execute_user_prompt_submit_hook};
 pub use hook_runs::record_hook_run;

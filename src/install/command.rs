@@ -24,10 +24,20 @@ pub(crate) fn install_shell_command(
     }
     let bin = home.join(".local/bin");
     let target = bin.join("namedrop");
-    let existing = read_target(home, &target)?;
+    if same_path(launcher, &target) {
+        return Ok(json!({
+            "path": target,
+            "installed_binary": true,
+            "shell_startup_files": [],
+            "path_configured": false,
+            "current_shell": "export PATH=\"$HOME/.local/bin:$PATH\"",
+            "next_step": "Ensure ~/.local/bin is on your PATH.",
+        }));
+    }
+    let existing = read_target_bytes(home, &target)?;
     if existing
         .as_ref()
-        .is_some_and(|(text, _)| !text.starts_with(OWNER))
+        .is_some_and(|(bytes, _)| !bytes.starts_with(OWNER.as_bytes()))
     {
         return Err(conflict(
             &target,
@@ -106,7 +116,24 @@ pub(crate) fn shell_startup_files(home: &Path) -> Vec<PathBuf> {
     startup_files
 }
 
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || fs::canonicalize(left)
+            .ok()
+            .zip(fs::canonicalize(right).ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
 fn read_target(home: &Path, target: &Path) -> Result<Option<(String, u32)>, String> {
+    let Some((bytes, mode)) = read_target_bytes(home, target)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| conflict(target, "stream did not contain valid UTF-8"))?;
+    Ok(Some((text, mode)))
+}
+
+fn read_target_bytes(home: &Path, target: &Path) -> Result<Option<(Vec<u8>, u32)>, String> {
     let relative = target
         .strip_prefix(home)
         .map_err(|_| conflict(target, "is outside HOME"))?;
@@ -124,8 +151,8 @@ fn read_target(home: &Path, target: &Path) -> Result<Option<(String, u32)>, Stri
                 ));
             }
             Ok(metadata) if path == target && metadata.is_file() => {
-                return fs::read_to_string(&path)
-                    .map(|text| Some((text, metadata.permissions().mode() & 0o777)))
+                return fs::read(&path)
+                    .map(|bytes| Some((bytes, metadata.permissions().mode() & 0o777)))
                     .map_err(|error| conflict(&path, &error.to_string()));
             }
             Ok(metadata) if path != target && metadata.is_dir() => {}
@@ -139,7 +166,8 @@ fn read_target(home: &Path, target: &Path) -> Result<Option<(String, u32)>, Stri
 
 pub(super) fn remove_shell_command(home: &Path, state: &Path) -> Result<bool, String> {
     let path = home.join(".local/bin/namedrop");
-    if let Some((text, _)) = read_target(home, &path)?
+    if let Some((bytes, _)) = read_target_bytes(home, &path)?
+        && let Ok(text) = std::str::from_utf8(&bytes)
         && text.starts_with(OWNER)
         && text.contains(&format!(
             "--plugin-state {} ",
@@ -150,4 +178,43 @@ pub(super) fn remove_shell_command(home: &Path, state: &Path) -> Result<bool, St
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_command_handles_non_utf8_binaries_across_install_conflict_and_remove() {
+        let root = std::env::temp_dir().join(format!("nd-cmd-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let bin_dir = home.join(".local/bin");
+        let state = root.join("state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let target = bin_dir.join("namedrop");
+        let elf_like = b"\x7fELF\xff\xfe\x00binary";
+        fs::write(&target, elf_like).unwrap();
+
+        // 1. Launcher IS the installed binary -> succeeds without touching bytes.
+        let report = install_shell_command(&home, &target, &state).unwrap();
+        assert_eq!(report["installed_binary"], true, "{report}");
+        assert_eq!(fs::read(&target).unwrap(), elf_like);
+
+        // 2. Launcher is elsewhere, ~/.local/bin/namedrop is an unrelated binary -> conflict (not UTF-8).
+        let other = root.join("other/namedrop");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, elf_like).unwrap();
+        let err = install_shell_command(&home, &other, &state).unwrap_err();
+        assert!(err.contains("not owned by Namedrop"), "{err}");
+        assert!(!err.contains("UTF-8"), "{err}");
+
+        // 3. Removal ignores non-UTF-8 binaries and preserves them.
+        assert!(!remove_shell_command(&home, &state).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), elf_like);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

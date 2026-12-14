@@ -18,7 +18,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
-    process::{Child, ExitCode},
+    process::{Child, Command, ExitCode},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -31,13 +31,19 @@ pub fn run(state: &Path, endpoint: &Endpoint) -> ExitCode {
     let Ok(Some(lock)) = Lock::take(state, endpoint) else {
         return ExitCode::SUCCESS;
     };
+    lock.write_pid();
     let Some(socket) = endpoint.unix_socket() else {
         return ExitCode::SUCCESS;
     };
     let Some(stop) = stop_on_signals() else {
         return ExitCode::SUCCESS;
     };
-    let _ipc = crate::ipc::start(state, endpoint).ok();
+    let ipc = crate::ipc::start(state, endpoint).ok();
+    let executable = crate::collaboration_executable().ok().and_then(|raw| {
+        let path = PathBuf::from(raw);
+        let id = file_identity(&path)?;
+        Some((path, id))
+    });
     let server = Socket {
         path: socket.to_owned(),
         state: state.to_owned(),
@@ -53,6 +59,8 @@ pub fn run(state: &Path, endpoint: &Endpoint) -> ExitCode {
             state,
             endpoint,
             workers,
+            ipc,
+            executable,
         },
         &Away::REX,
     );
@@ -80,7 +88,11 @@ impl Workers {
 
     /// Waits for `worker` in a thread, so it never stays a zombie.
     pub(crate) fn reap(&self, worker: Child) {
-        self.wait_for(worker.id().cast_signed());
+        if let Ok(pid) = libc::pid_t::try_from(worker.id())
+            && pid > 0
+        {
+            self.wait_for(pid);
+        }
     }
 
     /// Waits for `pid`, a child of this process, in a thread. A pid already
@@ -100,7 +112,6 @@ impl Workers {
     }
 
     /// The live workers, as `INHERITED_WORKERS` spells them.
-    #[cfg(test)]
     pub(crate) fn live(&self) -> String {
         lock(&self.0)
             .iter()
@@ -127,6 +138,26 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Builds the detached `rex bridge` command for `endpoint`.
+///
+/// The bridge is a long-lived daemon that outlives its starter (including `Stop`
+/// hooks running with `NAMEDROP_REX_TIMEOUT_MS=250`), so it scrubs caller
+/// timeouts via [`Starter::DetachedWorker`].
+///
+/// # Errors
+/// Returns an error if the collaboration executable path cannot be resolved.
+pub fn bridge_command(state: &Path, endpoint: &Endpoint) -> Result<Command, String> {
+    let executable = crate::collaboration_executable()?;
+    let mut command = daemon::command(
+        Path::new(&executable),
+        Scope::Endpoint(endpoint),
+        Starter::DetachedWorker,
+    );
+    command.args(["rex", "bridge", "--endpoint", &endpoint.key]);
+    Locator::StateDir.pass(&mut command, Name::of(endpoint.kind), state);
+    Ok(command)
+}
+
 /// Starts the bridge for `endpoint` unless one holds its lock, and says
 /// whether it started one. The Rex runtime builder calls it, so any
 /// Namedrop command or hook in a Rex block starts its server's bridge.
@@ -137,14 +168,7 @@ pub fn ensure(state: &Path, endpoint: &Endpoint) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let executable = crate::collaboration_executable()?;
-    let mut command = daemon::command(
-        Path::new(&executable),
-        Scope::Endpoint(endpoint),
-        Starter::Caller,
-    );
-    command.args(["rex", "bridge", "--endpoint", &endpoint.key]);
-    Locator::StateDir.pass(&mut command, Name::of(endpoint.kind), state);
+    let mut command = bridge_command(state, endpoint)?;
     let mut bridge = command.spawn().map_err(|error| error.to_string())?;
     // A long-lived starter, such as a status worker, reaps the bridge when it
     // exits instead of keeping a zombie.
@@ -180,6 +204,15 @@ impl Lock {
         Ok(file.try_lock().is_ok().then_some(Self { file, path }))
     }
 
+    fn write_pid(&self) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = &self.file;
+        if file.set_len(0).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+            let _ = writeln!(file, "{}", std::process::id());
+            let _ = file.flush();
+        }
+    }
+
     /// Whether the path still names the locked file. Once the state
     /// directory is deleted or replaced, another bridge could lock the new
     /// path, so this one stops.
@@ -189,6 +222,131 @@ impl Lock {
             (Ok(path), Ok(file)) => (path.dev(), path.ino()) == (file.dev(), file.ino()),
             _ => false,
         }
+    }
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    meta.is_file().then_some((meta.dev(), meta.ino()))
+}
+
+/// Restarts a running bridge for `endpoint` if its executable on disk has been
+/// replaced or deleted (for example by `sh scripts/install.sh`). Returns
+/// `Ok(false)` when no bridge is running or an up-to-date bridge is already
+/// running.
+///
+/// # Errors
+/// Returns an error if restarting the bridge via [`ensure`] fails.
+pub fn restart_if_stale(state: &Path, endpoint: &Endpoint) -> Result<bool, String> {
+    let lock_path = state
+        .join("rex-bridge")
+        .join(format!("{}.lock", scope(endpoint)));
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return Ok(false);
+    };
+    if file.try_lock().is_ok() {
+        return Ok(false);
+    }
+    drop(file);
+    let Some(pid) = read_bridge_pid(state, endpoint) else {
+        return Ok(false);
+    };
+    if !is_same_uid_namedrop_process(pid) || !is_bridge_stale(pid) {
+        return Ok(false);
+    }
+    // SAFETY: `pid` is a validated positive `pid_t > 1` belonging to a same-UID
+    // `namedrop` process other than self.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Some(lock)) = Lock::take(state, endpoint) {
+            drop(lock);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ensure(state, endpoint)
+}
+
+fn read_bridge_pid(state: &Path, endpoint: &Endpoint) -> Option<libc::pid_t> {
+    let self_pid = libc::pid_t::try_from(std::process::id()).ok()?;
+    let lock_path = state
+        .join("rex-bridge")
+        .join(format!("{}.lock", scope(endpoint)));
+    if let Ok(text) = fs::read_to_string(lock_path)
+        && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+        && pid > 1
+        && pid != self_pid
+    {
+        return Some(pid);
+    }
+    // Once older PID-less bridge binaries are no longer deployed, remove the
+    // `<state>/ipc.sock` fallback or scope `ipc.sock` per endpoint hash.
+    let ipc_path = crate::settings::ipc_socket_path(state);
+    let stream = std::os::unix::net::UnixStream::connect(ipc_path).ok()?;
+    let pid = libc::pid_t::try_from(crate::mux::rex::peer_pid(&stream).ok()?).ok()?;
+    (pid > 1 && pid != self_pid).then_some(pid)
+}
+
+fn is_same_uid_namedrop_process(pid: libc::pid_t) -> bool {
+    let Ok(self_pid) = libc::pid_t::try_from(std::process::id()) else {
+        return false;
+    };
+    if pid <= 1 || pid == self_pid {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            return false;
+        };
+        if comm.trim() != "namedrop" {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(format!("/proc/{pid}")) else {
+            return false;
+        };
+        // SAFETY: `geteuid()` is always safe to call.
+        meta.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn is_bridge_stale(pid: libc::pid_t) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let exe_link = PathBuf::from(format!("/proc/{pid}/exe"));
+        let Ok(target) = fs::read_link(&exe_link) else {
+            return true;
+        };
+        if target
+            .to_str()
+            .is_some_and(|text| text.ends_with(" (deleted)"))
+        {
+            return true;
+        }
+        let Some(current_id) = crate::collaboration_executable()
+            .ok()
+            .and_then(|path| file_identity(Path::new(&path)))
+        else {
+            return true;
+        };
+        file_identity(&exe_link) != Some(current_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -232,12 +390,16 @@ trait Host {
     fn spawn(&mut self, space: &SpaceId) -> Result<Child, String>;
     /// The workers that have not been reaped yet.
     fn workers(&self) -> &Workers;
+    /// Replaces this bridge image in place when the installed binary changed.
+    fn reexec_if_replaced(&mut self) {}
 }
 
 struct Processes<'a> {
     state: &'a Path,
     endpoint: &'a Endpoint,
     workers: Workers,
+    ipc: Option<crate::ipc::ServerHandle>,
+    executable: Option<(PathBuf, (u64, u64))>,
 }
 
 impl Host for Processes<'_> {
@@ -247,6 +409,26 @@ impl Host for Processes<'_> {
 
     fn workers(&self) -> &Workers {
         &self.workers
+    }
+
+    fn reexec_if_replaced(&mut self) {
+        use std::os::unix::process::CommandExt;
+        let Some((path, initial_id)) = &self.executable else {
+            return;
+        };
+        let Some(current_id) = file_identity(path) else {
+            return;
+        };
+        if current_id == *initial_id || !path.is_file() {
+            return;
+        }
+        drop(self.ipc.take());
+        let mut cmd = std::process::Command::new(path);
+        cmd.args(["rex", "bridge", "--endpoint", &self.endpoint.key]);
+        Locator::StateDir.pass(&mut cmd, Name::of(self.endpoint.kind), self.state);
+        cmd.env(INHERITED_WORKERS, self.workers.live());
+        let _ = cmd.exec();
+        self.ipc = crate::ipc::start(self.state, self.endpoint).ok();
     }
 }
 
@@ -356,10 +538,11 @@ fn serve(
                         return;
                     }
                     let now = Instant::now();
-                    if pending.due().is_some_and(|due| due <= now)
-                        && !flush(state, endpoint, &mut pending, host, lock)
-                    {
-                        return;
+                    if pending.due().is_some_and(|due| due <= now) {
+                        host.reexec_if_replaced();
+                        if !flush(state, endpoint, &mut pending, host, lock) {
+                            return;
+                        }
                     }
                     let within = pending
                         .due()
@@ -367,12 +550,15 @@ fn serve(
                     match stream.next(within) {
                         Next::Event(event) => pending.note(event, Instant::now()),
                         Next::Ended(_) => {
+                            host.reexec_if_replaced();
                             if !flush(state, endpoint, &mut pending, host, lock) {
                                 return;
                             }
                             break;
                         }
-                        _ => {}
+                        _ => {
+                            host.reexec_if_replaced();
+                        }
                     }
                 }
                 opened.elapsed() < away.steady
@@ -435,8 +621,14 @@ fn flush(
             }
             queued = true;
         }
-        if queued && let Ok(worker) = host.spawn(&space) {
-            host.workers().reap(worker);
+        if queued {
+            match host.spawn(&space) {
+                Ok(worker) => host.workers().reap(worker),
+                Err(_) => {
+                    pending.note(MuxEvent::Resync(space.clone()), Instant::now());
+                    pending.wait_until(retry);
+                }
+            }
         }
     }
     true

@@ -258,6 +258,15 @@ pub fn resolve_session(claim: &SessionClaim) -> Option<&AgentSessionId> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Incarnation(pub String);
 
+/// Provenance for a same-process conversation rollover (for example `agy`
+/// `/new` or `/clear`), populated only when the live foreground and bound agent
+/// incarnation match the previous session's binding for the same runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SameProcessRollover {
+    pub runtime: AgentRuntime,
+    pub previous_session: AgentSessionId,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaneFacts {
     pub id: PaneId,
@@ -278,6 +287,10 @@ pub struct PaneFacts {
     /// When it did, a missing session means none runs. When it did not, a
     /// missing session means nothing is known.
     pub reports_session: bool,
+    /// The immediately preceding session bound by the exact same live
+    /// foreground and agent process incarnation in this pane, when that process
+    /// started a fresh conversation (for example `agy` `/new` or `/clear`).
+    pub same_process_rollover: Option<SameProcessRollover>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

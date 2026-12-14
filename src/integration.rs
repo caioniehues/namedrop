@@ -1246,7 +1246,38 @@ fn authorized_delivery_session(
 
 /// Dispatch could not confirm these reached the pane, so their text may have
 /// landed with no details. They are not this session's to settle.
-const HELD_GUIDANCE: &str = "Namedrop could not confirm these deliveries reached this pane, so they are held. A prompt naming one of these ids may have landed anyway. Do not act on it or settle it: the person decides with `delivery cancel-held` or a retry. Tell the person it arrived.";
+const HELD_GUIDANCE: &str = "Namedrop could not confirm these deliveries reached this pane, so they are held. A prompt naming one of these ids may have landed anyway. Do not act on it or try to settle it via `namedrop_reply`: a held attempt cannot accept a bound reply, and the person decides with `delivery cancel-held` or a retry. Tell the person it arrived.";
+
+fn held_inbox_section(
+    transaction: &crate::StateTransaction<'_>,
+    namespace: &StateNamespace,
+    address_id: &PaneAddressId,
+) -> Result<Option<Value>, crate::StoreError> {
+    let attempts: Vec<Value> = transaction
+        .held_deliveries(namespace)?
+        .into_iter()
+        .filter(|item| item.address_id == *address_id)
+        .map(|item| {
+            json!({
+                "attempt_id": item.attempt_id,
+                "delivery_id": item.delivery_id,
+                "address_id": item.address_id,
+                "alias": item.alias,
+                "message_id": item.message_id,
+                "thread_id": item.thread_id,
+            })
+        })
+        .collect();
+    let nonces = transaction.held_pointers_for_address(namespace, address_id)?;
+    if attempts.is_empty() && nonces.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "attempts": attempts,
+        "nonces": nonces,
+        "guidance": HELD_GUIDANCE,
+    })))
+}
 
 /// Reconstructs the Delivery Envelopes the calling pane's exact registered Agent
 /// Session still owes, so losing a delivery prompt is recoverable in profile.
@@ -1264,14 +1295,57 @@ where
     I: crate::IdGenerator,
 {
     let _: DeliveryInboxInput = serde_json::from_value(input).map_err(crate::input_schema_error)?;
-    with_outstanding_envelopes(runtime, |transaction, namespace, session, envelopes| {
-        let mut inbox = json!({"envelopes": envelopes});
-        let held = transaction.held_pointers_for_session(namespace, session)?;
-        if !held.is_empty() {
-            inbox["held"] = json!({"nonces": held, "guidance": HELD_GUIDANCE});
-        }
-        Ok(inbox)
-    })
+    let discovered = integration_discovery(runtime)?;
+    let namespace = discovered.namespace(runtime.session_socket_id);
+    let pane_id = runtime
+        .current_pane_id
+        .ok_or_else(|| "the current Rex pane is required for delivery.inbox".to_owned())?;
+    let tool = IntegrationToolInvocation::new(
+        collaboration_executable()?,
+        tool_environment(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            &discovered.workspace_id,
+            pane_id,
+        ),
+    );
+    let mut store = StateStore::open(runtime.state_directory).map_err(|error| error.to_string())?;
+    store
+        .transaction(|transaction| {
+            match authorized_delivery_session(transaction, &namespace, &discovered, pane_id) {
+                Ok((address_id, agent_session_id)) => {
+                    let envelopes = transaction
+                        .outstanding_delivery_attempts(&namespace, &address_id, &agent_session_id)?
+                        .iter()
+                        .map(|attempt_id| {
+                            transaction.delivery_envelope(&namespace, attempt_id, tool.clone())
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut inbox = json!({"envelopes": envelopes});
+                    if let Some(held) = held_inbox_section(transaction, &namespace, &address_id)? {
+                        inbox["held"] = held;
+                    }
+                    Ok(inbox)
+                }
+                Err(auth_error) => {
+                    // On a cold or unregistered pane that already has held deliveries,
+                    // surface the read-only `held` section instead of failing opaque
+                    // while still withholding exact-session `envelopes`.
+                    if let Ok(address) = transaction.routing_author_for_pane(&namespace, pane_id)
+                        && let Some(held) =
+                            held_inbox_section(transaction, &namespace, &address.address_id)?
+                    {
+                        return Ok(json!({
+                            "envelopes": [],
+                            "held": held,
+                            "inbox_note": auth_error.to_string(),
+                        }));
+                    }
+                    Err(auth_error)
+                }
+            }
+        })
+        .map_err(|error| error.to_string())
 }
 
 /// What a submitted prompt carries. The hook only selects with it; everything
@@ -1295,7 +1369,7 @@ where
     C: crate::Clock,
     I: crate::IdGenerator,
 {
-    with_outstanding_envelopes(runtime, |transaction, namespace, _, envelopes| {
+    with_outstanding_envelopes(runtime, |transaction, namespace, _, _, envelopes| {
         let Some(first) = envelopes.first() else {
             return Ok(None);
         };
@@ -1346,7 +1420,7 @@ pub(crate) struct AuthenticatedDelivery {
 /// prints would attest and arm the dispatch again.
 pub(crate) fn authenticate_delivery_prompt<M, C, I>(
     carried: &CarriedDelivery<'_>,
-    _submitted_session: Option<&str>,
+    submitted_session: Option<&str>,
     runtime: &LifecycleRuntime<'_, M, C, I>,
 ) -> Option<AuthenticatedDelivery>
 where
@@ -1354,52 +1428,371 @@ where
     C: crate::Clock,
     I: crate::IdGenerator,
 {
-    with_outstanding_envelopes(runtime, |transaction, namespace, session, envelopes| {
-        for outstanding in envelopes {
-            let attempt_id = &outstanding.control.attempt_id;
-            let value = serde_json::to_value(&outstanding)
-                .map_err(|error| crate::StoreError::invalid_input(error.to_string()))?;
-            let leftover = match carried {
-                CarriedDelivery::Envelope { envelope, leftover } => (value == *envelope
-                    && transaction
+    let direct =
+        with_outstanding_envelopes(runtime, |transaction, namespace, _, session, envelopes| {
+            for outstanding in envelopes {
+                let attempt_id = &outstanding.control.attempt_id;
+                let value = serde_json::to_value(&outstanding)
+                    .map_err(|error| crate::StoreError::invalid_input(error.to_string()))?;
+                let leftover = match carried {
+                    CarriedDelivery::Envelope { envelope, leftover } => (value == *envelope
+                        && transaction
+                            .delivery_pointer(namespace, attempt_id)?
+                            .is_none())
+                    .then_some(*leftover),
+                    CarriedDelivery::Pointer { text, outside } => transaction
                         .delivery_pointer(namespace, attempt_id)?
-                        .is_none())
-                .then_some(*leftover),
-                CarriedDelivery::Pointer { text, outside } => transaction
-                    .delivery_pointer(namespace, attempt_id)?
-                    .filter(|pointer| !pointer.presented)
-                    .and_then(|pointer| crate::pointer::prompt(&value, &pointer))
-                    .and_then(|expected| {
-                        crate::pointer::strip_matching(text, &expected)
-                            .map(|before| *outside || !before.trim().is_empty())
-                    }),
+                        .filter(|pointer| !pointer.presented)
+                        .and_then(|pointer| crate::pointer::prompt(&value, &pointer))
+                        .and_then(|expected| {
+                            crate::pointer::strip_matching(text, &expected)
+                                .map(|before| *outside || !before.trim().is_empty())
+                        }),
+                };
+                let Some(leftover) = leftover else {
+                    continue;
+                };
+                let pointer = matches!(carried, CarriedDelivery::Pointer { .. });
+                if pointer {
+                    transaction.mark_pointer_presented(
+                        namespace,
+                        attempt_id,
+                        runtime.clock.now_unix_ms(),
+                    )?;
+                }
+                return Ok(Some(AuthenticatedDelivery {
+                    kind: DeliveryKind::of(&outstanding.control),
+                    answers: transaction.own_message_answered(namespace, attempt_id)?,
+                    relayed: transaction.relays_to_person(namespace, attempt_id)?,
+                    control: pointer.then(|| outstanding.control.clone()),
+                    leftover,
+                    envelope: value,
+                    agent_session_id: session.clone(),
+                    namespace: namespace.clone(),
+                }));
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten();
+    if direct.is_some() {
+        return direct;
+    }
+    let CarriedDelivery::Pointer { text, outside } = carried else {
+        return None;
+    };
+    claim_agy_rollover_pointer(text, *outside, submitted_session, runtime)
+}
+
+struct VerifiedAgyRollover {
+    namespace: StateNamespace,
+    workspace_id: String,
+    live_session: AgentSessionId,
+    previous_session: AgentSessionId,
+    agent_status: Option<crate::mux::AgentState>,
+}
+
+fn verify_agy_rollover<M, C, I>(
+    submitted: &str,
+    pane_id: &str,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Option<VerifiedAgyRollover>
+where
+    M: crate::mux::Mux,
+    C: crate::Clock,
+    I: crate::IdGenerator,
+{
+    let discovered = integration_discovery(runtime).ok()?;
+    let pane = discovered
+        .panes
+        .iter()
+        .find(|pane| pane.pane_id == pane_id)?;
+    let live_session = pane.agent_session_id()?.clone();
+    if submitted != live_session.as_str() {
+        return None;
+    }
+    let previous_session = pane.same_process_rollover_from(AgentRuntime::Agy)?.clone();
+    if previous_session == live_session {
+        return None;
+    }
+    Some(VerifiedAgyRollover {
+        namespace: discovered.namespace(runtime.session_socket_id),
+        workspace_id: discovered.workspace_id,
+        live_session,
+        previous_session,
+        agent_status: pane.agent_status.clone(),
+    })
+}
+
+/// Claims an unpresented pointer wake that started a fresh `agy` conversation
+/// inside the exact same foreground + agent process incarnation (for example
+/// after `/new` or `/clear`), verifying the full reconstructed pointer prompt
+/// before superseding the pre-rollover attempt onto the new session.
+fn claim_agy_rollover_pointer<M, C, I>(
+    text: &str,
+    outside: bool,
+    submitted_session: Option<&str>,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Option<AuthenticatedDelivery>
+where
+    M: crate::mux::Mux,
+    C: crate::Clock,
+    I: crate::IdGenerator,
+{
+    let submitted = submitted_session.map(str::trim).filter(|s| !s.is_empty())?;
+    // Never create a state database for an unactivated workspace.
+    StateStore::open_read_only(runtime.state_directory)
+        .ok()
+        .flatten()?;
+    let pane_id = runtime.current_pane_id?;
+    let VerifiedAgyRollover {
+        namespace,
+        workspace_id,
+        live_session,
+        previous_session,
+        agent_status,
+    } = verify_agy_rollover(submitted, pane_id, runtime)?;
+    let executable = collaboration_executable().ok()?;
+    let tool = IntegrationToolInvocation::new(
+        executable,
+        tool_environment(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            &workspace_id,
+            pane_id,
+        ),
+    );
+    let now_ms = runtime.clock.now_unix_ms();
+    let mut store = StateStore::open(runtime.state_directory).ok()?;
+    let claimed = store
+        .transaction(|transaction| {
+            let address = transaction.routing_author_for_pane(&namespace, pane_id)?;
+            let Some(candidate) = transaction.active_unpresented_pointer_attempt(
+                &namespace,
+                &address.address_id,
+                &previous_session,
+                AgentRuntime::Agy,
+            )?
+            else {
+                return Ok(None);
             };
-            let Some(leftover) = leftover else {
-                continue;
+            let old_envelope =
+                transaction.delivery_envelope(&namespace, &candidate.attempt_id, tool.clone())?;
+            let old_value = serde_json::to_value(&old_envelope)
+                .map_err(|error| crate::StoreError::invalid_input(error.to_string()))?;
+            let Some(pointer) = transaction
+                .delivery_pointer(&namespace, &candidate.attempt_id)?
+                .filter(|pointer| !pointer.presented)
+            else {
+                return Ok(None);
             };
-            let pointer = matches!(carried, CarriedDelivery::Pointer { .. });
-            if pointer {
-                transaction.mark_pointer_presented(
-                    namespace,
-                    attempt_id,
-                    runtime.clock.now_unix_ms(),
+            let Some(expected) = crate::pointer::prompt(&old_value, &pointer) else {
+                return Ok(None);
+            };
+            let Some(before) = crate::pointer::strip_matching(text, &expected) else {
+                return Ok(None);
+            };
+            let leftover = outside || !before.trim().is_empty();
+            if transaction.integration_package_failed(&namespace, AgentRuntime::Agy)? {
+                return Ok(None);
+            }
+            let effective_now_ms = now_ms
+                .max(transaction.observation_timestamp_floor(&namespace, &address.address_id)?);
+            let attribution = MutationAttribution::new(
+                crate::ActorKind::Plugin,
+                "namedrop-agy-rollover",
+                effective_now_ms,
+            );
+            if address.agent_session_id.as_ref() != Some(&live_session) {
+                let status = agent_status
+                    .as_ref()
+                    .map_or("working", crate::mux::AgentState::as_str);
+                transaction.observe_agent_session(
+                    &namespace,
+                    &format!(
+                        "{}-{}",
+                        runtime.ids.next_id("observation"),
+                        address.address_id.as_str()
+                    ),
+                    &address.address_id,
+                    &live_session,
+                    status,
+                    &attribution,
                 )?;
             }
-            return Ok(Some(AuthenticatedDelivery {
-                kind: DeliveryKind::of(&outstanding.control),
-                answers: transaction.own_message_answered(namespace, attempt_id)?,
-                relayed: transaction.relays_to_person(namespace, attempt_id)?,
-                control: pointer.then(|| outstanding.control.clone()),
+            if transaction
+                .active_integration_registration(&namespace, &address.address_id, &live_session)?
+                .is_none()
+            {
+                let registration_id = runtime.ids.next_id("integration-registration");
+                let nonce = runtime.ids.next_id("registration-nonce");
+                let challenge = transaction.issue_integration_challenge(
+                    &namespace,
+                    &registration_id,
+                    &address.address_id,
+                    AgentRuntime::Agy,
+                    &nonce,
+                    &attribution,
+                )?;
+                transaction.complete_integration_registration(
+                    &namespace,
+                    &address.address_id,
+                    &live_session,
+                    AgentRuntime::Agy,
+                    INTEGRATION_PROTOCOL_VERSION,
+                    &challenge.nonce,
+                    complete_capability_profile(),
+                    &attribution,
+                )?;
+            }
+            let new_attempt_id = DeliveryAttemptId::new(runtime.ids.next_id("delivery-attempt"));
+            transaction.claim_rollover_pointer_attempt(
+                &namespace,
+                &candidate.attempt_id,
+                &new_attempt_id,
+                &live_session,
+                &attribution,
+            )?;
+            let new_envelope =
+                transaction.delivery_envelope(&namespace, &new_attempt_id, tool.clone())?;
+            let new_value = serde_json::to_value(&new_envelope)
+                .map_err(|error| crate::StoreError::invalid_input(error.to_string()))?;
+            let authenticated = AuthenticatedDelivery {
+                kind: DeliveryKind::of(&new_envelope.control),
+                answers: transaction.own_message_answered(&namespace, &new_attempt_id)?,
+                relayed: transaction.relays_to_person(&namespace, &new_attempt_id)?,
+                control: Some(new_envelope.control),
                 leftover,
-                envelope: value,
-                agent_session_id: session.clone(),
+                envelope: new_value,
+                agent_session_id: live_session.clone(),
                 namespace: namespace.clone(),
-            }));
+            };
+            Ok(Some((
+                authenticated,
+                candidate.attempt_id,
+                candidate.binding_id,
+                candidate.state,
+                new_attempt_id,
+            )))
+        })
+        .ok()
+        .flatten()?;
+    let (authenticated, old_attempt_id, binding_id, old_state, new_attempt_id) = claimed;
+    let expected_owner = crate::pane_effects::InputOwner::delivery(
+        &namespace,
+        &old_attempt_id,
+        &binding_id,
+        &previous_session,
+    );
+    let replacement_owner = crate::pane_effects::InputOwner::delivery(
+        &namespace,
+        &new_attempt_id,
+        &binding_id,
+        &live_session,
+    );
+    // While `Dispatching`, the dispatcher still holds the pane flock and will
+    // atomically record the replacement marker once `effects.prompt` finishes;
+    // avoid waiting on it here. Once `Submitted`/`Acknowledged`, wait briefly
+    // so a microsecond drop race with the dispatcher still updates the marker.
+    let flock_timeout = if old_state == crate::DeliveryState::Dispatching {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(200)
+    };
+    crate::pane_effects::PaneEffects::rebind_delivery_owner_if_matching(
+        runtime.state_directory,
+        runtime.session_socket_id,
+        pane_id,
+        &expected_owner,
+        &replacement_owner,
+        flock_timeout,
+    );
+    Some(authenticated)
+}
+
+/// Holds an active unpresented `agy` pointer attempt from the pane's previous
+/// same-process conversation when the new conversation starts a turn whose
+/// prompt did not match that pointer (for example a mismatched nonce or an
+/// unrelated human prompt).
+pub(crate) fn hold_unclaimed_rollover_attempt<M, C, I>(
+    submitted_session: Option<&str>,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) where
+    M: crate::mux::Mux,
+    C: crate::Clock,
+    I: crate::IdGenerator,
+{
+    let Some(submitted) = submitted_session.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(pane_id) = runtime.current_pane_id else {
+        return;
+    };
+    let Ok(Some(mut read_store)) = StateStore::open_read_only(runtime.state_directory) else {
+        return;
+    };
+    let has_candidate = read_store
+        .transaction(|transaction| {
+            transaction.has_unpresented_rollover_candidate_for_pane(
+                runtime.session_socket_id,
+                runtime.workspace_id,
+                pane_id,
+                submitted,
+                AgentRuntime::Agy,
+            )
+        })
+        .unwrap_or(false);
+    drop(read_store);
+    if !has_candidate {
+        return;
+    }
+    let Some(VerifiedAgyRollover {
+        namespace,
+        previous_session,
+        ..
+    }) = verify_agy_rollover(submitted, pane_id, runtime)
+    else {
+        return;
+    };
+    let Ok(mut store) = StateStore::open(runtime.state_directory) else {
+        return;
+    };
+    let attribution = MutationAttribution::new(
+        crate::ActorKind::Plugin,
+        "namedrop-agy-rollover",
+        runtime.clock.now_unix_ms(),
+    );
+    let _ = store.transaction(|transaction| {
+        let address = transaction.routing_author_for_pane(&namespace, pane_id)?;
+        let Some(candidate) = transaction.active_unpresented_pointer_attempt(
+            &namespace,
+            &address.address_id,
+            &previous_session,
+            AgentRuntime::Agy,
+        )?
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            candidate.state,
+            crate::DeliveryState::Submitted | crate::DeliveryState::Acknowledged
+        ) {
+            return Ok(());
         }
-        Ok(None)
-    })
-    .ok()
-    .flatten()
+        transaction.transition_delivery_attempt(
+            &namespace,
+            &candidate.attempt_id,
+            crate::DeliveryState::Held,
+            &attribution,
+        )?;
+        transaction.open_delivery_attempt_attention(
+            &namespace,
+            &candidate.attempt_id,
+            "Delivery attempt requires attention after entering Held: the pane's new agy conversation started with a prompt that did not match the pending delivery pointer.",
+            &attribution,
+        )?;
+        Ok(())
+    });
 }
 
 fn with_outstanding_envelopes<M, C, I, T>(
@@ -1407,6 +1800,7 @@ fn with_outstanding_envelopes<M, C, I, T>(
     read: impl FnOnce(
         &crate::StateTransaction<'_>,
         &StateNamespace,
+        &crate::PaneAddressId,
         &AgentSessionId,
         Vec<DeliveryEnvelope>,
     ) -> Result<T, crate::StoreError>,
@@ -1442,7 +1836,13 @@ where
                     transaction.delivery_envelope(&namespace, attempt_id, tool.clone())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            read(transaction, &namespace, &agent_session_id, envelopes)
+            read(
+                transaction,
+                &namespace,
+                &address_id,
+                &agent_session_id,
+                envelopes,
+            )
         })
         .map_err(|error| error.to_string())
 }
@@ -2333,15 +2733,23 @@ fn delivery_inputs(
 }
 
 pub fn collaboration_executable() -> Result<String, String> {
-    std::env::current_exe()
-        .map_err(|error| {
-            format!("could not resolve the running collaboration executable: {error}")
-        })?
-        .into_os_string()
-        .into_string()
-        .map_err(|executable| {
-            format!("collaboration executable path is not valid UTF-8: {executable:?}")
-        })
+    let raw = std::env::current_exe().map_err(|error| {
+        format!("could not resolve the running collaboration executable: {error}")
+    })?;
+    resolve_executable_path(raw)
+}
+
+fn resolve_executable_path(raw: std::path::PathBuf) -> Result<String, String> {
+    let executable = raw.into_os_string().into_string().map_err(|executable| {
+        format!("collaboration executable path is not valid UTF-8: {executable:?}")
+    })?;
+    #[cfg(target_os = "linux")]
+    if let Some(stripped) = executable.strip_suffix(" (deleted)")
+        && Path::new(stripped).is_file()
+    {
+        return Ok(stripped.to_owned());
+    }
+    Ok(executable)
 }
 
 /// The Context Grant a send-with-context activated for this envelope's exact
@@ -2624,3 +3032,31 @@ impl DeliveryEnvelope {
 #[cfg(test)]
 #[path = "integration_tests.rs"]
 mod command_guidance_tests;
+
+#[cfg(test)]
+mod executable_tests {
+    use super::resolve_executable_path;
+    use std::{fs, path::PathBuf};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_executable_path_strips_linux_deleted_suffix_when_replacement_exists() {
+        let dir = std::env::temp_dir().join(format!("nd-exe-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("namedrop");
+        fs::write(&bin, b"binary").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(
+            resolve_executable_path(deleted).unwrap(),
+            bin.to_string_lossy()
+        );
+
+        let missing = PathBuf::from(format!("{} (deleted)", dir.join("missing").display()));
+        assert_eq!(
+            resolve_executable_path(missing.clone()).unwrap(),
+            missing.to_string_lossy()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

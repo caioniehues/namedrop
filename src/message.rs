@@ -428,6 +428,8 @@ struct SendInput {
     source: String,
     #[serde(default = "human_actor")]
     author_kind: ActorKind,
+    #[serde(default)]
+    urgent: bool,
     context: Option<MessageContextInput>,
     #[serde(flatten)]
     tracking: crate::coordination::TrackingInput,
@@ -533,6 +535,7 @@ struct MessageOperationInput {
     in_reply_to: Option<crate::MessageId>,
     disposition_attempt_id: Option<crate::DeliveryAttemptId>,
     context: Option<MessageContextInput>,
+    urgent: bool,
     request_context: bool,
     decline_context_request: Option<ContextGrantId>,
     tracking: crate::coordination::TrackingInput,
@@ -584,6 +587,13 @@ pub fn validate_message_input(operation: &str, input: Value) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) enum PromptInterceptSendError {
+    /// Confirmed pre-send miss (not a Namedrop mention, unknown alias, or unknown workspace).
+    KnownMiss(String),
+    /// Refused real-peer route, malformed mention, store error, or runtime/mux failure.
+    Ambiguous(String),
+}
+
 pub fn execute_message_operation<M, C, I>(
     operation: &str,
     input: Value,
@@ -594,32 +604,144 @@ where
     C: crate::Clock,
     I: crate::IdGenerator,
 {
-    execute_message_operation_inner(operation, input, runtime)
-        .map_err(|error| runtime.mux.endpoint().kind.authored_error(error))
+    execute_message_operation_inner(operation, input, runtime).map_err(|error| {
+        runtime
+            .mux
+            .endpoint()
+            .kind
+            .authored_error(error.to_string())
+    })
+}
+
+pub(crate) fn execute_prompt_intercept_send<M, C, I>(
+    input: Value,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, PromptInterceptSendError>
+where
+    M: crate::mux::Mux,
+    C: crate::Clock,
+    I: crate::IdGenerator,
+{
+    execute_message_operation_inner("send", input, runtime).map_err(|error| {
+        let authored = runtime
+            .mux
+            .endpoint()
+            .kind
+            .authored_error(error.to_string());
+        match error {
+            SendError::NotAMention
+            | SendError::Refused(
+                RouteRefusal::UnknownMention { .. } | RouteRefusal::UnknownWorkspace { .. },
+            ) => PromptInterceptSendError::KnownMiss(authored),
+            SendError::Refused(_)
+            | SendError::Input(_)
+            | SendError::Store(_)
+            | SendError::Failed(_) => PromptInterceptSendError::Ambiguous(authored),
+        }
+    })
 }
 
 fn execute_message_operation_inner<M, C, I>(
     operation: &str,
     input: Value,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-) -> Result<Value, String>
+) -> Result<Value, SendError>
 where
     M: crate::mux::Mux,
     C: crate::Clock,
     I: crate::IdGenerator,
 {
-    let input = parse_operation_input(operation, input)?;
+    let input = parse_operation_input(operation, input).map_err(SendError::Input)?;
     let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
     if operation == "send"
         && let Some(scope) = scope_without_mention(&input.source)
     {
-        return Err(workspace_prompt_refusal(scope, runtime, &workspaces).to_string());
+        return Err(workspace_prompt_refusal(scope, runtime, &workspaces));
     }
-    let input = prepare_source_message(input)?;
-    let author_pane = pane_author(runtime)?;
-    persist_prepared_message_operation(input, author_pane, runtime, &workspaces)
-        .map(|(receipt, _)| receipt)
-        .map_err(|error| error.to_string())
+    let urgent = input.urgent;
+    let input = prepare_source_message(input).map_err(SendError::Input)?;
+    let urgent_body = input.parsed.body.clone();
+    let author_pane = pane_author(runtime).map_err(SendError::Failed)?;
+    let (mut receipt, _) =
+        persist_prepared_message_operation(input, author_pane, runtime, &workspaces)?;
+    if urgent && !receipt["idempotent_replay"].as_bool().unwrap_or(false) {
+        let notified = record_urgent_markers(runtime, &receipt, &urgent_body);
+        receipt["urgent"] = json!(true);
+        receipt["urgent_notified_sessions"] = json!(notified);
+    }
+    Ok(receipt)
+}
+
+/// Queue urgent mid-turn steer entries for every recipient address whose active
+/// agent session is recorded in the workspace state store.
+fn record_urgent_markers<M, C, I>(
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+    receipt: &Value,
+    body: &str,
+) -> Vec<String>
+where
+    M: crate::mux::Mux,
+    C: crate::Clock,
+    I: crate::IdGenerator,
+{
+    let discovered = match runtime.workspace_id {
+        Some(workspace_id) => discover_worktree_for_workspace(runtime.mux, workspace_id),
+        None => discover_worktree(runtime.mux, runtime.cwd),
+    };
+    let Ok(discovered) = discovered else {
+        return Vec::new();
+    };
+    let namespace = discovered.namespace(runtime.session_socket_id);
+    let Some(mut store) = StateStore::open_read_only(runtime.state_directory)
+        .ok()
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    let Ok(addresses) = store.transaction(|tx| tx.list_pane_addresses(&namespace)) else {
+        return Vec::new();
+    };
+    let sender_alias = runtime
+        .current_pane_id
+        .and_then(|pane| {
+            addresses
+                .iter()
+                .find(|addr| addr.pane_id.as_deref() == Some(pane))
+                .map(|addr| format!("@{}", addr.alias))
+        })
+        .unwrap_or_else(|| "a collaborator".to_owned());
+    let message_id = receipt["message_id"].as_str().map(str::to_owned);
+    let now_ms = runtime.clock.now_unix_ms();
+
+    let mut notified = Vec::new();
+    let Some(recipients) = receipt["recipients"].as_array() else {
+        return notified;
+    };
+    for recipient in recipients {
+        let Some(addr_id) = recipient["address_id"].as_str() else {
+            continue;
+        };
+        let Some(session) = addresses
+            .iter()
+            .find(|addr| addr.id.as_str() == addr_id)
+            .and_then(|addr| addr.agent_session_id.as_ref())
+        else {
+            continue;
+        };
+        let entry = crate::agy_hook::UrgentDelivery {
+            from: Some(sender_alias.clone()),
+            message_id: message_id.clone(),
+            attempt_id: None,
+            body: body.to_owned(),
+            sent_at_ms: Some(now_ms),
+        };
+        if crate::agy_hook::enqueue_urgent(runtime.state_directory, session.as_str(), &entry)
+            .is_ok()
+        {
+            notified.push(session.as_str().to_owned());
+        }
+    }
+    notified
 }
 
 fn pane_author<'a, M, C, I>(runtime: &LifecycleRuntime<'a, M, C, I>) -> Result<&'a str, String> {
@@ -1604,6 +1726,7 @@ fn parse_operation_input(operation: &str, input: Value) -> Result<MessageOperati
                 in_reply_to: None,
                 disposition_attempt_id: None,
                 context: input.context,
+                urgent: input.urgent,
                 request_context: false,
                 decline_context_request: None,
                 tracking: input.tracking,
@@ -1631,6 +1754,7 @@ fn parse_operation_input(operation: &str, input: Value) -> Result<MessageOperati
                     })
                     .transpose()?,
                 context: input.context,
+                urgent: false,
                 request_context: input.request_context,
                 tracking: input.tracking,
                 decline_context_request: input

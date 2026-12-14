@@ -1546,6 +1546,7 @@ fn ambiguous_binding_recovery_opens_one_attention_item_until_an_explicit_rebind(
                         }),
                         agent_status: Some(namedrop::mux::AgentState::Idle),
                         idle_state_label: None,
+                        same_process_rollover: None,
                     },
                     namedrop::DiscoveredPane {
                         pane_id: "pane-ambiguous".to_owned(),
@@ -1563,6 +1564,7 @@ fn ambiguous_binding_recovery_opens_one_attention_item_until_an_explicit_rebind(
                         }),
                         agent_status: Some(namedrop::mux::AgentState::Idle),
                         idle_state_label: None,
+                        same_process_rollover: None,
                     },
                 ],
                 &[],

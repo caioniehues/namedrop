@@ -4779,7 +4779,8 @@ impl StateTransaction<'_> {
     ) -> Result<Vec<InflightDeliveryAttempt>, StoreError> {
         let mut statement = self.transaction.prepare(
             "SELECT a.attempt_id, a.address_id, a.binding_id, s.state, b.active,
-                    b.pane_id, a.agent_session_id, a.created_at_ms, l.expires_at_ms
+                    b.pane_id, a.agent_session_id, a.created_at_ms, l.expires_at_ms,
+                    (s.pointer_nonce IS NOT NULL AND s.pointer_presented_at_ms IS NULL)
              FROM delivery_attempts a
              JOIN delivery_attempt_state s USING (
                  session_socket_id, worktree_id, attempt_id, address_id
@@ -4805,6 +4806,7 @@ impl StateTransaction<'_> {
                     agent_session_id: crate::AgentSessionId::new(row.get::<_, String>(6)?),
                     created_at_ms: from_i64(row.get(7)?)?,
                     lease_expires_at_ms: row.get::<_, Option<i64>>(8)?.map(from_i64).transpose()?,
+                    unpresented_pointer: row.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()
@@ -6933,7 +6935,7 @@ impl StateTransaction<'_> {
     /// Whether this runtime's Agent Integration package is durably recorded as
     /// failing to install. The structured attention source the refresh writes is
     /// the readiness record; nothing here reads its human-readable summary.
-    fn integration_package_failed(
+    pub(crate) fn integration_package_failed(
         &self,
         namespace: &StateNamespace,
         runtime: crate::AgentRuntime,

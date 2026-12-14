@@ -28,8 +28,9 @@ use super::{
 use crate::{SpaceId, WorktreeId};
 use agent::{Locality, Observed, pane_agent, shell_of};
 use binding::Bindings;
-pub(crate) use binding::{Caller, refusal};
+pub(crate) use binding::{BindingSnapshot, Caller, bound_agy_sessions, read_binding, refusal};
 use control::{Connection, Control, Fault, Limits, Narrower, Wire};
+pub(crate) use local::peer_pid;
 use serde_json::{Value, json};
 use std::{
     os::unix::net::UnixStream,
@@ -172,6 +173,83 @@ pub(crate) fn config_errors(reply: &Value) -> bool {
 pub(crate) fn claimed(socket: &Path, block: &str) -> Result<Claimed, String> {
     let wire = Socket::new(socket.to_owned(), Budget::ADAPTER_DEFAULT, Arc::default());
     claimed_over(&wire, socket, block).map_err(|error| error.to_string())
+}
+
+/// Verify that an IPC peer belongs to `block` on the Rex server at `socket`,
+/// bind `<state>/rex/sessions/<uuid>.json` for `session`/`runtime`, and return
+/// the block's Rex session (`space_id`).
+pub(crate) fn bind_ipc_session(
+    state: &Path,
+    socket: &Path,
+    block: &str,
+    peer_pid: u32,
+    session: &crate::AgentSessionId,
+    runtime: crate::AgentRuntime,
+    now_ms: u64,
+) -> Result<String, String> {
+    let claimed = claimed(socket, block)?;
+    bind_ipc_session_with(
+        state,
+        block,
+        peer_pid,
+        session,
+        runtime,
+        claimed,
+        &super::processes::ThisMachine,
+        now_ms,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal test seam injecting Claimed and LocalProcesses alongside peer metadata"
+)]
+fn bind_ipc_session_with(
+    state: &Path,
+    block: &str,
+    peer_pid: u32,
+    session: &crate::AgentSessionId,
+    runtime: crate::AgentRuntime,
+    claimed: Claimed,
+    local: &dyn LocalProcesses,
+    now_ms: u64,
+) -> Result<String, String> {
+    let ancestors: Vec<u32> = std::iter::once(peer_pid)
+        .chain(super::processes::ancestors(local, peer_pid))
+        .collect();
+    if peer_pid != claimed.child && !ancestors.contains(&claimed.child) {
+        return Err(format!(
+            "{block} does not run peer process {peer_pid}: its child {} is neither the peer nor an ancestor",
+            claimed.child
+        ));
+    }
+    let place = super::home::Place {
+        endpoint: claimed.endpoint,
+        space: Some(SpaceId::new(claimed.session.clone())),
+        pane: Some(PaneId::new(block)),
+        caller: Some(Box::new(claimed.caller.of(ancestors))),
+    };
+    place
+        .bind(state, session, runtime, local, now_ms)
+        .map_err(|error| describe_bind_refused(&error))?;
+    Ok(claimed.session)
+}
+
+fn describe_bind_refused(error: &super::home::BindRefused) -> String {
+    use super::home::BindRefused;
+    match error {
+        BindRefused::NotInGroup => "peer is not in the block's foreground process group".to_owned(),
+        BindRefused::Launcher => {
+            "peer runs behind a launcher rather than directly in the block".to_owned()
+        }
+        BindRefused::Runtime => "block status record names a different agent runtime".to_owned(),
+        BindRefused::NotAlive => "block foreground or peer process is not alive".to_owned(),
+        BindRefused::AlreadyBound => {
+            "block is already bound to its own foreground process".to_owned()
+        }
+        BindRefused::NoCaller => "could not prove which block the peer runs in".to_owned(),
+        BindRefused::Io(message) => format!("could not write session binding: {message}"),
+    }
 }
 
 /// `server.status` for the local proof, the block's session from
@@ -509,6 +587,7 @@ impl<W: Wire> RexMux<W> {
             idle_label: None,
             viewport_rows: None,
             reports_session: agent.reports_session,
+            same_process_rollover: agent.same_process_rollover,
         })
     }
 

@@ -282,6 +282,7 @@ fn a_prompt_reaches_a_scratch_pi_through_the_gate() {
         runtime: "pi".into(),
         session: "live-session".into(),
         bound_at_ms: 0,
+        previous_session: None,
     };
     let path = rex.bindings.path(block.as_str()).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -15,7 +15,7 @@ pub(super) struct LocalServer {
 /// Other systems name the peer by calls this code does not make, so no
 /// server is proved local there.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn peer_pid(_stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_pid(_stream: &UnixStream) -> io::Result<u32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "this system's Unix sockets name no peer pid that Namedrop reads",
@@ -27,7 +27,7 @@ pub(super) fn peer_pid(_stream: &UnixStream) -> io::Result<u32> {
 /// to use the server's end, and on Linux the process that called `listen`,
 /// which for `rex server run` are both the server.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "macos")]
     let (level, option, mut pid) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0 as libc::pid_t);

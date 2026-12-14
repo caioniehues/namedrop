@@ -43,6 +43,9 @@ pub struct DiscoveredPane {
     pub agent_status: Option<AgentState>,
     /// The label Rex currently shows for this pane while it is idle.
     pub idle_state_label: Option<String>,
+    /// The immediately preceding session bound in this pane by the exact same
+    /// live foreground and agent process incarnation, if any.
+    pub same_process_rollover: Option<crate::mux::SameProcessRollover>,
 }
 
 impl DiscoveredPane {
@@ -50,6 +53,28 @@ impl DiscoveredPane {
         self.agent
             .as_ref()
             .and_then(|agent| resolve_session(&agent.session))
+    }
+
+    /// The immediately preceding session bound by the exact same live process
+    /// incarnation for `runtime`, allowing a transient `AgentKind::Unreported`
+    /// while Rex's live foreground binding still proves `runtime`, and refusing
+    /// any mismatched runtime or process restart.
+    pub(crate) fn same_process_rollover_from(
+        &self,
+        runtime: crate::AgentRuntime,
+    ) -> Option<&AgentSessionId> {
+        let kind_matches = match &self.agent.as_ref()?.kind {
+            AgentKind::Known(known) => *known == runtime,
+            AgentKind::Unreported => true,
+            AgentKind::Other(_) => false,
+        };
+        if !kind_matches {
+            return None;
+        }
+        self.same_process_rollover
+            .as_ref()
+            .filter(|rollover| rollover.runtime == runtime)
+            .map(|rollover| &rollover.previous_session)
     }
 
     /// Whether the multiplexer names the agent running here. A pane that
@@ -85,6 +110,7 @@ impl DiscoveredPane {
             idle_label: self.idle_state_label.clone(),
             viewport_rows: None,
             reports_session: false,
+            same_process_rollover: self.same_process_rollover.clone(),
         }
     }
 }
@@ -2070,6 +2096,7 @@ fn discovered_pane(pane: PaneFacts) -> DiscoveredPane {
         agent: pane.agent,
         agent_status: pane.state,
         idle_state_label: pane.idle_label,
+        same_process_rollover: pane.same_process_rollover,
     }
 }
 

@@ -2159,7 +2159,7 @@ fn the_installed_wrappers_pass_the_workspace_picker_through_unchanged() {
             AgentRuntime::Agy => {
                 let manifest: Value =
                     serde_json::from_slice(&fs::read(package.join("hooks.json")).unwrap()).unwrap();
-                let command = manifest["hooks"]["PreInvocation"][0]["hooks"][0]["command"]
+                let command = manifest["namedrop"]["PreInvocation"][0]["command"]
                     .as_str()
                     .unwrap();
                 crate::binary::command("/bin/sh")

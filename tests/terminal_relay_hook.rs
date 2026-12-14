@@ -241,9 +241,10 @@ fn both_installed_stop_hooks_return_before_the_worker_settles_a_claim() {
         let package = PathBuf::from(installed["path"].as_str().unwrap());
         let manifest: Value =
             serde_json::from_slice(&fs::read(package.join("hooks.json")).unwrap()).unwrap();
-        assert!(manifest["hooks"]["SessionStart"].is_array());
-        assert!(manifest["hooks"]["PreInvocation"].is_array());
-        let launch = manifest["hooks"]["Stop"][0]["hooks"][0]["command"]
+        assert!(manifest["namedrop"]["SessionStart"].is_array());
+        assert!(manifest["namedrop"]["PreInvocation"].is_array());
+        assert!(manifest["namedrop"]["Stop"][0].get("hooks").is_none());
+        let launch = manifest["namedrop"]["Stop"][0]["command"]
             .as_str()
             .unwrap()
             .to_owned();

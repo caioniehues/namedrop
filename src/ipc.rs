@@ -6,15 +6,19 @@
 //! unseen roster deltas, auto-settle final replies, and dispatch the 8 unified
 //! Namedrop tools over a single zero-dependency transport.
 
+mod tools;
+
 use crate::{
-    ActorKind, AgentSessionId, Clock, DeliveryAttemptId, DeliveryReplyMode, IdGenerator,
-    InheritedDirectories, IntegrationToolInvocation, LifecycleRuntime, MutationAttribution,
-    ProcessIds, SpaceId, StateNamespace, StateStore, SystemClock, collaboration_executable,
-    execute_context_operation, execute_handoff_operation, execute_integration_operation,
-    execute_lifecycle_operation, execute_message_operation, execute_reminder_operation,
+    ActorKind, AgentConfigDirectories, AgentSessionId, Clock, DeliveryAttemptId, DeliveryReplyMode,
+    IdGenerator, InheritedDirectories, IntegrationToolInvocation, LifecycleRuntime,
+    MutationAttribution, ProcessIds, SpaceId, StateNamespace, StateStore, SystemClock,
+    collaboration_executable, execute_integration_operation, execute_message_operation,
     expand_attempt_reply,
     final_reply::{self, BoundOperation, FinalText, HostTurn, STOP_NO_REPLY, StopFacts},
-    message::{carries_leading_mentions, literal_leading_mentions},
+    message::{
+        PromptInterceptSendError, carries_leading_mentions, execute_prompt_intercept_send,
+        literal_leading_mentions,
+    },
     mux::{Budget, Endpoint, Mux},
     pane_workspace,
     persona::{
@@ -26,7 +30,7 @@ use crate::{
     tool_environment, validate_message_input,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
@@ -213,12 +217,22 @@ impl Hub {
         self.sessions.insert(conn_id, entry);
     }
 
+    fn detach_reader(&mut self, conn_id: u64) {
+        if let Some(entry) = self.sessions.get(&conn_id) {
+            let pane_id = entry.pane_id.clone();
+            let session_id = entry.session_id.clone();
+            self.remove_indices_for(conn_id, &pane_id, &session_id);
+        }
+        // Dropping pending senders immediately wakes any in-flight `dispatch_to_pi`
+        // for this disconnected client instead of waiting for the ack timeout.
+        self.pending_acks
+            .retain(|_, (owner_conn_id, _)| *owner_conn_id != conn_id);
+    }
+
     fn unregister(&mut self, conn_id: u64) {
         if let Some(removed) = self.sessions.remove(&conn_id) {
             self.remove_indices_for(conn_id, &removed.pane_id, &removed.session_id);
         }
-        // Dropping pending senders immediately wakes any in-flight `dispatch_to_pi`
-        // for this disconnected client instead of waiting for the ack timeout.
         self.pending_acks
             .retain(|_, (owner_conn_id, _)| *owner_conn_id != conn_id);
     }
@@ -255,6 +269,8 @@ struct ServerContext {
     endpoint: Endpoint,
     hub: Arc<Mutex<Hub>>,
     ids: Arc<ProcessIds>,
+    mux: Option<Arc<dyn Mux>>,
+    home_directory: Option<PathBuf>,
 }
 
 struct ConnectionCleanup {
@@ -285,6 +301,15 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Starts the Unix-socket NDJSON IPC server at `<state>/ipc.sock` with mode `0o600`.
 pub fn start(state: &Path, endpoint: &Endpoint) -> io::Result<ServerHandle> {
+    start_inner(state, endpoint, None, None)
+}
+
+fn start_inner(
+    state: &Path,
+    endpoint: &Endpoint,
+    mux: Option<Arc<dyn Mux>>,
+    home_directory: Option<PathBuf>,
+) -> io::Result<ServerHandle> {
     let socket_path = ipc_socket_path(state);
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
@@ -307,6 +332,8 @@ pub fn start(state: &Path, endpoint: &Endpoint) -> io::Result<ServerHandle> {
         endpoint: endpoint.clone(),
         hub: Arc::new(Mutex::new(Hub::default())),
         ids: Arc::new(ProcessIds::default()),
+        mux,
+        home_directory,
     });
     let thread = thread::Builder::new()
         .name("namedrop-ipc".to_owned())
@@ -459,6 +486,7 @@ fn accept_loop(
 }
 
 fn handle_connection(stream: UnixStream, ctx: Arc<ServerContext>) {
+    let peer_pid = crate::mux::rex::peer_pid(&stream).ok();
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -473,6 +501,34 @@ fn handle_connection(stream: UnixStream, ctx: Arc<ServerContext>) {
         conn_id,
         hub: Arc::clone(&ctx.hub),
     };
+
+    // Process non-ack requests strictly FIFO on a dedicated per-connection worker
+    // so `delivery_ack` frames can always be read immediately even while a tool
+    // call (e.g. `handoff.resolve` pushing a coordination report back to the
+    // caller's own pane) is in flight.
+    let (work_tx, work_rx) = mpsc::channel::<(Value, Value)>();
+    let worker_writer = Arc::clone(&writer);
+    let worker_ctx = Arc::clone(&ctx);
+    let worker = thread::Builder::new()
+        .name(format!("namedrop-ipc-worker-{conn_id}"))
+        .spawn(move || {
+            while let Ok((id, parsed)) = work_rx.recv() {
+                let response = match dispatch_request(
+                    conn_id,
+                    peer_pid,
+                    &worker_writer,
+                    &worker_ctx,
+                    parsed,
+                ) {
+                    Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                    Err(error) => json!({"id": id, "ok": false, "error": error}),
+                };
+                if write_json_line(&worker_writer, &response).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
 
     loop {
         let line = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
@@ -517,13 +573,26 @@ fn handle_connection(stream: UnixStream, ctx: Arc<ServerContext>) {
             continue;
         }
         let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-        let response = match dispatch_request(conn_id, &writer, &ctx, parsed) {
-            Ok(result) => json!({"id": id, "ok": true, "result": result}),
-            Err(error) => json!({"id": id, "ok": false, "error": error}),
-        };
-        if write_json_line(&writer, &response).is_err() {
+        let is_ack = parsed.get("type").and_then(Value::as_str) == Some("delivery_ack");
+        if is_ack || worker.is_none() {
+            let response = match dispatch_request(conn_id, peer_pid, &writer, &ctx, parsed) {
+                Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                Err(error) => json!({"id": id, "ok": false, "error": error}),
+            };
+            if write_json_line(&writer, &response).is_err() {
+                break;
+            }
+        } else if work_tx.send((id, parsed)).is_err() {
             break;
         }
+    }
+    // Detach the dead reader before joining the worker so any in-flight
+    // `dispatch_to_pi` (including self-pushes triggered by the worker itself)
+    // wakes immediately instead of stalling until `DELIVERY_ACK_TIMEOUT`.
+    lock_mutex(&ctx.hub).detach_reader(conn_id);
+    drop(work_tx);
+    if let Some(handle) = worker {
+        let _ = handle.join();
     }
 }
 
@@ -597,6 +666,7 @@ fn write_json_line(writer: &Mutex<UnixStream>, value: &Value) -> io::Result<()> 
 
 fn dispatch_request(
     conn_id: u64,
+    peer_pid: Option<u32>,
     writer: &Arc<Mutex<UnixStream>>,
     ctx: &ServerContext,
     request: Value,
@@ -606,13 +676,13 @@ fn dispatch_request(
         .and_then(Value::as_str)
         .ok_or_else(|| "request is missing string field \"type\"".to_owned())?;
     match kind {
-        "hello" => handle_hello(conn_id, writer, ctx, request),
+        "hello" => handle_hello(conn_id, peer_pid, writer, ctx, request),
         "state_update" => handle_state_update(conn_id, ctx, request),
         "delivery_ack" => handle_delivery_ack(ctx, request),
         "prompt_intercept" => handle_prompt_intercept(conn_id, ctx, request),
         "before_turn" => handle_before_turn(conn_id, ctx),
         "auto_settle" => handle_auto_settle(conn_id, ctx, request),
-        "tool" => handle_tool(conn_id, ctx, request),
+        "tool" => tools::handle_tool(conn_id, ctx, request),
         "dispatch_to_pi" => handle_dispatch_to_pi(ctx, request),
         "live_sessions" => handle_live_sessions(ctx),
         other => Err(format!("unknown IPC request type: {other}")),
@@ -649,6 +719,7 @@ struct HelloParams {
 
 fn handle_hello(
     conn_id: u64,
+    peer_pid: Option<u32>,
     writer: &Arc<Mutex<UnixStream>>,
     ctx: &ServerContext,
     request: Value,
@@ -658,7 +729,31 @@ fn handle_hello(
     if params.session_id.is_empty() && params.rex_block.is_empty() {
         return Err("hello requires session_id or rex_block".to_owned());
     }
-    let space_id = resolve_space_id(ctx, params.rex_session.as_deref(), &params.rex_block);
+    let bound_space =
+        if ctx.mux.is_none() && !params.rex_block.is_empty() && !params.session_id.is_empty() {
+            if let (Ok(runtime), Some(socket), Some(pid)) = (
+                crate::AgentRuntime::parse(&params.runtime),
+                ctx.endpoint.unix_socket(),
+                peer_pid,
+            ) {
+                crate::mux::rex::bind_ipc_session(
+                    &ctx.state,
+                    socket,
+                    &params.rex_block,
+                    pid,
+                    &AgentSessionId::new(&params.session_id),
+                    runtime,
+                    SystemClock.now_unix_ms(),
+                )
+                .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let space_id = bound_space
+        .or_else(|| resolve_space_id(ctx, params.rex_session.as_deref(), &params.rex_block));
     let mut alias: Option<String> = None;
     let mut policy: Option<String> = None;
     let mut pending: u64 = 0;
@@ -771,6 +866,9 @@ fn resolve_space_id(ctx: &ServerContext, explicit: Option<&str>, pane_id: &str) 
     {
         return Some(found);
     }
+    if let Some(mux) = &ctx.mux {
+        return pane_workspace(mux, pane_id).ok();
+    }
     crate::mux::connect(
         &ctx.state,
         &ctx.endpoint,
@@ -842,13 +940,13 @@ fn handle_prompt_intercept(
     let params: PromptInterceptParams = serde_json::from_value(request)
         .map_err(|error| format!("invalid prompt_intercept params: {error}"))?;
     if !carries_leading_mentions(&params.text) {
-        return Ok(json!({"handled": false}));
+        return Ok(json!({"handled": false, "outcome": "known_miss"}));
     }
     let Some(session) = session_snapshot(ctx, conn_id) else {
-        return Ok(json!({"handled": false}));
+        return Ok(json!({"handled": false, "outcome": "known_miss"}));
     };
     let (Some(space_id), false) = (session.space_id.as_deref(), session.pane_id.is_empty()) else {
-        return Ok(json!({"handled": false}));
+        return Ok(json!({"handled": false, "outcome": "known_miss"}));
     };
     let send_input = json!({
         "request_id": ctx.ids.next_id("ipc-prompt-send"),
@@ -860,18 +958,26 @@ fn handle_prompt_intercept(
         Some(space_id),
         Some(&session.pane_id),
         session.cwd.as_deref(),
-        |runtime| execute_message_operation("send", send_input, runtime),
+        |runtime| Ok(execute_prompt_intercept_send(send_input, runtime)),
     ) {
-        Ok(receipt) => {
-            wake_space(&ctx.state, &ctx.endpoint, space_id);
+        Ok(Ok(receipt)) => {
+            wake_space(ctx, space_id);
             let summary = summarize_send_receipt(&receipt);
             Ok(json!({
                 "handled": true,
+                "outcome": "handled",
                 "summary": summary,
             }))
         }
-        Err(error) => Ok(json!({
+        Ok(Err(PromptInterceptSendError::KnownMiss(error))) => Ok(json!({
             "handled": false,
+            "outcome": "known_miss",
+            "error": error,
+        })),
+        Ok(Err(PromptInterceptSendError::Ambiguous(error))) | Err(error) => Ok(json!({
+            "handled": false,
+            "ambiguous": true,
+            "outcome": "ambiguous",
             "error": error,
         })),
     }
@@ -896,7 +1002,6 @@ fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String
         return Ok(json!({
             "policy": Value::Null,
             "roster_delta": Value::Null,
-            "pending_deliveries": [],
         }));
     };
     let pane = (!session.pane_id.is_empty()).then_some(session.pane_id.as_str());
@@ -907,7 +1012,6 @@ fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String
 
     let mut policy: Option<String> = None;
     let mut roster_delta: Option<String> = None;
-    let mut pending_deliveries: Vec<Value> = Vec::new();
 
     let _ = with_runtime(
         ctx,
@@ -932,11 +1036,6 @@ fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String
                 }
                 Err(_) => {}
             }
-            if let Ok(inbox) = execute_integration_operation("delivery.inbox", json!({}), runtime)
-                && let Some(envelopes) = inbox["envelopes"].as_array()
-            {
-                pending_deliveries = envelopes.clone();
-            }
             Ok(())
         },
     );
@@ -958,7 +1057,6 @@ fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String
     Ok(json!({
         "policy": policy,
         "roster_delta": roster_delta,
-        "pending_deliveries": pending_deliveries,
     }))
 }
 
@@ -983,9 +1081,103 @@ struct AutoSettleParams {
     #[serde(default)]
     explicit_settled: bool,
     #[serde(default)]
+    attempt_id: Option<String>,
+    #[serde(default)]
     turn_id: Option<String>,
     #[serde(default)]
     prompt_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum SettleTarget<'a> {
+    Exact(&'a str),
+    LegacySingleOutstanding,
+}
+
+fn try_settle_final_reply_claims(
+    ctx: &ServerContext,
+    session: &SessionSnapshot,
+    final_text: &str,
+    turn: Option<HostTurn>,
+    explicit_attempt: Option<&str>,
+    requested_attempt: Option<&str>,
+) -> Option<u64> {
+    if turn.is_none()
+        || !final_reply::has_claims(&ctx.state, &ctx.endpoint.key, &session.session_id)
+    {
+        return None;
+    }
+    let open_claimed = session.space_id.as_deref().map(|space| {
+        let ns = StateNamespace::for_space(ctx.endpoint.key.as_str(), space);
+        let sid = AgentSessionId::new(&session.session_id);
+        final_reply::open_claims(&ctx.state, &ns, &sid)
+    });
+    let claim_owns_target = match (explicit_attempt, open_claimed.as_deref()) {
+        (Some(target), Some(claimed)) => claimed.iter().any(|id| id.as_str() == target),
+        (None, Some(_)) => final_reply::stop_has_work(
+            &ctx.state,
+            &ctx.endpoint.key,
+            &session.session_id,
+            turn.as_ref(),
+            |_| Some(false),
+        ),
+        (_, None) => true,
+    };
+    if !claim_owns_target {
+        return None;
+    }
+
+    let now_ms = SystemClock.now_unix_ms();
+    let mut settled = 0u64;
+    let stop = StopFacts {
+        session: session.session_id.clone(),
+        turn,
+        running_tasks: Vec::new(),
+        started_tasks: Vec::new(),
+        notified_tasks: Vec::new(),
+        paused_tasks: Vec::new(),
+        ended_tasks: Vec::new(),
+        read_turn: true,
+        text: FinalText::bounded(final_text),
+    };
+    final_reply::settle_at_stop(
+        &ctx.state,
+        &ctx.endpoint.key,
+        &stop,
+        now_ms,
+        &mut |bound: BoundOperation| {
+            let bound_ctx = ServerContext {
+                state: bound.state.clone(),
+                endpoint: Endpoint::parse(&bound.socket),
+                hub: Arc::clone(&ctx.hub),
+                ids: Arc::clone(&ctx.ids),
+                mux: ctx.mux.clone(),
+                home_directory: ctx.home_directory.clone(),
+            };
+            let outcome = run_bound_settle(
+                &bound_ctx,
+                bound.operation,
+                bound.input,
+                &bound.workspace,
+                &bound.pane,
+                session.cwd.as_deref(),
+            );
+            if outcome.is_ok() {
+                settled = settled.saturating_add(1);
+                wake_space(&bound_ctx, &bound.workspace);
+            }
+            outcome
+        },
+    );
+    let handled_by_claims = settled > 0
+        || explicit_attempt.is_some()
+        || open_claimed.is_none()
+        || requested_attempt.is_some_and(|req| {
+            open_claimed
+                .as_deref()
+                .is_some_and(|claimed| claimed.iter().any(|id| id.as_str() == req))
+        });
+    handled_by_claims.then_some(settled)
 }
 
 fn handle_auto_settle(conn_id: u64, ctx: &ServerContext, request: Value) -> Result<Value, String> {
@@ -1001,59 +1193,54 @@ fn handle_auto_settle(conn_id: u64, ctx: &ServerContext, request: Value) -> Resu
         return Ok(json!({"settled": 0}));
     }
 
-    let now_ms = SystemClock.now_unix_ms();
-    let mut settled = 0u64;
     let turn = HostTurn::from_ids(params.prompt_id.as_deref(), params.turn_id.as_deref());
+    let explicit_attempt = params
+        .attempt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_explicit_target =
+        params.attempt_id.is_some() || params.turn_id.is_some() || params.prompt_id.is_some();
+    let requested_attempt = [
+        params.attempt_id.as_deref(),
+        params.turn_id.as_deref(),
+        params.prompt_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty());
 
-    if final_reply::has_claims(&ctx.state, &ctx.endpoint.key, &session.session_id) && turn.is_some()
-    {
-        let stop = StopFacts {
-            session: session.session_id.clone(),
-            turn,
-            running_tasks: Vec::new(),
-            started_tasks: Vec::new(),
-            notified_tasks: Vec::new(),
-            paused_tasks: Vec::new(),
-            ended_tasks: Vec::new(),
-            read_turn: true,
-            text: FinalText::bounded(&params.final_text),
-        };
-        final_reply::settle_at_stop(
-            &ctx.state,
-            &ctx.endpoint.key,
-            &stop,
-            now_ms,
-            &mut |bound: BoundOperation| {
-                let bound_ctx = ServerContext {
-                    state: bound.state.clone(),
-                    endpoint: Endpoint::parse(&bound.socket),
-                    hub: Arc::clone(&ctx.hub),
-                    ids: Arc::clone(&ctx.ids),
-                };
-                let outcome = run_bound_settle(
-                    &bound_ctx,
-                    bound.operation,
-                    bound.input,
-                    &bound.workspace,
-                    &bound.pane,
-                    session.cwd.as_deref(),
-                );
-                if outcome.is_ok() {
-                    settled = settled.saturating_add(1);
-                    wake_space(&bound_ctx.state, &bound_ctx.endpoint, &bound.workspace);
-                }
-                outcome
-            },
-        );
+    if let Some(settled) = try_settle_final_reply_claims(
+        ctx,
+        &session,
+        &params.final_text,
+        turn,
+        explicit_attempt,
+        requested_attempt,
+    ) {
         return Ok(json!({"settled": settled}));
     }
 
     // Fallback for IPC-pushed `pi` turns that did not arm a prompt-hook claim:
-    // if there is a single unambiguous outstanding delivery attempt for this
-    // session, settle it cleanly from `final_text`.
+    // when the caller passes an explicit identifier (`attempt_id`, `turn_id`, or
+    // `prompt_id`), settle ONLY that exact matching open attempt and fail closed
+    // (`settled: 0`) if it is not open. Fall back to a sole outstanding attempt
+    // only when no identifier was supplied at all.
+    let settle_target = match requested_attempt {
+        Some(id) => SettleTarget::Exact(id),
+        None if has_explicit_target => return Ok(json!({"settled": 0})),
+        None => SettleTarget::LegacySingleOutstanding,
+    };
+    let mut settled = 0u64;
     if let (Some(space), false) = (session.space_id.as_deref(), session.pane_id.is_empty())
-        && let Some((attempt_id, message_id, sender_alias, no_reply)) =
-            single_outstanding_attempt(ctx, space, &session.pane_id, &session.session_id)
+        && let Some((attempt_id, message_id, sender_alias, no_reply)) = resolve_outstanding_attempt(
+            ctx,
+            space,
+            &session.pane_id,
+            &session.session_id,
+            settle_target,
+        )
     {
         let bounded = FinalText::bounded(&params.final_text);
         let outcome = if no_reply {
@@ -1089,7 +1276,7 @@ fn handle_auto_settle(conn_id: u64, ctx: &ServerContext, request: Value) -> Resu
         };
         if outcome.is_ok() {
             settled = 1;
-            wake_space(&ctx.state, &ctx.endpoint, space);
+            wake_space(ctx, space);
         }
     }
 
@@ -1121,11 +1308,12 @@ fn run_bound_settle(
     }
 }
 
-fn single_outstanding_attempt(
+fn resolve_outstanding_attempt(
     ctx: &ServerContext,
     space_id: &str,
     pane_id: &str,
     session_id: &str,
+    target: SettleTarget<'_>,
 ) -> Option<(DeliveryAttemptId, String, String, bool)> {
     let namespace = StateNamespace::for_space(ctx.endpoint.key.as_str(), space_id);
     let session = AgentSessionId::new(session_id);
@@ -1145,10 +1333,26 @@ fn single_outstanding_attempt(
                 return Ok(None);
             };
             let attempts = tx.outstanding_delivery_attempts(&namespace, &address.id, &session)?;
-            if attempts.len() != 1 {
-                return Ok(None);
-            }
-            let attempt_id = attempts[0].clone();
+            let attempt_id = match target {
+                SettleTarget::Exact(requested) => {
+                    let Some(matched) = attempts
+                        .into_iter()
+                        .find(|attempt| attempt.as_str() == requested)
+                    else {
+                        return Ok(None);
+                    };
+                    matched
+                }
+                SettleTarget::LegacySingleOutstanding => {
+                    if attempts.len() != 1 {
+                        return Ok(None);
+                    }
+                    attempts
+                        .into_iter()
+                        .next()
+                        .expect("single outstanding attempt checked above")
+                }
+            };
             let envelope = tx.delivery_envelope(&namespace, &attempt_id, tool)?;
             let no_reply = envelope.control.reply_mode == DeliveryReplyMode::ReportToHuman
                 || envelope.control.result_set.is_some();
@@ -1161,474 +1365,6 @@ fn single_outstanding_attempt(
         })
         .ok()
         .flatten()
-}
-
-#[derive(Deserialize)]
-struct ToolParams {
-    name: String,
-    #[serde(default)]
-    arguments: Value,
-}
-
-fn handle_tool(conn_id: u64, ctx: &ServerContext, request: Value) -> Result<Value, String> {
-    let params: ToolParams =
-        serde_json::from_value(request).map_err(|error| format!("invalid tool params: {error}"))?;
-    let args = match params.arguments {
-        Value::Null => json!({}),
-        Value::Object(map) => Value::Object(map),
-        _ => return Err("tool arguments must be a JSON object".to_owned()),
-    };
-    let session = session_snapshot(ctx, conn_id)
-        .ok_or_else(|| "connection not registered; send hello first".to_owned())?;
-    let space = session.space_id.as_deref();
-    let pane = (!session.pane_id.is_empty()).then_some(session.pane_id.as_str());
-    let cwd = session.cwd.as_deref();
-
-    match params.name.as_str() {
-        "namedrop_roster" => {
-            let all = args.get("workspaces").and_then(Value::as_str) == Some("all")
-                || args.get("all_workspaces").and_then(Value::as_bool) == Some(true)
-                || args.get("all").and_then(Value::as_bool) == Some(true);
-            let input = if all {
-                json!({"workspaces": "all"})
-            } else {
-                json!({})
-            };
-            with_runtime(ctx, space, pane, cwd, |runtime| {
-                execute_lifecycle_operation("address.list", input, runtime)
-            })
-        }
-        "namedrop_send" => {
-            let input = build_send_input(ctx, &args)?;
-            validate_message_input("send", input.clone())?;
-            let result = with_runtime(ctx, space, pane, cwd, |runtime| {
-                execute_message_operation("send", input, runtime)
-            })?;
-            if let Some(space) = space {
-                wake_space(&ctx.state, &ctx.endpoint, space);
-            }
-            Ok(result)
-        }
-        "namedrop_reply" => {
-            let no_reply = args.get("no_reply").and_then(Value::as_bool) == Some(true)
-                || matches!(
-                    args.get("action").and_then(Value::as_str),
-                    Some("no_reply" | "complete" | "complete.no-reply")
-                );
-            let result = if no_reply {
-                let attempt_id = args
-                    .get("attempt_id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| "attempt_id is required for no_reply".to_owned())?;
-                with_runtime(ctx, space, pane, cwd, |runtime| {
-                    execute_integration_operation(
-                        "complete",
-                        json!({"attempt_id": attempt_id}),
-                        runtime,
-                    )
-                })?
-            } else {
-                let raw = build_reply_input(ctx, space, pane, &args)?;
-                let input = expand_attempt_reply(raw, Some(&ctx.state))?;
-                validate_message_input("reply", input.clone())?;
-                with_runtime(ctx, space, pane, cwd, |runtime| {
-                    execute_message_operation("reply", input, runtime)
-                })?
-            };
-            if let Some(space) = space {
-                wake_space(&ctx.state, &ctx.endpoint, space);
-            }
-            Ok(result)
-        }
-        "namedrop_inbox" => {
-            let action = args.get("action").and_then(Value::as_str);
-            if action == Some("ack")
-                || (action.is_none()
-                    && args
-                        .get("attempt_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| !id.is_empty()))
-            {
-                let attempt_id = args
-                    .get("attempt_id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| "attempt_id is required for ack".to_owned())?;
-                with_runtime(ctx, space, pane, cwd, |runtime| {
-                    execute_integration_operation("ack", json!({"attempt_id": attempt_id}), runtime)
-                })
-            } else {
-                with_runtime(ctx, space, pane, cwd, |runtime| {
-                    execute_integration_operation("delivery.inbox", json!({}), runtime)
-                })
-            }
-        }
-        "namedrop_name" => {
-            let (operation, payload) = build_name_operation(&args)?;
-            let result = with_runtime(ctx, space, pane, cwd, |runtime| {
-                execute_lifecycle_operation(operation, payload, runtime)
-            })?;
-            if operation == "name"
-                && let Some(new_alias) = result
-                    .get("alias")
-                    .or_else(|| result.pointer("/address/alias"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            {
-                let mut hub = lock_mutex(&ctx.hub);
-                if let Some(entry) = hub.sessions.get_mut(&conn_id) {
-                    entry.alias = Some(new_alias);
-                }
-            }
-            Ok(result)
-        }
-        "namedrop_handoff" => {
-            let (operation, payload) = build_handoff_operation(ctx, &args)?;
-            with_runtime(ctx, space, pane, cwd, |runtime| {
-                execute_handoff_operation(operation, payload, runtime)
-            })
-        }
-        "namedrop_context" => {
-            let (operation, payload) = build_context_operation(&args)?;
-            with_runtime(ctx, space, pane, cwd, |runtime| {
-                execute_context_operation(operation, payload, runtime)
-            })
-        }
-        "namedrop_remind" => {
-            let (operation, payload) = build_remind_operation(&args)?;
-            with_runtime(ctx, space, pane, cwd, |runtime| {
-                execute_reminder_operation(operation, payload, runtime)
-            })
-        }
-        other => Err(format!("unknown namedrop tool: {other}")),
-    }
-}
-
-fn build_send_input(ctx: &ServerContext, args: &Value) -> Result<Value, String> {
-    let source = if let Some(source) = args
-        .get("source")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        source.to_owned()
-    } else {
-        let recipients = format_recipients(args.get("to"))?;
-        let body = args
-            .get("body")
-            .or_else(|| args.get("message"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "namedrop_send requires source or (to + body/message)".to_owned())?;
-        let workspace = args
-            .get("workspace")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|label| {
-                if label.starts_with('#') {
-                    label.to_owned()
-                } else {
-                    format!("#{label}")
-                }
-            });
-        match workspace {
-            Some(scope) => format!("{scope} {recipients} {body}"),
-            None => format!("{recipients} {body}"),
-        }
-    };
-    let request_id = args
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| ctx.ids.next_id("ipc-send"));
-    let author_kind = args
-        .get("author_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("agent_session");
-    let mut map = Map::new();
-    map.insert("request_id".to_owned(), Value::String(request_id));
-    map.insert("source".to_owned(), Value::String(source));
-    map.insert(
-        "author_kind".to_owned(),
-        Value::String(author_kind.to_owned()),
-    );
-    for key in [
-        "context",
-        "coordination_id",
-        "assignment_id",
-        "expected_revision",
-    ] {
-        if let Some(value) = args.get(key)
-            && !value.is_null()
-        {
-            map.insert(key.to_owned(), value.clone());
-        }
-    }
-    Ok(Value::Object(map))
-}
-
-fn build_reply_input(
-    ctx: &ServerContext,
-    space_id: Option<&str>,
-    pane_id: Option<&str>,
-    args: &Value,
-) -> Result<Value, String> {
-    let attempt_id = args
-        .get("attempt_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let source = if let Some(source) = args
-        .get("source")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        source.to_owned()
-    } else {
-        let body = args
-            .get("body")
-            .or_else(|| args.get("message"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "namedrop_reply requires source or body/message".to_owned())?;
-        if let Some(to) = args.get("to") {
-            format!("{} {body}", format_recipients(Some(to))?)
-        } else if let (Some(space), Some(pane), Some(attempt)) = (space_id, pane_id, attempt_id) {
-            let sender = lookup_attempt_sender(ctx, space, pane, attempt).ok_or_else(|| {
-                "namedrop_reply could not determine sender alias; pass source or to".to_owned()
-            })?;
-            format!("@{sender} {}", literal_leading_mentions(body))
-        } else {
-            return Err("namedrop_reply requires source or to".to_owned());
-        }
-    };
-
-    let mut map = Map::new();
-    map.insert("source".to_owned(), Value::String(source));
-    if let Some(request_id) = args
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        map.insert(
-            "request_id".to_owned(),
-            Value::String(request_id.to_owned()),
-        );
-    } else if attempt_id.is_none() {
-        map.insert(
-            "request_id".to_owned(),
-            Value::String(ctx.ids.next_id("ipc-reply")),
-        );
-    }
-    let author_kind = args
-        .get("author_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("agent_session");
-    map.insert(
-        "author_kind".to_owned(),
-        Value::String(author_kind.to_owned()),
-    );
-    for key in [
-        "in_reply_to",
-        "reply_all",
-        "attempt_id",
-        "context",
-        "request_context",
-        "decline_context_request",
-        "coordination_id",
-        "assignment_id",
-        "expected_revision",
-        "work_outcome",
-        "blocked_reason",
-        "waiting_on_assignment_id",
-    ] {
-        if let Some(value) = args.get(key)
-            && !value.is_null()
-        {
-            map.insert(key.to_owned(), value.clone());
-        }
-    }
-    Ok(Value::Object(map))
-}
-
-fn lookup_attempt_sender(
-    ctx: &ServerContext,
-    space_id: &str,
-    pane_id: &str,
-    attempt_id: &str,
-) -> Option<String> {
-    let namespace = StateNamespace::for_space(ctx.endpoint.key.as_str(), space_id);
-    let executable = collaboration_executable().unwrap_or_else(|_| "namedrop".to_owned());
-    let tool = IntegrationToolInvocation::new(
-        executable,
-        tool_environment(&ctx.state, &ctx.endpoint.key, space_id, pane_id),
-    );
-    let mut store = StateStore::open_read_only(&ctx.state).ok()??;
-    store
-        .transaction(|tx| {
-            let envelope =
-                tx.delivery_envelope(&namespace, &DeliveryAttemptId::new(attempt_id), tool)?;
-            Ok(envelope.control.sender.alias)
-        })
-        .ok()
-}
-
-fn format_recipients(value: Option<&Value>) -> Result<String, String> {
-    let normalize = |token: &str| -> Option<String> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        Some(if trimmed.starts_with('@') {
-            trimmed.to_owned()
-        } else {
-            format!("@{trimmed}")
-        })
-    };
-    let tokens: Vec<String> = match value {
-        Some(Value::String(raw)) => raw.split_whitespace().filter_map(normalize).collect(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .filter_map(normalize)
-            .collect(),
-        _ => Vec::new(),
-    };
-    if tokens.is_empty() {
-        return Err("at least one recipient is required".to_owned());
-    }
-    Ok(tokens.join(" "))
-}
-
-fn strip_router_fields(args: &Value) -> Map<String, Value> {
-    let mut map = args.as_object().cloned().unwrap_or_default();
-    map.remove("action");
-    map.remove("operation");
-    map
-}
-
-fn build_name_operation(args: &Value) -> Result<(&'static str, Value), String> {
-    let action = args
-        .get("action")
-        .or_else(|| args.get("operation"))
-        .and_then(Value::as_str);
-    let op = match action {
-        Some("name") | None => {
-            if args.get("alias").is_none()
-                && args.get("address_id").is_some()
-                && args.get("description").is_some()
-            {
-                "address.persona"
-            } else {
-                "name"
-            }
-        }
-        Some("persona" | "address.persona") => "address.persona",
-        Some("rename" | "address.rename") => "address.rename",
-        Some("unbind" | "address.unbind") => "address.unbind",
-        Some("retire" | "address.retire") => "address.retire",
-        Some("remove" | "address.remove") => "address.remove",
-        Some("release_alias" | "address.release-alias") => "address.release-alias",
-        Some(other) => return Err(format!("unsupported namedrop_name action: {other}")),
-    };
-    Ok((op, Value::Object(strip_router_fields(args))))
-}
-
-fn build_handoff_operation(
-    ctx: &ServerContext,
-    args: &Value,
-) -> Result<(&'static str, Value), String> {
-    let action = args
-        .get("action")
-        .or_else(|| args.get("operation"))
-        .and_then(Value::as_str);
-    let op = match action {
-        Some("status" | "handoff.status") => "handoff.status",
-        Some("results" | "handoff.results") => "handoff.results",
-        Some("preview" | "handoff.preview") => "handoff.preview",
-        Some("begin" | "handoff.begin") => "handoff.begin",
-        Some("resolve" | "handoff.resolve") => "handoff.resolve",
-        Some("adopt" | "handoff.adopt") => "handoff.adopt",
-        Some(other) => return Err(format!("unsupported namedrop_handoff action: {other}")),
-        None => {
-            if args.get("deliverable").is_some() {
-                "handoff.begin"
-            } else if args.get("outcome").is_some() {
-                "handoff.resolve"
-            } else if args.get("source").is_some() {
-                "handoff.preview"
-            } else if args.get("message_id").is_some() || args.get("coordination_id").is_some() {
-                "handoff.results"
-            } else {
-                "handoff.status"
-            }
-        }
-    };
-    let mut map = strip_router_fields(args);
-    if matches!(op, "handoff.begin" | "handoff.resolve" | "handoff.adopt")
-        && !map
-            .get("request_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
-    {
-        map.insert(
-            "request_id".to_owned(),
-            Value::String(ctx.ids.next_id("ipc-handoff")),
-        );
-    }
-    Ok((op, Value::Object(map)))
-}
-
-fn build_context_operation(args: &Value) -> Result<(&'static str, Value), String> {
-    let action = args
-        .get("action")
-        .or_else(|| args.get("operation"))
-        .and_then(Value::as_str);
-    let op = match action {
-        Some("publish" | "snapshot.publish") => "snapshot.publish",
-        Some("inspect" | "context.inspect") => "context.inspect",
-        Some("read" | "context.read") => "context.read",
-        Some(other) => return Err(format!("unsupported namedrop_context action: {other}")),
-        None => {
-            if args.get("snapshot").is_some() {
-                "snapshot.publish"
-            } else if args.get("selection").is_some() || args.get("grant_id").is_some() {
-                "context.read"
-            } else {
-                "context.inspect"
-            }
-        }
-    };
-    Ok((op, Value::Object(strip_router_fields(args))))
-}
-
-fn build_remind_operation(args: &Value) -> Result<(&'static str, Value), String> {
-    let action = args
-        .get("action")
-        .or_else(|| args.get("operation"))
-        .and_then(Value::as_str);
-    let op = match action {
-        Some("set" | "reminder.set") => "reminder.set",
-        Some("list" | "reminder.list") => "reminder.list",
-        Some("cancel" | "reminder.cancel") => "reminder.cancel",
-        Some(other) => return Err(format!("unsupported namedrop_remind action: {other}")),
-        None => {
-            if args.get("reminder_id").is_some() {
-                "reminder.cancel"
-            } else if args.get("body").is_some() {
-                "reminder.set"
-            } else {
-                "reminder.list"
-            }
-        }
-    };
-    let payload = if op == "reminder.list" {
-        json!({})
-    } else {
-        Value::Object(strip_router_fields(args))
-    };
-    Ok((op, payload))
 }
 
 fn handle_dispatch_to_pi(ctx: &ServerContext, request: Value) -> Result<Value, String> {
@@ -1733,14 +1469,27 @@ fn with_runtime<T>(
         &LifecycleRuntime<'_, Arc<dyn Mux>, SystemClock, ProcessIds>,
     ) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mux = crate::mux::connect(
-        &ctx.state,
-        &ctx.endpoint,
-        Budget::ADAPTER_DEFAULT,
-        Arc::default(),
-    )
-    .map_err(|error| error.to_string())?;
-    let directories = InheritedDirectories::from_environment();
+    let (mux, directories) = match &ctx.mux {
+        Some(mux) => (Arc::clone(mux), None),
+        None => (
+            crate::mux::connect(
+                &ctx.state,
+                &ctx.endpoint,
+                Budget::ADAPTER_DEFAULT,
+                Arc::default(),
+            )
+            .map_err(|error| error.to_string())?,
+            Some(InheritedDirectories::from_environment()),
+        ),
+    };
+    let home_directory = ctx
+        .home_directory
+        .as_deref()
+        .or_else(|| directories.as_ref().and_then(InheritedDirectories::home));
+    let agent_config = directories.as_ref().map_or_else(
+        AgentConfigDirectories::default,
+        InheritedDirectories::agent_config,
+    );
     let cwd_buf = cwd
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -1749,8 +1498,8 @@ fn with_runtime<T>(
     let clock = SystemClock;
     let runtime = LifecycleRuntime {
         state_directory: &ctx.state,
-        home_directory: directories.home(),
-        agent_config: directories.agent_config(),
+        home_directory,
+        agent_config,
         cwd: &cwd_buf,
         workspace_id: space_id.filter(|id| !id.is_empty()),
         current_pane_id: pane_id.filter(|id| !id.is_empty()),
@@ -1762,380 +1511,28 @@ fn with_runtime<T>(
     action(&runtime)
 }
 
-fn wake_space(state: &Path, endpoint: &Endpoint, space_id: &str) {
-    if space_id.is_empty() {
+fn wake_space(ctx: &ServerContext, space_id: &str) {
+    if ctx.mux.is_some() || space_id.is_empty() {
         return;
     }
-    let space = SpaceId::new(space_id);
-    if status_queue::enqueue(state, endpoint, &space, &Marker::Wake).is_ok()
-        && let Ok(mut worker) = status_queue::spawn_worker(state, endpoint, &space)
-    {
-        let _ = thread::Builder::new()
-            .name("namedrop-ipc-reap".to_owned())
-            .spawn(move || {
-                let _ = worker.wait();
-            });
+    for target in crate::spaces_to_wake(&ctx.state, ctx.endpoint.key.as_str(), space_id) {
+        let space = SpaceId::new(&target);
+        if status_queue::enqueue(&ctx.state, &ctx.endpoint, &space, &Marker::Wake).is_ok()
+            && let Ok(mut worker) = status_queue::spawn_worker(&ctx.state, &ctx.endpoint, &space)
+        {
+            let _ = thread::Builder::new()
+                .name("namedrop-ipc-reap".to_owned())
+                .spawn(move || {
+                    let _ = worker.wait();
+                });
+        }
     }
 }
+
+pub use tools::DISPATCHED_TOOLS;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-    use std::time::Instant;
+use tools::format_recipients;
 
-    static NEXT_TEST_STATE: AtomicU64 = AtomicU64::new(0);
-
-    struct TestState(PathBuf);
-
-    impl TestState {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "nd-ipc-{}-{}",
-                std::process::id(),
-                NEXT_TEST_STATE.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TestState {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct TestClient {
-        reader: BufReader<UnixStream>,
-        writer: UnixStream,
-    }
-
-    impl TestClient {
-        fn connect(state: &Path) -> Self {
-            let stream = UnixStream::connect(ipc_socket_path(state)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let writer = stream.try_clone().unwrap();
-            Self {
-                reader: BufReader::new(stream),
-                writer,
-            }
-        }
-
-        fn send_raw(&mut self, line: &str) {
-            self.writer.write_all(line.as_bytes()).unwrap();
-            self.writer.flush().unwrap();
-        }
-
-        fn send_json(&mut self, value: &Value) {
-            let mut line = serde_json::to_string(value).unwrap();
-            line.push('\n');
-            self.send_raw(&line);
-        }
-
-        fn recv_json(&mut self) -> Value {
-            let line = read_bounded_line(&mut self.reader, MAX_LINE_BYTES)
-                .unwrap()
-                .expect("expected NDJSON line");
-            serde_json::from_str(&line).unwrap()
-        }
-    }
-
-    fn test_endpoint() -> Endpoint {
-        Endpoint::parse("rex:/tmp/namedrop-ipc-test.sock")
-    }
-
-    fn sample_delivery(
-        pane_id: &str,
-        session_id: &str,
-        attempt_id: &str,
-        urgent: bool,
-    ) -> PiDeliveryRequest {
-        PiDeliveryRequest {
-            pane_id: pane_id.to_owned(),
-            session_id: session_id.to_owned(),
-            attempt_id: attempt_id.to_owned(),
-            delivery_id: "delivery-1".to_owned(),
-            message_id: "message-1".to_owned(),
-            thread_id: "thread-1".to_owned(),
-            sender: "alice".to_owned(),
-            body: "please review".to_owned(),
-            envelope: r#"{"control":{"attempt_id":"attempt-1"}}"#.to_owned(),
-            urgent,
-        }
-    }
-
-    #[test]
-    fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
-        let state = TestState::new();
-        let server = start(&state.0, &test_endpoint()).unwrap();
-        let socket = ipc_socket_path(&state.0);
-        let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
-        let mut client = TestClient::connect(&state.0);
-        client.send_json(&json!({
-            "id": "1",
-            "type": "hello",
-            "runtime": "pi",
-            "session_id": "sess-1",
-            "rex_block": "block:pi-1",
-            "rex_session": "session:s1",
-            "cwd": "/tmp",
-            "model": "claude-sonnet-4",
-            "state": "idle",
-            "context_tokens": 1200,
-        }));
-        let reply = client.recv_json();
-        assert_eq!(reply["id"], "1");
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["result"]["space_id"], "session:s1");
-        assert_eq!(reply["result"]["pending"], 0);
-        assert!(reply["result"]["policy"].as_str().is_some());
-
-        let sessions = query_live_sessions(&state.0);
-        assert_eq!(
-            sessions,
-            vec![LiveSessionInfo {
-                runtime: "pi".to_owned(),
-                session_id: "sess-1".to_owned(),
-                pane_id: "block:pi-1".to_owned(),
-                space_id: Some("session:s1".to_owned()),
-                alias: None,
-                cwd: Some("/tmp".to_owned()),
-                model: Some("claude-sonnet-4".to_owned()),
-                state: "idle".to_owned(),
-                context_tokens: Some(1200),
-            }]
-        );
-
-        drop(client);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !query_live_sessions(&state.0).is_empty() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(query_live_sessions(&state.0).is_empty());
-
-        drop(server);
-        assert!(!socket.exists());
-    }
-
-    #[test]
-    fn state_update_updates_hub_metadata() {
-        let state = TestState::new();
-        let _server = start(&state.0, &test_endpoint()).unwrap();
-        let mut client = TestClient::connect(&state.0);
-        client.send_json(&json!({
-            "id": "h1",
-            "type": "hello",
-            "runtime": "pi",
-            "session_id": "sess-2",
-            "rex_block": "block:pi-2",
-        }));
-        assert_eq!(client.recv_json()["ok"], true);
-
-        client.send_json(&json!({
-            "id": "u1",
-            "type": "state_update",
-            "state": "working",
-            "model": "claude-opus-4",
-            "context_tokens": 42_000,
-        }));
-        let reply = client.recv_json();
-        assert_eq!(reply["id"], "u1");
-        assert_eq!(reply["ok"], true);
-
-        let sessions = query_live_sessions(&state.0);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].state, "working");
-        assert_eq!(sessions[0].model.as_deref(), Some("claude-opus-4"));
-        assert_eq!(sessions[0].context_tokens, Some(42_000));
-    }
-
-    #[test]
-    fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
-        let state = TestState::new();
-        let _server = start(&state.0, &test_endpoint()).unwrap();
-        let mut pi = TestClient::connect(&state.0);
-        pi.send_json(&json!({
-            "id": "h1",
-            "type": "hello",
-            "runtime": "pi",
-            "session_id": "sess-3",
-            "rex_block": "block:pi-3",
-        }));
-        assert_eq!(pi.recv_json()["ok"], true);
-
-        for (attempt_id, urgent, expected_mode) in [
-            ("attempt-followup", false, "followUp"),
-            ("attempt-steer", true, "steer"),
-        ] {
-            let state_dir = state.0.clone();
-            let req = sample_delivery("block:pi-3", "sess-3", attempt_id, urgent);
-            let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
-
-            let push = pi.recv_json();
-            assert_eq!(push["event"], "push_delivery");
-            assert_eq!(push["attempt_id"], attempt_id);
-            assert_eq!(push["delivery_id"], "delivery-1");
-            assert_eq!(push["message_id"], "message-1");
-            assert_eq!(push["thread_id"], "thread-1");
-            assert_eq!(push["sender"], "alice");
-            assert_eq!(push["body"], "please review");
-            assert_eq!(push["urgent"], urgent);
-            assert_eq!(push["mode"], expected_mode);
-
-            pi.send_json(&json!({
-                "id": "ack-1",
-                "type": "delivery_ack",
-                "attempt_id": attempt_id,
-                "accepted": true,
-            }));
-            assert_eq!(pi.recv_json()["ok"], true);
-            assert_eq!(
-                dispatcher.join().unwrap(),
-                Some(Ok(expected_mode.to_owned()))
-            );
-        }
-
-        // Verify rejection propagates as Some(Err(reason)).
-        let state_dir = state.0.clone();
-        let req = sample_delivery("block:pi-3", "sess-3", "attempt-reject", false);
-        let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
-        let push = pi.recv_json();
-        assert_eq!(push["attempt_id"], "attempt-reject");
-        pi.send_json(&json!({
-            "id": "ack-reject",
-            "type": "delivery_ack",
-            "attempt_id": "attempt-reject",
-            "accepted": false,
-            "error": "session closing",
-        }));
-        assert_eq!(pi.recv_json()["ok"], true);
-        assert_eq!(
-            dispatcher.join().unwrap(),
-            Some(Err("session closing".to_owned()))
-        );
-    }
-
-    #[test]
-    fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none() {
-        let state = TestState::new();
-        // Before server starts: helper returns None and live_sessions returns empty.
-        let req = sample_delivery("block:missing", "sess-missing", "attempt-none", false);
-        assert_eq!(try_dispatch_to_pi(&state.0, &req), None);
-        assert!(query_live_sessions(&state.0).is_empty());
-
-        let _server = start(&state.0, &test_endpoint()).unwrap();
-        let mut client = TestClient::connect(&state.0);
-        client.send_json(&json!({
-            "id": "d1",
-            "type": "dispatch_to_pi",
-            "pane_id": "block:missing",
-            "session_id": "sess-missing",
-            "attempt_id": "attempt-none",
-            "delivery_id": "delivery-1",
-            "message_id": "message-1",
-            "thread_id": "thread-1",
-            "sender": "alice",
-            "body": "hi",
-            "envelope": "{}",
-            "urgent": false,
-        }));
-        let reply = client.recv_json();
-        assert_eq!(reply["id"], "d1");
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["result"]["delivered"], false);
-        assert_eq!(reply["result"]["reason"], "not_connected");
-
-        assert_eq!(try_dispatch_to_pi(&state.0, &req), None);
-    }
-
-    #[test]
-    fn invalid_json_and_unknown_type_do_not_crash_server() {
-        let state = TestState::new();
-        let _server = start(&state.0, &test_endpoint()).unwrap();
-        let mut client = TestClient::connect(&state.0);
-
-        client.send_raw("{not valid json\n");
-        let bad = client.recv_json();
-        assert_eq!(bad["ok"], false);
-        assert!(bad["error"].as_str().is_some());
-
-        client.send_raw("42\n");
-        let non_obj = client.recv_json();
-        assert_eq!(non_obj["ok"], false);
-
-        client.send_json(&json!({"id": "x1", "type": "nonexistent_request"}));
-        let unknown = client.recv_json();
-        assert_eq!(unknown["id"], "x1");
-        assert_eq!(unknown["ok"], false);
-
-        // Connection and server remain healthy for subsequent valid requests.
-        client.send_json(&json!({"id": "ok1", "type": "live_sessions"}));
-        let ok = client.recv_json();
-        assert_eq!(ok["id"], "ok1");
-        assert_eq!(ok["ok"], true);
-        assert_eq!(ok["result"]["sessions"], json!([]));
-    }
-
-    #[test]
-    fn before_turn_emits_policy_once_and_non_mention_prompt_is_not_intercepted() {
-        let state = TestState::new();
-        let _server = start(&state.0, &test_endpoint()).unwrap();
-        let mut client = TestClient::connect(&state.0);
-        client.send_json(&json!({
-            "id": "h1",
-            "type": "hello",
-            "runtime": "pi",
-            "session_id": "sess-bt",
-            "rex_block": "block:pi-bt",
-            "rex_session": "session:bt",
-        }));
-        assert_eq!(client.recv_json()["ok"], true);
-
-        client.send_json(&json!({"id": "bt1", "type": "before_turn"}));
-        let first = client.recv_json();
-        assert_eq!(first["ok"], true);
-        assert!(first["result"]["policy"].as_str().is_some());
-
-        client.send_json(&json!({"id": "bt2", "type": "before_turn"}));
-        let second = client.recv_json();
-        assert_eq!(second["ok"], true);
-        assert!(second["result"]["policy"].is_null());
-
-        client.send_json(&json!({
-            "id": "p1",
-            "type": "prompt_intercept",
-            "text": "just a regular prompt",
-        }));
-        let intercept = client.recv_json();
-        assert_eq!(intercept["ok"], true);
-        assert_eq!(intercept["result"]["handled"], false);
-
-        client.send_json(&json!({
-            "id": "s1",
-            "type": "auto_settle",
-            "final_text": "done",
-            "explicit_settled": true,
-        }));
-        let settle = client.recv_json();
-        assert_eq!(settle["ok"], true);
-        assert_eq!(settle["result"]["settled"], 0);
-
-        client.send_json(&json!({
-            "id": "t1",
-            "type": "tool",
-            "name": "namedrop_unknown",
-            "arguments": {},
-        }));
-        let tool = client.recv_json();
-        assert_eq!(tool["id"], "t1");
-        assert_eq!(tool["ok"], false);
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -70,6 +70,14 @@ impl RuntimeOptions {
     }
 }
 
+/// Parsed flags for `namedrop install`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstallOptions {
+    pub print_config: bool,
+    pub remove: bool,
+    pub yes: bool,
+}
+
 impl Cli {
     pub fn command_for(_kind: crate::mux::MuxKind) -> clap::Command {
         Self::command()
@@ -79,12 +87,19 @@ impl Cli {
         Self::try_parse()
     }
 
-    pub fn install_options(&self) -> Option<(bool, bool)> {
+    /// Return the parsed `install` options when the subcommand is `install`.
+    #[must_use]
+    pub fn install_options(&self) -> Option<InstallOptions> {
         match self.command {
             Command::Install {
                 print_config,
                 remove,
-            } => Some((print_config, remove)),
+                yes,
+            } => Some(InstallOptions {
+                print_config,
+                remove,
+                yes,
+            }),
             _ => None,
         }
     }
@@ -97,6 +112,17 @@ impl Cli {
             .or_else(|| self.session_start_hook_state_directory())
             .or_else(|| self.agy_hook().and_then(|(_, state)| state))
             .or(self.runtime.plugin_state.as_deref())
+    }
+
+    /// Whether `doctor` should ignore unnamed-pane notices (`ND-SETUP-002`).
+    #[must_use]
+    pub fn doctor_ignore_unnamed(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Doctor(DoctorArgs {
+                ignore_unnamed: true
+            })
+        )
     }
 
     pub fn is_mcp(&self) -> bool {
@@ -174,7 +200,13 @@ impl Cli {
             }
             None => self.input_json.clone(),
         };
-        serde_json::from_str(&text).map_err(crate::input_schema_error)
+        let mut value: Value = serde_json::from_str(&text).map_err(crate::input_schema_error)?;
+        if matches!(self.command, Command::Send(SendArgs { urgent: true }))
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("urgent".to_owned(), Value::Bool(true));
+        }
+        Ok(value)
     }
 
     pub fn described_operation(&self) -> Option<&str> {
@@ -256,11 +288,24 @@ impl Cli {
         }
     }
 
+    /// Return `true` when the subcommand is `namedrop rex ensure --from-server`.
+    #[must_use]
     pub fn rex_ensure_from_server(&self) -> bool {
         matches!(
             self.command,
             Command::Rex {
                 command: RexCommand::Ensure { from_server: true }
+            }
+        )
+    }
+
+    /// Return `true` when the subcommand is `namedrop rex ensure` without `--from-server`.
+    #[must_use]
+    pub fn is_rex_ensure(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Rex {
+                command: RexCommand::Ensure { from_server: false }
             }
         )
     }
@@ -354,22 +399,27 @@ enum Command {
         print_config: bool,
         #[arg(long)]
         remove: bool,
+        /// Confirm installation or removal without an interactive prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Deactivate Namedrop for this Rex session while preserving its data.
     Deactivate,
     /// Inspect collaboration health without changing state.
-    Doctor,
+    Doctor(DoctorArgs),
     /// Permanently purge this Rex session's Namedrop data after confirmation.
     Purge,
     /// Describe agent-facing operations, input schemas, and examples.
     Describe(DescribeArgs),
+    /// List this Rex session's names and live agents (alias for `address list`).
+    Roster,
     /// Create and manage agent names in this Rex session.
     Address {
         #[command(subcommand)]
         command: AddressCommand,
     },
     /// Send a collaboration message; leading mentions are its recipients.
-    Send,
+    Send(SendArgs),
     /// Reply to a collaboration message.
     Reply,
     /// Answer a registration challenge for the agent in this pane.
@@ -435,9 +485,10 @@ enum RexCommand {
     Bridge,
     /// Run a Namedrop palette action in this process.
     Action { name: String },
-    /// Start the bridge only when this process was started by its Rex server.
+    /// Start the bridge for the current Rex server.
     Ensure {
-        #[arg(long, required = true)]
+        /// Require the parent process to be the Rex server itself (load-time start).
+        #[arg(long)]
         from_server: bool,
     },
 }
@@ -460,11 +511,12 @@ impl Command {
             Self::Install { remove: true, .. } => "install.remove",
             Self::Install { .. } => "install",
             Self::Deactivate => "deactivate",
-            Self::Doctor => "doctor",
+            Self::Doctor(_) => "doctor",
             Self::Purge => "purge",
             Self::Describe(_) => "describe",
+            Self::Roster => "address.list",
             Self::Address { command } => command.operation(),
-            Self::Send => "send",
+            Self::Send(_) => "send",
             Self::Reply => "reply",
             Self::Register => "register",
             Self::Ack => "ack",
@@ -582,6 +634,20 @@ struct DescribeArgs {
     /// One operation token, such as `send`; omit it to describe all operations.
     #[arg(value_name = "OPERATION-TOKEN")]
     operation: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Ignore unnamed-pane notices (`ND-SETUP-002`) so post-install checks exit 0 when healthy.
+    #[arg(long)]
+    ignore_unnamed: bool,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+    /// Queue an immediate mid-turn urgent interrupt for active recipients.
+    #[arg(long)]
+    urgent: bool,
 }
 
 #[derive(Debug, Args)]
@@ -828,7 +894,7 @@ impl ReminderCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, UiMode};
+    use super::{Cli, InstallOptions, UiMode};
     use clap::Parser;
 
     #[test]
@@ -866,8 +932,45 @@ mod tests {
             assert_eq!(cli.naming_ui(), Some((true, expected)));
         }
         let install = Cli::try_parse_from(["namedrop", "install", "--remove"]).unwrap();
-        assert_eq!(install.install_options(), Some((false, true)));
+        assert_eq!(
+            install.install_options(),
+            Some(InstallOptions {
+                print_config: false,
+                remove: true,
+                yes: false,
+            })
+        );
         assert_eq!(install.operation(), "install.remove");
+
+        let install_y = Cli::try_parse_from(["namedrop", "install", "-y"]).unwrap();
+        assert_eq!(
+            install_y.install_options(),
+            Some(InstallOptions {
+                print_config: false,
+                remove: false,
+                yes: true,
+            })
+        );
+
+        let install_yes = Cli::try_parse_from(["namedrop", "install", "--yes"]).unwrap();
+        assert_eq!(
+            install_yes.install_options(),
+            Some(InstallOptions {
+                print_config: false,
+                remove: false,
+                yes: true,
+            })
+        );
+
+        let remove_y = Cli::try_parse_from(["namedrop", "install", "--remove", "-y"]).unwrap();
+        assert_eq!(
+            remove_y.install_options(),
+            Some(InstallOptions {
+                print_config: false,
+                remove: true,
+                yes: true,
+            })
+        );
 
         let bridge =
             Cli::try_parse_from(["namedrop", "--endpoint", "rex:/tmp/r.sock", "rex", "bridge"])
@@ -875,9 +978,37 @@ mod tests {
         assert!(bridge.is_rex_bridge());
         assert_eq!(bridge.operation(), "rex.bridge");
 
+        let ensure = Cli::try_parse_from(["namedrop", "rex", "ensure"]).unwrap();
+        assert!(ensure.is_rex_ensure());
+        assert!(!ensure.rex_ensure_from_server());
+        assert_eq!(ensure.operation(), "rex.ensure");
+
+        let ensure_from_server =
+            Cli::try_parse_from(["namedrop", "rex", "ensure", "--from-server"]).unwrap();
+        assert!(ensure_from_server.rex_ensure_from_server());
+        assert!(!ensure_from_server.is_rex_ensure());
+
         let mcp = Cli::try_parse_from(["namedrop", "mcp"]).unwrap();
         assert!(mcp.is_mcp());
         assert_eq!(mcp.operation(), "mcp");
+
+        let roster = Cli::try_parse_from(["namedrop", "roster"]).unwrap();
+        assert_eq!(roster.operation(), "address.list");
+
+        let doctor = Cli::try_parse_from(["namedrop", "doctor", "--ignore-unnamed"]).unwrap();
+        assert_eq!(doctor.operation(), "doctor");
+        assert!(doctor.doctor_ignore_unnamed());
+
+        let urgent_send = Cli::try_parse_from([
+            "namedrop",
+            "send",
+            "--urgent",
+            "--input-json",
+            r#"{"request_id":"s-1","source":"@peer stop"}"#,
+        ])
+        .unwrap();
+        assert_eq!(urgent_send.operation(), "send");
+        assert_eq!(urgent_send.input().unwrap()["urgent"], true);
 
         let agy_stop = Cli::try_parse_from(["namedrop", "hook", "agy", "stop"]).unwrap();
         assert_eq!(agy_stop.agy_hook(), Some((super::AgyHookEvent::Stop, None)));

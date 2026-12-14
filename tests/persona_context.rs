@@ -1733,16 +1733,18 @@ fn the_installed_session_start_hooks_keep_their_runtime_commands() {
     let agy_package = PathBuf::from(agy_installed["path"].as_str().unwrap());
     let hooks: Value =
         serde_json::from_str(&fs::read_to_string(agy_package.join("hooks.json")).unwrap()).unwrap();
+    assert!(hooks["namedrop"]["SessionStart"][0].get("hooks").is_none());
     assert_eq!(
-        hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        hooks["namedrop"]["SessionStart"][0]["command"],
         format!(
             "NAMEDROP_HOOK_RUNTIME=agy '{}' hook agy session-start --state-directory '{}'",
             executable.display(),
             directory.state.display()
         )
     );
+    assert!(hooks["namedrop"]["PreInvocation"][0].get("hooks").is_none());
     assert_eq!(
-        hooks["hooks"]["PreInvocation"][0]["hooks"][0]["command"],
+        hooks["namedrop"]["PreInvocation"][0]["command"],
         format!(
             "NAMEDROP_HOOK_RUNTIME=agy '{}' hook agy pre-invocation --state-directory '{}'",
             executable.display(),

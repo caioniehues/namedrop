@@ -8,7 +8,6 @@ use crate::{
     AgentConfigDirectories, AgentRuntime, AgentSessionId, Clock, DeliveryAttemptId,
     DeliveryEnvelope, IdGenerator, InheritedDirectories, IntegrationToolInvocation,
     LifecycleRuntime, PaneAddressId, ProcessIds, SpaceId, StateStore, SystemClock,
-    agy_hook::{UrgentDelivery, enqueue_urgent},
     final_reply::{TrackedOutcome, split_outcome_trailer},
     mux::{
         Budget, Endpoint, Mux,
@@ -38,20 +37,38 @@ const JSONRPC_INVALID_PARAMS: i64 = -32602;
 /// `$ANTIGRAVITY_CONVERSATION_ID`; tests inject a `FakeMux` via `with_mux`.
 #[derive(Clone)]
 pub struct McpContext {
-    pub state_directory: PathBuf,
-    pub endpoint: Option<String>,
-    pub space: Option<String>,
-    pub pane: Option<String>,
-    pub cwd: PathBuf,
-    pub home_directory: Option<PathBuf>,
-    pub conversation_id: Option<String>,
-    pub mux: Option<Arc<dyn Mux>>,
+    state_directory: PathBuf,
+    endpoint: Option<String>,
+    explicit_endpoint: Option<String>,
+    space: Option<String>,
+    pane: Option<String>,
+    cwd: PathBuf,
+    home_directory: Option<PathBuf>,
+    conversation_id: Option<String>,
+    mux: Option<Arc<dyn Mux>>,
+}
+
+impl std::fmt::Debug for McpContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpContext")
+            .field("state_directory", &self.state_directory)
+            .field("endpoint", &self.endpoint)
+            .field("explicit_endpoint", &self.explicit_endpoint)
+            .field("space", &self.space)
+            .field("pane", &self.pane)
+            .field("cwd", &self.cwd)
+            .field("home_directory", &self.home_directory)
+            .field("conversation_id", &self.conversation_id)
+            .field("has_mux", &self.mux.is_some())
+            .finish()
+    }
 }
 
 impl McpContext {
     /// Discover state directory, Rex endpoint/space/pane, and conversation ID
     /// from the live environment (`$REX_BLOCK`, `$ANTIGRAVITY_CONVERSATION_ID`,
     /// `$PI_SESSION_ID`, `$NAMEDROP_*`).
+    #[must_use]
     pub fn from_env(state: &Path, endpoint: Option<&str>) -> Self {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let home_directory = env::var_os("HOME")
@@ -75,13 +92,23 @@ impl McpContext {
         let (resolved_endpoint, resolved_space, resolved_pane) = match resolved {
             Some(Home::Rex(place)) => {
                 if let (Some(cid), Some(agent_rt)) = (&conversation_id, detected_runtime) {
-                    let _ = place.bind(
-                        state,
-                        &AgentSessionId::new(cid),
-                        agent_rt,
-                        &crate::mux::processes::ThisMachine,
-                        SystemClock.now_unix_ms(),
-                    );
+                    let skip_subagent = agent_rt == AgentRuntime::Agy
+                        && crate::agy_hook::is_subagent_hook_context(
+                            state,
+                            place.pane.as_ref().map(crate::mux::PaneId::as_str),
+                            cid,
+                            None,
+                            &ThisProcess,
+                        );
+                    if !skip_subagent {
+                        let _ = place.bind(
+                            state,
+                            &AgentSessionId::new(cid),
+                            agent_rt,
+                            &crate::mux::processes::ThisMachine,
+                            SystemClock.now_unix_ms(),
+                        );
+                    }
                 }
                 (
                     Some(place.endpoint.key),
@@ -99,6 +126,7 @@ impl McpContext {
         Self {
             state_directory: state.to_path_buf(),
             endpoint: resolved_endpoint,
+            explicit_endpoint: endpoint.map(str::to_owned),
             space: resolved_space,
             pane: resolved_pane,
             cwd,
@@ -110,6 +138,7 @@ impl McpContext {
 
     /// Construct a context backed by an explicit multiplexer (e.g. `FakeMux`
     /// in unit/integration tests).
+    #[must_use]
     pub fn with_mux(
         state_directory: PathBuf,
         endpoint: impl Into<String>,
@@ -121,6 +150,7 @@ impl McpContext {
         Self {
             state_directory,
             endpoint: Some(endpoint.into()),
+            explicit_endpoint: None,
             space,
             pane,
             cwd,
@@ -128,6 +158,29 @@ impl McpContext {
             conversation_id: None,
             mux: Some(mux),
         }
+    }
+
+    /// Override the home directory used when resolving user-level config.
+    #[must_use]
+    pub fn with_home_directory(mut self, home_directory: PathBuf) -> Self {
+        self.home_directory = Some(home_directory);
+        self
+    }
+
+    /// Bind an explicit agent conversation or session ID for live pane recovery.
+    #[must_use]
+    pub fn with_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
+    }
+
+    /// Pin an explicit Rex endpoint, keeping `endpoint` and `explicit_endpoint` in sync.
+    #[must_use]
+    pub fn with_explicit_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        self.endpoint = Some(endpoint.clone());
+        self.explicit_endpoint = Some(endpoint);
+        self
     }
 
     fn with_runtime<T>(
@@ -145,21 +198,15 @@ impl McpContext {
                 .endpoint
                 .clone()
                 .unwrap_or_else(|| mux.endpoint().key.clone());
-            let mut space = self.space.clone();
-            let mut pane = pane_override
-                .map(str::to_owned)
-                .or_else(|| self.pane.clone());
-            if (space.is_none() || pane.is_none())
-                && let Some(cid) = self.conversation_id.as_deref()
-                && let Some((found_space, found_pane)) = crate::locate_agent_session_pane(mux, cid)
-            {
-                if space.is_none() {
-                    space = Some(found_space);
-                }
-                if pane.is_none() {
-                    pane = Some(found_pane);
-                }
-            }
+            let (space, pane) = resolve_live_location(
+                mux,
+                self.space.clone(),
+                pane_override
+                    .map(str::to_owned)
+                    .or_else(|| self.pane.clone()),
+                pane_override,
+                self.conversation_id.as_deref(),
+            );
             let runtime = LifecycleRuntime {
                 state_directory: &self.state_directory,
                 home_directory: self.home_directory.as_deref(),
@@ -176,13 +223,34 @@ impl McpContext {
         }
 
         let inherited: &dyn Inherited = &ThisProcess;
-        let flags = Flags {
-            endpoint: self.endpoint.as_deref(),
-            space: self.space.as_deref(),
-            pane: pane_override.or(self.pane.as_deref()),
-            plugin_state: Some(&self.state_directory),
+        let place = if let Some(explicit) = self.explicit_endpoint.as_deref() {
+            let flags = Flags {
+                endpoint: Some(explicit),
+                space: self.space.as_deref(),
+                pane: pane_override.or(self.pane.as_deref()),
+                plugin_state: Some(&self.state_directory),
+            };
+            let Home::Rex(place) = home::resolve(&flags, inherited)?;
+            place
+        } else {
+            let live_flags = Flags {
+                endpoint: None,
+                space: None,
+                pane: pane_override,
+                plugin_state: Some(&self.state_directory),
+            };
+            let resolved = home::resolve(&live_flags, inherited).or_else(|_| {
+                let fallback_flags = Flags {
+                    endpoint: self.endpoint.as_deref(),
+                    space: self.space.as_deref(),
+                    pane: pane_override.or(self.pane.as_deref()),
+                    plugin_state: Some(&self.state_directory),
+                };
+                home::resolve(&fallback_flags, inherited)
+            })?;
+            let Home::Rex(place) = resolved;
+            place
         };
-        let Home::Rex(place) = home::resolve(&flags, inherited)?;
         let _ = crate::rex_bridge::ensure(&self.state_directory, &place.endpoint);
         let mux = crate::mux::connect_inherited(
             &self.state_directory,
@@ -193,19 +261,13 @@ impl McpContext {
         )
         .map_err(|error| error.to_string())?;
 
-        let mut space = place.space.map(|s| s.as_str().to_owned());
-        let mut pane = place.pane.map(|p| p.as_str().to_owned());
-        if (space.is_none() || pane.is_none())
-            && let Some(cid) = self.conversation_id.as_deref()
-            && let Some((found_space, found_pane)) = crate::locate_agent_session_pane(&mux, cid)
-        {
-            if space.is_none() {
-                space = Some(found_space);
-            }
-            if pane.is_none() {
-                pane = Some(found_pane);
-            }
-        }
+        let (space, pane) = resolve_live_location(
+            &mux,
+            place.space.map(|s| s.as_str().to_owned()),
+            place.pane.map(|p| p.as_str().to_owned()),
+            pane_override,
+            self.conversation_id.as_deref(),
+        );
         let directories = InheritedDirectories::from_environment();
         let home_dir = self
             .home_directory
@@ -225,6 +287,58 @@ impl McpContext {
         };
         action(&runtime)
     }
+}
+
+/// Verify cached MCP space/pane coordinates against the live multiplexer.
+///
+/// Long-lived `namedrop mcp` processes started in an earlier Rex session keep
+/// their startup `space`/`pane` cached; if that session closed or the pane
+/// moved, clear the stale coordinates and recover via live pane lookup,
+/// exact `conversation_id` matching, or `cwd` worktree discovery.
+fn resolve_live_location<M: crate::mux::MuxRead>(
+    mux: &M,
+    mut space: Option<String>,
+    mut pane: Option<String>,
+    pane_override: Option<&str>,
+    conversation_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if let Some(space_id) = space.as_deref()
+        && crate::discover_worktree_for_workspace(mux, space_id).is_err()
+    {
+        space = None;
+    }
+    if pane_override.is_none()
+        && let Some(p) = pane.as_deref()
+    {
+        match crate::pane_workspace(mux, p) {
+            Ok(actual_space) => {
+                if space.as_deref() != Some(actual_space.as_str()) {
+                    space = Some(actual_space);
+                }
+            }
+            Err(_) => {
+                pane = None;
+            }
+        }
+    }
+    if space.is_none()
+        && let Some(p) = pane.as_deref()
+        && let Ok(found_space) = crate::pane_workspace(mux, p)
+    {
+        space = Some(found_space);
+    }
+    if (space.is_none() || pane.is_none())
+        && let Some(cid) = conversation_id
+        && let Some((found_space, found_pane)) = crate::locate_agent_session_pane(mux, cid)
+    {
+        if pane.is_none() {
+            space = Some(found_space);
+            pane = Some(found_pane);
+        } else if space.is_none() {
+            space = Some(found_space);
+        }
+    }
+    (space, pane)
 }
 
 /// Run the stdio JSON-RPC 2.0 MCP server until stdin closes.
@@ -384,7 +498,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "namedrop_reply",
-            "description": "Reply to or explicitly settle a received delivery attempt.",
+            "description": "Reply to or explicitly settle a received delivery attempt. Held attempts cannot be answered or settled here; stop and ask the human before cancelling.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -655,17 +769,25 @@ fn call_roster(args: Value, ctx: &McpContext) -> Result<Value, String> {
     })
 }
 
-fn read_other_sessions<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
+pub(crate) fn discover_runtime_worktree<M, C, I>(
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<crate::DiscoveredWorktree, String>
+where
+    M: Mux,
+{
+    match runtime.workspace_id {
+        Some(workspace_id) => crate::discover_worktree_for_workspace(runtime.mux, workspace_id),
+        None => crate::discover_worktree(runtime.mux, runtime.cwd),
+    }
+}
+
+pub(crate) fn read_other_sessions<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
 where
     M: Mux,
     C: Clock,
     I: IdGenerator,
 {
-    let discovered = match runtime.workspace_id {
-        Some(workspace_id) => crate::discover_worktree_for_workspace(runtime.mux, workspace_id),
-        None => crate::discover_worktree(runtime.mux, runtime.cwd),
-    };
-    let Ok(discovered) = discovered else {
+    let Ok(discovered) = discover_runtime_worktree(runtime) else {
         return json!({ "count": 0, "aliases": [] });
     };
     let space_id = discovered.namespace(runtime.session_socket_id).space_id;
@@ -696,8 +818,7 @@ struct SendArgs {
     handoff: bool,
 }
 
-fn call_send(args: Value, ctx: &McpContext) -> Result<Value, String> {
-    let args: SendArgs = serde_json::from_value(args).map_err(crate::input_schema_error)?;
+fn prepare_mcp_send_source(args: &SendArgs) -> Result<(&str, String), String> {
     if args.recipients.is_empty() {
         return Err("recipients must contain at least one recipient".to_owned());
     }
@@ -730,41 +851,59 @@ fn call_send(args: Value, ctx: &McpContext) -> Result<Value, String> {
         full_body = format!("{full_body}\n\nContext references: {}", refs.join(" "));
     }
     let source = format!("{} {full_body}", formatted_recipients.join(" "));
+    Ok((body, source))
+}
 
+fn execute_mcp_send<M, C, I>(
+    args: &SendArgs,
+    request_id: String,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let (body, source) = prepare_mcp_send_source(args)?;
+    let coordination_id = if args.handoff {
+        let coord = crate::execute_handoff_operation(
+            "handoff.begin",
+            json!({
+                "request_id": runtime.ids.next_id("mcp-handoff"),
+                "deliverable": body,
+            }),
+            runtime,
+        )?;
+        coord["coordination_id"].as_str().map(str::to_owned)
+    } else {
+        None
+    };
+
+    let mut send_input = json!({
+        "request_id": request_id,
+        "source": source,
+        "author_kind": "agent_session",
+    });
+    if args.urgent {
+        send_input["urgent"] = json!(true);
+    }
+    if let Some(ref coord_id) = coordination_id {
+        send_input["coordination_id"] = json!(coord_id);
+    }
+    crate::validate_message_input("send", send_input.clone())?;
+    let mut receipt = crate::execute_message_operation("send", send_input, runtime)?;
+
+    if let Some(coord_id) = coordination_id {
+        receipt["coordination_id"] = json!(coord_id);
+    }
+    Ok(receipt)
+}
+
+fn call_send(args: Value, ctx: &McpContext) -> Result<Value, String> {
+    let args: SendArgs = serde_json::from_value(args).map_err(crate::input_schema_error)?;
+    let _ = prepare_mcp_send_source(&args)?;
     ctx.with_runtime(None, |runtime| {
-        let coordination_id = if args.handoff {
-            let coord = crate::execute_handoff_operation(
-                "handoff.begin",
-                json!({
-                    "request_id": runtime.ids.next_id("mcp-handoff"),
-                    "deliverable": body,
-                }),
-                runtime,
-            )?;
-            coord["coordination_id"].as_str().map(str::to_owned)
-        } else {
-            None
-        };
-
-        let mut send_input = json!({
-            "request_id": runtime.ids.next_id("mcp-send"),
-            "source": source,
-            "author_kind": "agent_session",
-        });
-        if let Some(ref coord_id) = coordination_id {
-            send_input["coordination_id"] = json!(coord_id);
-        }
-        crate::validate_message_input("send", send_input.clone())?;
-        let mut receipt = crate::execute_message_operation("send", send_input, runtime)?;
-
-        if let Some(coord_id) = coordination_id {
-            receipt["coordination_id"] = json!(coord_id);
-        }
-        if args.urgent {
-            let notified = record_urgent_markers(runtime, &receipt, body);
-            receipt["urgent"] = json!(true);
-            receipt["urgent_notified_sessions"] = json!(notified);
-        }
+        let mut receipt = execute_mcp_send(&args, runtime.ids.next_id("mcp-send"), runtime)?;
         if ctx.mux.is_none() {
             schedule_mailbox_wake(runtime, &mut receipt);
         }
@@ -782,74 +921,6 @@ fn normalize_recipient_token(raw: &str) -> Result<String, String> {
     } else {
         Ok(format!("@{trimmed}"))
     }
-}
-
-fn record_urgent_markers<M, C, I>(
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-    receipt: &Value,
-    body: &str,
-) -> Vec<String>
-where
-    M: Mux,
-    C: Clock,
-    I: IdGenerator,
-{
-    let discovered = match runtime.workspace_id {
-        Some(workspace_id) => crate::discover_worktree_for_workspace(runtime.mux, workspace_id),
-        None => crate::discover_worktree(runtime.mux, runtime.cwd),
-    };
-    let Ok(discovered) = discovered else {
-        return Vec::new();
-    };
-    let namespace = discovered.namespace(runtime.session_socket_id);
-    let Some(mut store) = StateStore::open_read_only(runtime.state_directory)
-        .ok()
-        .flatten()
-    else {
-        return Vec::new();
-    };
-    let Ok(addresses) = store.transaction(|tx| tx.list_pane_addresses(&namespace)) else {
-        return Vec::new();
-    };
-    let sender_alias = runtime
-        .current_pane_id
-        .and_then(|pane| {
-            addresses
-                .iter()
-                .find(|addr| addr.pane_id.as_deref() == Some(pane))
-                .map(|addr| format!("@{}", addr.alias))
-        })
-        .unwrap_or_else(|| "a collaborator".to_owned());
-    let message_id = receipt["message_id"].as_str().map(str::to_owned);
-    let now_ms = runtime.clock.now_unix_ms();
-
-    let mut notified = Vec::new();
-    let Some(recipients) = receipt["recipients"].as_array() else {
-        return notified;
-    };
-    for recipient in recipients {
-        let Some(addr_id) = recipient["address_id"].as_str() else {
-            continue;
-        };
-        let Some(session) = addresses
-            .iter()
-            .find(|addr| addr.id.as_str() == addr_id)
-            .and_then(|addr| addr.agent_session_id.as_ref())
-        else {
-            continue;
-        };
-        let entry = UrgentDelivery {
-            from: Some(sender_alias.clone()),
-            message_id: message_id.clone(),
-            attempt_id: None,
-            body: body.to_owned(),
-            sent_at_ms: Some(now_ms),
-        };
-        if enqueue_urgent(runtime.state_directory, session.as_str(), &entry).is_ok() {
-            notified.push(session.as_str().to_owned());
-        }
-    }
-    notified
 }
 
 #[derive(Deserialize)]
@@ -900,7 +971,7 @@ fn call_reply(args: Value, ctx: &McpContext) -> Result<Value, String> {
             .ok_or_else(|| "body is required unless no_reply is true".to_owned())?;
 
         let envelope = load_attempt_envelope(runtime, attempt_id)?;
-        let reply_input = build_bound_reply_input(&envelope, body, false)?;
+        let reply_input = build_bound_reply_input(&envelope, body, ReplyContextDirective::None)?;
         let expanded = crate::expand_attempt_reply(reply_input, Some(runtime.state_directory))?;
         crate::validate_message_input("reply", expanded.clone())?;
         let mut result = crate::execute_message_operation("reply", expanded, runtime)?;
@@ -911,7 +982,13 @@ fn call_reply(args: Value, ctx: &McpContext) -> Result<Value, String> {
     })
 }
 
-fn load_attempt_envelope<M, C, I>(
+pub(crate) enum ReplyContextDirective<'a> {
+    None,
+    RequestContext,
+    DeclineContextRequest(&'a str),
+}
+
+pub(crate) fn load_attempt_envelope<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
     attempt_id: &str,
 ) -> Result<DeliveryEnvelope, String>
@@ -920,10 +997,7 @@ where
     C: Clock,
     I: IdGenerator,
 {
-    let discovered = match runtime.workspace_id {
-        Some(workspace_id) => crate::discover_worktree_for_workspace(runtime.mux, workspace_id)?,
-        None => crate::discover_worktree(runtime.mux, runtime.cwd)?,
-    };
+    let discovered = discover_runtime_worktree(runtime)?;
     let namespace = discovered.namespace(runtime.session_socket_id);
     let pane_id = runtime
         .current_pane_id
@@ -948,10 +1022,10 @@ where
         .map_err(|error| error.to_string())
 }
 
-fn build_bound_reply_input(
+pub(crate) fn build_bound_reply_input(
     envelope: &DeliveryEnvelope,
     body: &str,
-    request_context: bool,
+    directive: ReplyContextDirective<'_>,
 ) -> Result<Value, String> {
     let op = envelope
         .control
@@ -988,10 +1062,20 @@ fn build_bound_reply_input(
         format!("@{} {safe_body}", envelope.control.sender.alias)
     };
     input["source"] = json!(source);
-    if request_context {
-        input["request_context"] = json!(true);
-        if let Some(obj) = input.as_object_mut() {
-            obj.remove("context");
+    match directive {
+        ReplyContextDirective::None => {}
+        ReplyContextDirective::RequestContext => {
+            input["request_context"] = json!(true);
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove("context");
+            }
+        }
+        ReplyContextDirective::DeclineContextRequest(grant_id) => {
+            input["decline_context_request"] = json!(grant_id);
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove("context");
+                obj.remove("request_context");
+            }
         }
     }
     match outcome {
@@ -1018,124 +1102,128 @@ struct InboxArgs {
 fn call_inbox(args: Value, ctx: &McpContext) -> Result<Value, String> {
     let args: InboxArgs = serde_json::from_value(args).map_err(crate::input_schema_error)?;
     ctx.with_runtime(None, |runtime| {
-        let (envelopes, held_pointers, inbox_note) =
-            match crate::execute_integration_operation("delivery.inbox", json!({}), runtime) {
-                Ok(val) => (
-                    val.get("envelopes").cloned().unwrap_or_else(|| json!([])),
-                    val.get("held").cloned(),
-                    None,
-                ),
-                Err(error) => (json!([]), None, Some(error)),
-            };
-
-        let discovered = match runtime.workspace_id {
-            Some(workspace_id) => {
-                crate::discover_worktree_for_workspace(runtime.mux, workspace_id)?
-            }
-            None => crate::discover_worktree(runtime.mux, runtime.cwd)?,
-        };
-        let namespace = discovered.namespace(runtime.session_socket_id);
-
-        let (queued, inflight, held, attention_items) = if let Some(mut store) =
-            StateStore::open_read_only(runtime.state_directory)
-                .map_err(|error| error.to_string())?
-        {
-            store
-                .transaction(|tx| {
-                    let addresses = tx.list_pane_addresses(&namespace)?;
-                    let my_address_id = runtime.current_pane_id.and_then(|pane| {
-                        addresses
-                            .iter()
-                            .find(|addr| addr.pane_id.as_deref() == Some(pane))
-                            .map(|addr| addr.id.clone())
-                    });
-                    let matches_scope = |addr: &PaneAddressId| {
-                        my_address_id.as_ref().is_none_or(|mine| mine == addr)
-                    };
-
-                    let queued: Vec<Value> = tx
-                        .queued_mailbox_heads(&namespace)?
-                        .into_iter()
-                        .filter(|(addr, _, _)| matches_scope(addr))
-                        .map(|(addr, delivery_id, created_at_ms)| {
-                            let alias = addresses
-                                .iter()
-                                .find(|a| a.id == addr)
-                                .map(|a| a.alias.as_str())
-                                .unwrap_or("");
-                            json!({
-                                "address_id": addr,
-                                "alias": alias,
-                                "delivery_id": delivery_id,
-                                "created_at_ms": created_at_ms,
-                            })
-                        })
-                        .collect();
-
-                    let inflight: Vec<Value> = tx
-                        .inflight_delivery_attempts(&namespace)?
-                        .into_iter()
-                        .filter(|attempt| matches_scope(&attempt.address_id))
-                        .map(|attempt| {
-                            json!({
-                                "attempt_id": attempt.attempt_id,
-                                "address_id": attempt.address_id,
-                                "pane_id": attempt.pane_id,
-                                "agent_session_id": attempt.agent_session_id,
-                                "state": attempt.state,
-                                "created_at_ms": attempt.created_at_ms,
-                            })
-                        })
-                        .collect();
-
-                    let held: Vec<Value> = tx
-                        .held_deliveries(&namespace)?
-                        .into_iter()
-                        .filter(|item| matches_scope(&item.address_id))
-                        .map(|item| {
-                            json!({
-                                "attempt_id": item.attempt_id,
-                                "delivery_id": item.delivery_id,
-                                "address_id": item.address_id,
-                                "alias": item.alias,
-                                "message_id": item.message_id,
-                                "thread_id": item.thread_id,
-                            })
-                        })
-                        .collect();
-
-                    let attention = tx.unresolved_attention_items(&namespace)?;
-                    Ok((queued, inflight, held, attention))
-                })
-                .map_err(|error| error.to_string())?
-        } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        };
-
-        let mut response = json!({
-            "envelopes": envelopes,
-            "queued": queued,
-            "inflight": inflight,
-            "held": held,
-            "attention_items": attention_items,
-        });
-        if let Some(held_pointers) = held_pointers {
-            response["held_pointers"] = held_pointers;
-        }
-        if let Some(note) = inbox_note {
-            response["inbox_note"] = json!(note);
-        }
-        if args.include_settled
-            && let Ok(status) = crate::execute_handoff_operation(
-                "handoff.status",
-                json!({ "include_completed": true, "limit": 20, "offset": 0 }),
-                runtime,
-            )
-        {
-            response["settled_handoffs"] = status;
-        }
-        Ok(response)
+        execute_unified_inbox(args.include_settled, runtime)
     })
+}
+
+pub(crate) fn execute_unified_inbox<M, C, I>(
+    include_settled: bool,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let (envelopes, held_pointers, inbox_note) =
+        match crate::execute_integration_operation("delivery.inbox", json!({}), runtime) {
+            Ok(val) => (
+                val.get("envelopes").cloned().unwrap_or_else(|| json!([])),
+                val.get("held").cloned(),
+                None,
+            ),
+            Err(error) => (json!([]), None, Some(error)),
+        };
+
+    let discovered = discover_runtime_worktree(runtime)?;
+    let namespace = discovered.namespace(runtime.session_socket_id);
+
+    let (queued, inflight, held, attention_items) = if let Some(mut store) =
+        StateStore::open_read_only(runtime.state_directory).map_err(|error| error.to_string())?
+    {
+        store
+            .transaction(|tx| {
+                let addresses = tx.list_pane_addresses(&namespace)?;
+                let my_address_id = runtime.current_pane_id.and_then(|pane| {
+                    addresses
+                        .iter()
+                        .find(|addr| addr.pane_id.as_deref() == Some(pane))
+                        .map(|addr| addr.id.clone())
+                });
+                let matches_scope =
+                    |addr: &PaneAddressId| my_address_id.as_ref().is_none_or(|mine| mine == addr);
+
+                let queued: Vec<Value> = tx
+                    .queued_mailbox_heads(&namespace)?
+                    .into_iter()
+                    .filter(|(addr, _, _)| matches_scope(addr))
+                    .map(|(addr, delivery_id, created_at_ms)| {
+                        let alias = addresses
+                            .iter()
+                            .find(|a| a.id == addr)
+                            .map_or("", |a| a.alias.as_str());
+                        json!({
+                            "address_id": addr,
+                            "alias": alias,
+                            "delivery_id": delivery_id,
+                            "created_at_ms": created_at_ms,
+                        })
+                    })
+                    .collect();
+
+                let inflight: Vec<Value> = tx
+                    .inflight_delivery_attempts(&namespace)?
+                    .into_iter()
+                    .filter(|attempt| matches_scope(&attempt.address_id))
+                    .map(|attempt| {
+                        json!({
+                            "attempt_id": attempt.attempt_id,
+                            "address_id": attempt.address_id,
+                            "pane_id": attempt.pane_id,
+                            "agent_session_id": attempt.agent_session_id,
+                            "state": attempt.state,
+                            "created_at_ms": attempt.created_at_ms,
+                        })
+                    })
+                    .collect();
+
+                let held: Vec<Value> = tx
+                    .held_deliveries(&namespace)?
+                    .into_iter()
+                    .filter(|item| matches_scope(&item.address_id))
+                    .map(|item| {
+                        json!({
+                            "attempt_id": item.attempt_id,
+                            "delivery_id": item.delivery_id,
+                            "address_id": item.address_id,
+                            "alias": item.alias,
+                            "message_id": item.message_id,
+                            "thread_id": item.thread_id,
+                        })
+                    })
+                    .collect();
+
+                let attention = tx.unresolved_attention_items(&namespace)?;
+                Ok((queued, inflight, held, attention))
+            })
+            .map_err(|error| error.to_string())?
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let mut response = json!({
+        "envelopes": envelopes,
+        "queued": queued,
+        "inflight": inflight,
+        "held": held,
+        "attention_items": attention_items,
+    });
+    if let Some(held_pointers) = held_pointers {
+        response["held_pointers"] = held_pointers;
+    }
+    if let Some(note) = inbox_note {
+        response["inbox_note"] = json!(note);
+    }
+    if include_settled
+        && let Ok(status) = crate::execute_handoff_operation(
+            "handoff.status",
+            json!({ "include_completed": true, "limit": 20, "offset": 0 }),
+            runtime,
+        )
+    {
+        response["settled_handoffs"] = status;
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -1195,28 +1283,7 @@ fn call_handoff(args: Value, ctx: &McpContext) -> Result<Value, String> {
             .filter(|s| !s.is_empty())
         {
             None => crate::execute_handoff_operation("handoff.status", json!({}), runtime),
-            Some(id) => {
-                if id.starts_with("message-") {
-                    crate::execute_handoff_operation(
-                        "handoff.results",
-                        json!({ "message_id": id }),
-                        runtime,
-                    )
-                } else {
-                    crate::execute_handoff_operation(
-                        "handoff.results",
-                        json!({ "coordination_id": id }),
-                        runtime,
-                    )
-                    .or_else(|_| {
-                        crate::execute_handoff_operation(
-                            "handoff.results",
-                            json!({ "message_id": id }),
-                            runtime,
-                        )
-                    })
-                }
-            }
+            Some(id) => resolve_handoff_results_by_id(id, runtime),
         },
         "preview" => {
             let source = args
@@ -1265,7 +1332,35 @@ fn call_handoff(args: Value, ctx: &McpContext) -> Result<Value, String> {
     })
 }
 
-fn collect_reconciled_assignments<M, C, I>(
+pub(crate) fn resolve_handoff_results_by_id<M, C, I>(
+    id: &str,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    if id.starts_with("message-") {
+        crate::execute_handoff_operation("handoff.results", json!({ "message_id": id }), runtime)
+    } else {
+        crate::execute_handoff_operation(
+            "handoff.results",
+            json!({ "coordination_id": id }),
+            runtime,
+        )
+        .or_else(|primary| {
+            crate::execute_handoff_operation(
+                "handoff.results",
+                json!({ "message_id": id }),
+                runtime,
+            )
+            .map_err(|fallback| format!("{primary}; message_id fallback failed: {fallback}"))
+        })
+    }
+}
+
+pub(crate) fn collect_reconciled_assignments<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
     coord_id: &str,
 ) -> Vec<Value>
@@ -1315,7 +1410,13 @@ fn call_context(args: Value, ctx: &McpContext) -> Result<Value, String> {
     ctx.with_runtime(None, |runtime| match args.action.as_str() {
         "list" => context_list(&args, runtime),
         "grant" => context_grant(&args, runtime),
-        "request" => context_request(&args, runtime, ctx.mux.is_none()),
+        "request" => {
+            let mut result = context_request(&args, runtime)?;
+            if ctx.mux.is_none() {
+                schedule_mailbox_wake(runtime, &mut result);
+            }
+            Ok(result)
+        }
         "read" => context_read(&args, runtime),
         other => Err(format!(
             "unsupported context action `{other}`; expected list, grant, request, or read"
@@ -1323,8 +1424,9 @@ fn call_context(args: Value, ctx: &McpContext) -> Result<Value, String> {
     })
 }
 
-fn context_list<M, C, I>(
-    args: &ContextArgs,
+pub(crate) fn context_list_attempt<M, C, I>(
+    attempt_id: &str,
+    target: Option<&str>,
     runtime: &LifecycleRuntime<'_, M, C, I>,
 ) -> Result<Value, String>
 where
@@ -1332,67 +1434,50 @@ where
     C: Clock,
     I: IdGenerator,
 {
-    if let Some(attempt_id) = args
-        .attempt_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let envelope = load_attempt_envelope(runtime, attempt_id)?;
-        let inspected = if let Some(target) = args
-            .target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let clean = target.trim_start_matches('@');
-            let ref_addr = envelope
-                .control
-                .context_references
-                .iter()
-                .find(|r| r.alias == clean || r.address_id.as_str() == clean)
-                .map(|r| r.address_id.as_str().to_owned())
-                .unwrap_or_else(|| clean.to_owned());
-            Some(crate::execute_context_operation(
-                "context.inspect",
-                json!({
-                    "message_id": envelope.control.message_id,
-                    "reference_address_id": ref_addr,
-                }),
-                runtime,
-            )?)
-        } else {
-            crate::execute_context_operation(
-                "context.inspect",
-                json!({ "thread_id": envelope.control.thread_id }),
-                runtime,
-            )
-            .ok()
-        };
-        return Ok(json!({
-            "attempt_id": attempt_id,
-            "thread_id": envelope.control.thread_id,
-            "message_id": envelope.control.message_id,
-            "attached_context": envelope.control.attached_context,
-            "context_request": envelope.control.context_request,
-            "context_references": envelope.control.context_references,
-            "inspected": inspected,
-        }));
-    }
-
-    if let Some(target) = args
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return crate::execute_context_operation(
+    let envelope = load_attempt_envelope(runtime, attempt_id)?;
+    let inspected = if let Some(target) = target {
+        let clean = target.trim_start_matches('@');
+        let ref_addr = envelope
+            .control
+            .context_references
+            .iter()
+            .find(|r| r.alias == clean || r.address_id.as_str() == clean)
+            .map_or_else(|| clean.to_owned(), |r| r.address_id.as_str().to_owned());
+        Some(crate::execute_context_operation(
             "context.inspect",
-            json!({ "thread_id": target }),
+            json!({
+                "message_id": envelope.control.message_id,
+                "reference_address_id": ref_addr,
+            }),
             runtime,
-        );
-    }
+        )?)
+    } else {
+        crate::execute_context_operation(
+            "context.inspect",
+            json!({ "thread_id": envelope.control.thread_id }),
+            runtime,
+        )
+        .ok()
+    };
+    Ok(json!({
+        "attempt_id": attempt_id,
+        "thread_id": envelope.control.thread_id,
+        "message_id": envelope.control.message_id,
+        "attached_context": envelope.control.attached_context,
+        "context_request": envelope.control.context_request,
+        "context_references": envelope.control.context_references,
+        "inspected": inspected,
+    }))
+}
 
+pub(crate) fn context_list_inbox<M, C, I>(
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
     let inbox = crate::execute_integration_operation("delivery.inbox", json!({}), runtime)?;
     let items: Vec<Value> = inbox["envelopes"]
         .as_array()
@@ -1412,23 +1497,13 @@ where
     Ok(json!({ "contexts": items }))
 }
 
-fn context_grant<M, C, I>(
-    args: &ContextArgs,
-    runtime: &LifecycleRuntime<'_, M, C, I>,
-) -> Result<Value, String>
-where
-    M: Mux,
-    C: Clock,
-    I: IdGenerator,
-{
-    let discovered = match runtime.workspace_id {
-        Some(workspace_id) => crate::discover_worktree_for_workspace(runtime.mux, workspace_id)?,
-        None => crate::discover_worktree(runtime.mux, runtime.cwd)?,
-    };
-    let evidence: Vec<Value> = args
-        .paths
+pub(crate) fn build_diff_context_snapshot<S: AsRef<str>>(
+    discovered: &crate::DiscoveredWorktree,
+    paths: &[S],
+) -> (bool, Value) {
+    let evidence: Vec<Value> = paths
         .iter()
-        .map(|path| path.trim())
+        .map(|path| path.as_ref().trim())
         .filter(|path| !path.is_empty())
         .map(|path| json!({ "kind": "diff", "locator": path }))
         .collect();
@@ -1442,6 +1517,52 @@ where
         "blockers": [],
         "evidence": evidence,
     });
+    (capture_git_state, snapshot)
+}
+
+fn context_list<M, C, I>(
+    args: &ContextArgs,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let target = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(attempt_id) = args
+        .attempt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return context_list_attempt(attempt_id, target, runtime);
+    }
+    if let Some(target) = target {
+        return crate::execute_context_operation(
+            "context.inspect",
+            json!({ "thread_id": target }),
+            runtime,
+        );
+    }
+    context_list_inbox(runtime)
+}
+
+fn context_grant<M, C, I>(
+    args: &ContextArgs,
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let discovered = discover_runtime_worktree(runtime)?;
+    let (capture_git_state, snapshot) = build_diff_context_snapshot(&discovered, &args.paths);
 
     if let Some(grant_id) = args
         .grant_id
@@ -1494,7 +1615,6 @@ where
 fn context_request<M, C, I>(
     args: &ContextArgs,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    wake_live: bool,
 ) -> Result<Value, String>
 where
     M: Mux,
@@ -1516,14 +1636,61 @@ where
             args.paths.join(", ")
         )
     };
-    let reply_input = build_bound_reply_input(&envelope, &body, true)?;
+    let reply_input =
+        build_bound_reply_input(&envelope, &body, ReplyContextDirective::RequestContext)?;
     let expanded = crate::expand_attempt_reply(reply_input, Some(runtime.state_directory))?;
     crate::validate_message_input("reply", expanded.clone())?;
-    let mut result = crate::execute_message_operation("reply", expanded, runtime)?;
-    if wake_live {
-        schedule_mailbox_wake(runtime, &mut result);
+    crate::execute_message_operation("reply", expanded, runtime)
+}
+
+pub(crate) fn read_context_paths<M, C, I>(
+    grant_id: &str,
+    paths: &[String],
+    runtime: &LifecycleRuntime<'_, M, C, I>,
+) -> Result<Value, String>
+where
+    M: Mux,
+    C: Clock,
+    I: IdGenerator,
+{
+    let mut reads = Vec::with_capacity(paths.len());
+    for raw_path in paths {
+        let path = raw_path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let read = crate::execute_context_operation(
+            "context.read",
+            json!({
+                "grant_id": grant_id,
+                "selection": {
+                    "kind": "git_state",
+                    "path": path,
+                    "start_line": 1,
+                    "max_lines": 200,
+                },
+            }),
+            runtime,
+        )
+        .or_else(|primary| {
+            crate::execute_context_operation(
+                "context.read",
+                json!({
+                    "grant_id": grant_id,
+                    "selection": {
+                        "kind": "file",
+                        "locator": path,
+                        "start_line": 1,
+                        "max_lines": 200,
+                    },
+                }),
+                runtime,
+            )
+            .map_err(|fallback| format!("{primary}; file fallback failed: {fallback}"))
+        })?;
+        reads.push(json!({ "path": path, "result": read }));
     }
-    Ok(result)
+    Ok(json!({ "grant_id": grant_id, "reads": reads }))
 }
 
 fn context_read<M, C, I>(
@@ -1551,54 +1718,16 @@ where
             runtime,
         );
     }
-    let mut reads = Vec::with_capacity(args.paths.len());
-    for raw_path in &args.paths {
-        let path = raw_path.trim();
-        if path.is_empty() {
-            continue;
-        }
-        let read = crate::execute_context_operation(
-            "context.read",
-            json!({
-                "grant_id": grant_id,
-                "selection": {
-                    "kind": "git_state",
-                    "path": path,
-                    "start_line": 1,
-                    "max_lines": 200,
-                },
-            }),
-            runtime,
-        )
-        .or_else(|_| {
-            crate::execute_context_operation(
-                "context.read",
-                json!({
-                    "grant_id": grant_id,
-                    "selection": {
-                        "kind": "file",
-                        "locator": path,
-                        "start_line": 1,
-                        "max_lines": 200,
-                    },
-                }),
-                runtime,
-            )
-        })?;
-        reads.push(json!({ "path": path, "result": read }));
-    }
-    Ok(json!({ "grant_id": grant_id, "reads": reads }))
+    read_context_paths(grant_id, &args.paths, runtime)
 }
 
-fn resolve_address_id<M, C, I>(
+pub(crate) fn resolve_address_id<M, C, I>(
     runtime: &LifecycleRuntime<'_, M, C, I>,
     discovered: &crate::DiscoveredWorktree,
     target: &str,
 ) -> Result<String, String>
 where
     M: Mux,
-    C: Clock,
-    I: IdGenerator,
 {
     let clean = target.trim().trim_start_matches('@');
     let namespace = discovered.namespace(runtime.session_socket_id);
@@ -1613,6 +1742,21 @@ where
         .find(|addr| !addr.retired && (addr.alias == clean || addr.id.as_str() == clean))
         .map(|addr| addr.id.as_str().to_owned())
         .ok_or_else(|| format!("unknown target address `{target}`"))
+}
+
+pub(crate) fn lookup_attempt_message_id(
+    state_directory: &Path,
+    attempt_id: &str,
+) -> Result<crate::MessageId, String> {
+    StateStore::open_read_only(state_directory)
+        .map_err(|error| error.to_string())?
+        .and_then(|mut store| {
+            store
+                .transaction(|tx| tx.delivered_message_of_attempt(attempt_id))
+                .ok()
+                .flatten()
+        })
+        .ok_or_else(|| format!("attempt_id `{attempt_id}` names no Delivery Attempt in this state"))
 }
 
 #[derive(Deserialize)]
@@ -1664,7 +1808,7 @@ fn call_remind(args: Value, ctx: &McpContext) -> Result<Value, String> {
                     payload["in"] = json!(format!("{seconds}s"));
                 }
                 (None, Some(at_ms)) => {
-                    payload["at"] = json!(unix_ms_to_rfc3339(at_ms));
+                    payload["at"] = json!(unix_ms_to_rfc3339(at_ms)?);
                 }
                 _ => {
                     return Err(
@@ -1678,17 +1822,7 @@ fn call_remind(args: Value, ctx: &McpContext) -> Result<Value, String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let message_id = StateStore::open_read_only(runtime.state_directory)
-                    .map_err(|error| error.to_string())?
-                    .and_then(|mut store| {
-                        store
-                            .transaction(|tx| tx.delivered_message_of_attempt(attempt_id))
-                            .ok()
-                            .flatten()
-                    })
-                    .ok_or_else(|| {
-                        format!("attempt_id `{attempt_id}` names no Delivery Attempt in this state")
-                    })?;
+                let message_id = lookup_attempt_message_id(runtime.state_directory, attempt_id)?;
                 payload["in_reply_to"] = json!(message_id);
             }
             if ctx.mux.is_none() {
@@ -1708,31 +1842,36 @@ fn call_remind(args: Value, ctx: &McpContext) -> Result<Value, String> {
 
 /// Convert a Unix timestamp in milliseconds to a strict RFC 3339 UTC string
 /// (`YYYY-MM-DDTHH:MM:SS[.mmm]Z`) without external crates.
-fn unix_ms_to_rfc3339(ms: u64) -> String {
+pub(crate) fn unix_ms_to_rfc3339(ms: u64) -> Result<String, String> {
     let total_secs = ms / 1_000;
     let millis = ms % 1_000;
-    let days = (total_secs / 86_400) as i64;
+    let days = total_secs / 86_400;
     let rem_secs = total_secs % 86_400;
     let hour = rem_secs / 3_600;
     let minute = (rem_secs % 3_600) / 60;
     let second = rem_secs % 60;
 
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
+    let z = days
+        .checked_add(719_468)
+        .ok_or_else(|| format!("at_unix_ms `{ms}` out of range"))?;
+    let era = z / 146_097;
+    let doe = z % 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
+    let year = y + u64::from(month <= 2);
+    if year > 9_999 {
+        return Err(format!("at_unix_ms `{ms}` exceeds RFC 3339 year 9999"));
+    }
 
-    if millis == 0 {
+    Ok(if millis == 0 {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
     } else {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-    }
+    })
 }
 
 fn schedule_mailbox_wake<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>, receipt: &mut Value)
@@ -1796,514 +1935,4 @@ fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ActorKind, DeliveryState, LeaseDraft, MutationAttribution, PaneAddressDraft, PaneBindingId,
-        PaneRoleId, StateNamespace, agy_hook::take_urgent_deliveries, mux::fake::FakeMux,
-    };
-    use std::{
-        fs,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "namedrop-mcp-{label}-{}-{}",
-                std::process::id(),
-                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct TestWorld {
-        root: TempDir,
-        state: PathBuf,
-        repo: PathBuf,
-        mux: Arc<dyn Mux>,
-    }
-
-    impl TestWorld {
-        fn two_agents() -> Self {
-            let root = TempDir::new("world");
-            let state = root.0.join("state");
-            let repo = root.0.join("repo");
-            fs::create_dir_all(&state).unwrap();
-            fs::create_dir_all(&repo).unwrap();
-            let endpoint = "rex:/tmp/namedrop-mcp-test.sock";
-            let fake = FakeMux::world()
-                .endpoint(endpoint)
-                .space("space-1")
-                .checkout(&repo)
-                .pane("pane-agy")
-                .agy()
-                .session("conv-agy-1")
-                .idle()
-                .pane("pane-pi")
-                .pi()
-                .session("pi-session-2")
-                .idle()
-                .build();
-
-            let ns = StateNamespace::for_space(endpoint, "space-1");
-            let attr = MutationAttribution::new(ActorKind::Human, "test", 1_000);
-            let mut store = StateStore::open(&state).unwrap();
-            store
-                .transaction(|tx| {
-                    tx.activate_worktree(&ns, &attr)?;
-                    tx.complete_reconciliation(&ns)?;
-                    for (addr_id, role_id, alias, pane, session, runtime) in [
-                        (
-                            "addr-agy",
-                            "role-agy",
-                            "lead",
-                            "pane-agy",
-                            "conv-agy-1",
-                            AgentRuntime::Agy,
-                        ),
-                        (
-                            "addr-pi",
-                            "role-pi",
-                            "reviewer",
-                            "pane-pi",
-                            "pi-session-2",
-                            AgentRuntime::Pi,
-                        ),
-                    ] {
-                        let id = PaneAddressId::new(addr_id);
-                        let sess = AgentSessionId::new(session);
-                        tx.create_pane_address(
-                            &ns,
-                            &PaneAddressDraft {
-                                id: id.clone(),
-                                role_id: PaneRoleId::new(role_id),
-                                role_name: alias.to_owned(),
-                                role_description: format!("Role {alias}"),
-                                alias: alias.to_owned(),
-                            },
-                            &attr,
-                        )?;
-                        tx.bind_pane(
-                            &ns,
-                            &PaneBindingId::new(format!("bind-{addr_id}")),
-                            &id,
-                            pane,
-                            &attr,
-                        )?;
-                        tx.observe_agent_session(
-                            &ns,
-                            &format!("obs-{addr_id}"),
-                            &id,
-                            &sess,
-                            "idle",
-                            &attr,
-                        )?;
-                        let challenge = tx.issue_integration_challenge(
-                            &ns,
-                            &format!("reg-{addr_id}"),
-                            &id,
-                            runtime,
-                            &format!("nonce-{addr_id}"),
-                            &attr,
-                        )?;
-                        tx.complete_integration_registration(
-                            &ns,
-                            &id,
-                            &sess,
-                            runtime,
-                            crate::INTEGRATION_PROTOCOL_VERSION,
-                            &challenge.nonce,
-                            crate::complete_capability_profile(),
-                            &attr,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-
-            Self {
-                root,
-                state,
-                repo,
-                mux: Arc::new(fake),
-            }
-        }
-
-        fn ctx(&self, pane: &str) -> McpContext {
-            let mut ctx = McpContext::with_mux(
-                self.state.clone(),
-                "rex:/tmp/namedrop-mcp-test.sock",
-                Some("space-1".to_owned()),
-                Some(pane.to_owned()),
-                self.repo.clone(),
-                self.mux.clone(),
-            );
-            ctx.home_directory = Some(self.root.0.clone());
-            ctx
-        }
-    }
-
-    fn call_tool(ctx: &McpContext, name: &str, arguments: Value) -> (Value, bool) {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "method": "tools/call",
-            "params": {
-                "name": name,
-                "arguments": arguments,
-            }
-        });
-        let resp = handle_message(&req.to_string(), ctx).expect("response for tools/call");
-        assert_eq!(resp["jsonrpc"], "2.0");
-        assert_eq!(resp["id"], 42);
-        let result = &resp["result"];
-        let is_error = result["isError"].as_bool().expect("isError bool");
-        let text = result["content"][0]["text"]
-            .as_str()
-            .expect("content[0].text string");
-        let parsed = serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text));
-        (parsed, is_error)
-    }
-
-    #[test]
-    fn jsonrpc_lifecycle_errors_and_notifications() {
-        let world = TestWorld::two_agents();
-        let ctx = world.ctx("pane-agy");
-
-        // Blank lines produce no response
-        assert_eq!(handle_message("   \n", &ctx), None);
-
-        // Parse error -> -32700
-        let parse_err = handle_message("{not valid json", &ctx).unwrap();
-        assert_eq!(parse_err["error"]["code"], JSONRPC_PARSE_ERROR);
-        assert_eq!(parse_err["id"], Value::Null);
-
-        // Invalid request -> -32600
-        let invalid_req = handle_message(r#"{"jsonrpc":"2.0","id":1}"#, &ctx).unwrap();
-        assert_eq!(invalid_req["error"]["code"], JSONRPC_INVALID_REQUEST);
-        assert_eq!(invalid_req["id"], 1);
-
-        // initialize
-        let init = handle_message(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-            &ctx,
-        )
-        .unwrap();
-        assert_eq!(init["jsonrpc"], "2.0");
-        assert_eq!(init["id"], 1);
-        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init["result"]["capabilities"], json!({ "tools": {} }));
-        assert_eq!(init["result"]["serverInfo"]["name"], "namedrop");
-        assert_eq!(
-            init["result"]["serverInfo"]["version"],
-            env!("CARGO_PKG_VERSION")
-        );
-
-        // notifications/initialized -> None
-        assert_eq!(
-            handle_message(
-                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-                &ctx,
-            ),
-            None
-        );
-
-        // ping -> {}
-        let ping = handle_message(r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#, &ctx).unwrap();
-        assert_eq!(ping["result"], json!({}));
-        assert_eq!(ping["id"], "p1");
-
-        // Unknown method -> -32601
-        let unknown =
-            handle_message(r#"{"jsonrpc":"2.0","id":9,"method":"foo/bar"}"#, &ctx).unwrap();
-        assert_eq!(unknown["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
-        assert_eq!(unknown["id"], 9);
-    }
-
-    #[test]
-    fn tools_list_exposes_exact_eight_unified_tools_with_valid_schemas() {
-        let world = TestWorld::two_agents();
-        let ctx = world.ctx("pane-agy");
-        let resp =
-            handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &ctx).unwrap();
-        let tools = resp["result"]["tools"]
-            .as_array()
-            .expect("tools must be an array");
-        let names: Vec<&str> = tools
-            .iter()
-            .map(|tool| tool["name"].as_str().expect("tool name"))
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "namedrop_roster",
-                "namedrop_send",
-                "namedrop_reply",
-                "namedrop_inbox",
-                "namedrop_name",
-                "namedrop_handoff",
-                "namedrop_context",
-                "namedrop_remind",
-            ]
-        );
-        for tool in tools {
-            assert!(
-                !tool["description"].as_str().unwrap_or("").is_empty(),
-                "tool description missing: {tool}"
-            );
-            assert_eq!(
-                tool["inputSchema"]["type"], "object",
-                "inputSchema must be object schema: {tool}"
-            );
-            assert!(
-                tool["inputSchema"]["properties"].is_object(),
-                "inputSchema.properties must be object: {tool}"
-            );
-        }
-    }
-
-    #[test]
-    fn tools_call_exercises_roster_send_urgent_inbox_reply_handoff_and_remind() {
-        let world = TestWorld::two_agents();
-        let agy = world.ctx("pane-agy");
-        let pi = world.ctx("pane-pi");
-
-        // 1. namedrop_roster
-        let (roster, is_err) = call_tool(&agy, "namedrop_roster", json!({}));
-        assert!(!is_err, "roster failed: {roster}");
-        let aliases: Vec<&str> = roster["addresses"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|a| a["alias"].as_str())
-            .collect();
-        assert!(aliases.contains(&"lead") && aliases.contains(&"reviewer"));
-
-        // 2. namedrop_handoff preview
-        let (preview, is_err) = call_tool(
-            &agy,
-            "namedrop_handoff",
-            json!({ "action": "preview", "body": "@reviewer check src/mcp.rs" }),
-        );
-        assert!(!is_err, "preview failed: {preview}");
-        assert_eq!(preview["recipients"].as_array().unwrap().len(), 1);
-
-        // 3. namedrop_send (with urgent: true) from @lead -> @reviewer
-        let (sent, is_err) = call_tool(
-            &agy,
-            "namedrop_send",
-            json!({
-                "recipients": ["@reviewer"],
-                "body": "Please audit the MCP handler.",
-                "urgent": true
-            }),
-        );
-        assert!(!is_err, "send failed: {sent}");
-        assert_eq!(sent["urgent"], true);
-        let urgent = take_urgent_deliveries(&world.state, "pi-session-2");
-        assert_eq!(urgent.len(), 1);
-        assert_eq!(urgent[0].body, "Please audit the MCP handler.");
-        assert_eq!(urgent[0].from.as_deref(), Some("@lead"));
-
-        // Lease the queued delivery to @reviewer so @reviewer can inspect inbox & reply
-        let ns = StateNamespace::for_space("rex:/tmp/namedrop-mcp-test.sock", "space-1");
-        let mut store = StateStore::open(&world.state).unwrap();
-        let attempt_id = store
-            .transaction(|tx| {
-                let candidate = tx
-                    .dispatch_candidate(&ns, &PaneAddressId::new("addr-pi"))?
-                    .expect("queued candidate for pi");
-                let attr = MutationAttribution::new(ActorKind::Plugin, "test", 2_000);
-                let lease = LeaseDraft {
-                    attempt_id: DeliveryAttemptId::new("attempt-mcp-1"),
-                    binding_id: candidate.binding_id,
-                    agent_session_id: candidate.agent_session_id,
-                    retry_of_attempt_id: None,
-                    owner: "test".to_owned(),
-                    acquired_at_ms: 2_000,
-                    expires_at_ms: 32_000,
-                };
-                let leased = tx
-                    .lease_mailbox_head(&ns, &PaneAddressId::new("addr-pi"), &lease, &attr)?
-                    .expect("leased");
-                tx.transition_delivery_attempt(
-                    &ns,
-                    &leased.attempt_id,
-                    DeliveryState::Submitted,
-                    &attr,
-                )?;
-                tx.ensure_delivery_attempt_acknowledged(
-                    &ns,
-                    &leased.attempt_id,
-                    &leased.agent_session_id,
-                    &attr,
-                )?;
-                Ok(leased.attempt_id.as_str().to_owned())
-            })
-            .unwrap();
-
-        // 4. namedrop_inbox on @reviewer
-        let (inbox, is_err) = call_tool(&pi, "namedrop_inbox", json!({}));
-        assert!(!is_err, "inbox failed: {inbox}");
-        assert_eq!(inbox["envelopes"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            inbox["envelopes"][0]["control"]["attempt_id"],
-            json!(attempt_id)
-        );
-
-        // 5. namedrop_reply on @reviewer
-        let (replied, is_err) = call_tool(
-            &pi,
-            "namedrop_reply",
-            json!({
-                "attempt_id": attempt_id,
-                "body": "Looks solid, approved."
-            }),
-        );
-        assert!(!is_err, "reply failed: {replied}");
-        assert!(replied["message_id"].as_str().is_some());
-
-        // 6. namedrop_context list (no open deliveries left -> empty list)
-        let (contexts, is_err) = call_tool(&pi, "namedrop_context", json!({ "action": "list" }));
-        assert!(!is_err, "context list failed: {contexts}");
-        assert_eq!(contexts["contexts"], json!([]));
-
-        // 7. namedrop_remind set -> list -> cancel
-        let (rem_set, is_err) = call_tool(
-            &agy,
-            "namedrop_remind",
-            json!({
-                "action": "set",
-                "delay_seconds": 120,
-                "message": "Check CI status"
-            }),
-        );
-        assert!(!is_err, "remind set failed: {rem_set}");
-        let reminder_id = rem_set["reminder_id"].as_str().expect("reminder_id");
-
-        let (rem_list, is_err) = call_tool(&agy, "namedrop_remind", json!({ "action": "list" }));
-        assert!(!is_err, "remind list failed: {rem_list}");
-        assert_eq!(rem_list["reminders"].as_array().unwrap().len(), 1);
-
-        let (rem_cancel, is_err) = call_tool(
-            &agy,
-            "namedrop_remind",
-            json!({ "action": "cancel", "reminder_id": reminder_id }),
-        );
-        assert!(!is_err, "remind cancel failed: {rem_cancel}");
-
-        // 8. namedrop_name (update persona on current pane)
-        let (named, is_err) = call_tool(
-            &agy,
-            "namedrop_name",
-            json!({
-                "alias": "lead",
-                "persona": "Systems architect",
-                "pane_type": "agent"
-            }),
-        );
-        assert!(!is_err, "name failed: {named}");
-        assert_eq!(named["alias"], "@lead");
-
-        // 9. Unknown tool returns MCP isError: true
-        let (unknown_tool, is_err) = call_tool(&agy, "namedrop_nonexistent", json!({}));
-        assert!(is_err);
-        assert!(
-            unknown_tool.as_str().unwrap_or("").contains("unknown tool"),
-            "{unknown_tool}"
-        );
-    }
-
-    #[test]
-    fn namedrop_reply_supports_no_reply_settlement() {
-        let world = TestWorld::two_agents();
-        let agy = world.ctx("pane-agy");
-        let pi = world.ctx("pane-pi");
-
-        let (sent, is_err) = call_tool(
-            &agy,
-            "namedrop_send",
-            json!({
-                "recipients": ["@reviewer"],
-                "body": "FYI: build is green."
-            }),
-        );
-        assert!(!is_err, "send failed: {sent}");
-
-        let ns = StateNamespace::for_space("rex:/tmp/namedrop-mcp-test.sock", "space-1");
-        let mut store = StateStore::open(&world.state).unwrap();
-        let attempt_id = store
-            .transaction(|tx| {
-                let candidate = tx
-                    .dispatch_candidate(&ns, &PaneAddressId::new("addr-pi"))?
-                    .expect("queued candidate");
-                let attr = MutationAttribution::new(ActorKind::Plugin, "test", 3_000);
-                let lease = LeaseDraft {
-                    attempt_id: DeliveryAttemptId::new("attempt-noreply-1"),
-                    binding_id: candidate.binding_id,
-                    agent_session_id: candidate.agent_session_id,
-                    retry_of_attempt_id: None,
-                    owner: "test".to_owned(),
-                    acquired_at_ms: 3_000,
-                    expires_at_ms: 33_000,
-                };
-                let leased = tx
-                    .lease_mailbox_head(&ns, &PaneAddressId::new("addr-pi"), &lease, &attr)?
-                    .expect("leased");
-                tx.transition_delivery_attempt(
-                    &ns,
-                    &leased.attempt_id,
-                    DeliveryState::Submitted,
-                    &attr,
-                )?;
-                tx.ensure_delivery_attempt_acknowledged(
-                    &ns,
-                    &leased.attempt_id,
-                    &leased.agent_session_id,
-                    &attr,
-                )?;
-                Ok(leased.attempt_id.as_str().to_owned())
-            })
-            .unwrap();
-
-        let (settled, is_err) = call_tool(
-            &pi,
-            "namedrop_reply",
-            json!({
-                "attempt_id": attempt_id,
-                "no_reply": true,
-                "reason": "Informational update acknowledged."
-            }),
-        );
-        assert!(!is_err, "no_reply failed: {settled}");
-        assert_eq!(settled["disposition"], "no_reply");
-        assert_eq!(settled["reason"], "Informational update acknowledged.");
-    }
-
-    #[test]
-    fn unix_ms_to_rfc3339_formats_utc_timestamps_accurately() {
-        assert_eq!(unix_ms_to_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            unix_ms_to_rfc3339(1_709_164_800_000),
-            "2024-02-29T00:00:00Z"
-        );
-        assert_eq!(
-            unix_ms_to_rfc3339(1_793_880_000_123),
-            "2026-11-05T12:00:00.123Z"
-        );
-    }
-}
+mod tests;

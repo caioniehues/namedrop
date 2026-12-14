@@ -58,7 +58,7 @@ fn line_state(bytes: &[u8], previous: Option<&str>, regular: bool, print: bool) 
 
 pub fn confirm_remove(input: &Value) -> Result<(), String> {
     if input["confirmed"] != true {
-        return Err("removal requires confirmation: namedrop install --remove --input-json '{\"confirmed\":true}' removes the registered Rex module, inserted init.lua line, shared agent packages, shell command and install record, while preserving the state directory.".into());
+        return Err("removal requires confirmation: namedrop install --remove --yes (or --input-json '{\"confirmed\":true}') removes the registered Rex module, inserted init.lua line, shared agent packages, shell command and install record, while preserving the state directory.".into());
     }
     Ok(())
 }
@@ -91,7 +91,7 @@ pub fn install(
             .collect::<Vec<_>>()
             .join("; ");
         return Err(format!(
-            "installation requires confirmation: state_directory={}, launcher={}, first line of the config {}, and {writes}. Run namedrop install --input-json '{{\"confirmed\":true}}'.",
+            "installation requires confirmation: state_directory={}, launcher={}, first line of the config {}, and {writes}. Run namedrop install --yes or namedrop install --input-json '{{\"confirmed\":true}}'.",
             state.display(),
             launcher.display(),
             CONFIG_LINE,
@@ -235,6 +235,7 @@ pub fn install(
                     {
                         return Err(format!("Namedrop's module is not confirmed: {report}"));
                     }
+                    let _ = crate::rex_bridge::restart_if_stale(state, &live.endpoint);
                     (
                         report["keys"].clone(),
                         report["confirmed"].clone(),
@@ -463,19 +464,7 @@ pub(super) fn install_packages(
     launcher: &Path,
     config: crate::AgentConfigDirectories<'_>,
 ) -> Result<Value, String> {
-    let shell_target = home.join(".local/bin/namedrop");
-    let shell = if same_path(launcher, &shell_target) {
-        json!({
-            "path": shell_target,
-            "installed_binary": true,
-            "shell_startup_files": [],
-            "path_configured": false,
-            "current_shell": "export PATH=\"$HOME/.local/bin:$PATH\"",
-            "next_step": "Ensure ~/.local/bin is on your PATH.",
-        })
-    } else {
-        crate::install::install_shell_command(home, launcher, state)?
-    };
+    let shell = crate::install::install_shell_command(home, launcher, state)?;
     for agent in [AgentRuntime::Agy, AgentRuntime::Pi] {
         crate::install::install_integration_package_with_config(
             home, agent, launcher, state, config,

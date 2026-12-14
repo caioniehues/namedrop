@@ -155,6 +155,11 @@
             "default": "human",
             "description": "An Agent Session must send agent_session."
           },
+          "urgent": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, queue an immediate mid-turn urgent interrupt for active recipients. Reserve for genuinely time-sensitive interrupts."
+          },
           "context": {
             "type": "object",
             "additionalProperties": false,

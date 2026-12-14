@@ -295,6 +295,7 @@ impl World {
             idle_label: None,
             viewport_rows: None,
             reports_session: true,
+            same_process_rollover: None,
         };
         let pane = FakePane {
             facts,
@@ -840,7 +841,63 @@ impl FakeMux {
         let mut world = self.lock();
         let facts = &mut world.known_pane(pane).facts;
         facts.reports_session = true;
+        facts.same_process_rollover = None;
         unreported_agent(facts).session = SessionClaim::Reported(AgentSessionId::new(session));
+    }
+
+    /// `pane` rolls over from its current reported session to `session` inside
+    /// the exact same live process incarnation (as when `agy` starts a fresh
+    /// conversation via `/new` or `/clear` without restarting the process).
+    ///
+    /// # Panics
+    ///
+    /// When the world has no such pane.
+    pub fn rollover_session(&self, pane: &str, session: &str) {
+        let mut world = self.lock();
+        let facts = &mut world.known_pane(pane).facts;
+        let runtime = facts
+            .agent
+            .as_ref()
+            .and_then(|agent| match agent.kind {
+                AgentKind::Known(runtime) => Some(runtime),
+                _ => None,
+            })
+            .or_else(|| {
+                facts
+                    .same_process_rollover
+                    .as_ref()
+                    .map(|rollover| rollover.runtime)
+            });
+        let rollover = runtime.and_then(|runtime| {
+            facts.agent.as_ref().and_then(|agent| match &agent.session {
+                SessionClaim::Reported(current) if current.as_str() != session => {
+                    Some(crate::mux::SameProcessRollover {
+                        runtime,
+                        previous_session: current.clone(),
+                    })
+                }
+                _ => None,
+            })
+        });
+        facts.reports_session = true;
+        facts.same_process_rollover = rollover;
+        unreported_agent(facts).session = SessionClaim::Reported(AgentSessionId::new(session));
+    }
+
+    /// Simulates Rex transiently dropping the block's root `program_status`
+    /// record while the live foreground process and binding remain intact.
+    ///
+    /// # Panics
+    ///
+    /// When the world has no such pane.
+    pub fn clear_agent_kind(&self, pane: &str) {
+        let mut world = self.lock();
+        let facts = &mut world.known_pane(pane).facts;
+        if let Some(agent) = &mut facts.agent {
+            agent.kind = AgentKind::Unreported;
+            agent.label = None;
+        }
+        facts.state = None;
     }
 
     /// `pane` now reports `terminal`, as when its pane id is reused for
@@ -1846,6 +1903,7 @@ impl WorldBuilder {
             idle_label: None,
             viewport_rows: None,
             reports_session: true,
+            same_process_rollover: None,
         };
         space.panes.push(FakePane {
             facts,

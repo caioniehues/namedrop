@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 
 const LEASE_DURATION_MS: u64 = 30_000;
 const ACKNOWLEDGEMENT_GRACE_MS: u64 = 30_000;
+/// Grace window for `agy` `PreInvocation` to claim an unpresented pointer wake
+/// after `SessionStart` allocates a new `conversationId` inside the same live
+/// `agy` foreground process (for example after `/new` or `/clear`).
+pub(crate) const WAKE_REBIND_GRACE_MS: u64 = 10_000;
 const QUEUED_HOLD_AFTER_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -350,9 +354,31 @@ fn observe_agent_attempt(
     let lease_expired = attempt
         .lease_expires_at_ms
         .is_none_or(|expires_at_ms| expires_at_ms <= now_ms);
+    let same_process_agy_rollover = !restart
+        && attempt.binding_active
+        && attempt.unpresented_pointer
+        && matches!(
+            attempt.state,
+            DeliveryState::Dispatching | DeliveryState::Submitted | DeliveryState::Acknowledged
+        )
+        && pane.is_some_and(|pane| {
+            pane.agent_session_id()
+                .is_some_and(|current| current != &attempt.agent_session_id)
+                && pane.same_process_rollover_from(crate::AgentRuntime::Agy)
+                    == Some(&attempt.agent_session_id)
+        });
+    let rollover_grace_due_at_ms = attempt.created_at_ms.saturating_add(WAKE_REBIND_GRACE_MS);
     match attempt.state {
-        _ if !same_session => Observation::Hold,
         DeliveryState::Dispatching if restart || lease_expired => Observation::Hold,
+        _ if !same_session => {
+            if same_process_agy_rollover && now_ms < rollover_grace_due_at_ms {
+                Observation::PendingGrace {
+                    due_at_ms: rollover_grace_due_at_ms,
+                }
+            } else {
+                Observation::Hold
+            }
+        }
         DeliveryState::Submitted if restart || idle_past_grace => Observation::Hold,
         DeliveryState::Acknowledged if idle_past_grace => Observation::Settle,
         DeliveryState::Submitted | DeliveryState::Acknowledged if session_is_settled => {
@@ -871,7 +897,7 @@ where
         }
         match outcome {
             InputOutcome::Delivered => {
-                store
+                let superseded = store
                     .transaction(|transaction| {
                         if second.pane_type == crate::PaneType::Terminal {
                             if transaction.delivery_attempt_state(&namespace, &leased.attempt_id)?
@@ -884,7 +910,15 @@ where
                                     &attribution,
                                 )?;
                             }
-                            return Ok(());
+                            return Ok(None);
+                        }
+                        if let Some(claimed) = transaction
+                            .superseded_claimed_attempt(&namespace, &leased.attempt_id)?
+                        {
+                            // PreInvocation already authenticated the typed pointer
+                            // nonce and superseded `leased.attempt_id` onto the
+                            // rolled-over session inside the same atomic boundary.
+                            return Ok(Some(claimed));
                         }
                         transaction.transition_delivery_attempt(
                             &namespace,
@@ -897,10 +931,23 @@ where
                             &leased.attempt_id,
                             &leased.agent_session_id,
                             &attribution,
-                        )
+                        )?;
+                        Ok(None)
                     })
                     .map_err(|error| error.to_string())?;
-                report.submitted.push(leased.attempt_id);
+                if let Some((claimed_attempt_id, claimed_session_id)) = superseded {
+                    record_superseded_delivery(
+                        &namespace,
+                        &second.binding_id,
+                        effects,
+                        claimed_attempt_id,
+                        claimed_session_id,
+                        &mut report,
+                    );
+                } else {
+                    drop(effects);
+                    report.submitted.push(leased.attempt_id);
+                }
             }
             InputOutcome::Declined(retry, _) => {
                 store
@@ -930,8 +977,14 @@ where
                 report.failed.push(leased.attempt_id);
             }
             InputOutcome::Ambiguous(why) => {
-                store
+                let superseded = store
                     .transaction(|transaction| {
+                        if second.pane_type != crate::PaneType::Terminal
+                            && let Some(claimed) = transaction
+                                .superseded_claimed_attempt(&namespace, &leased.attempt_id)?
+                        {
+                            return Ok(Some(claimed));
+                        }
                         transaction.transition_delivery_attempt(
                             &namespace,
                             &leased.attempt_id,
@@ -948,10 +1001,23 @@ where
                                 why.trim_end().trim_end_matches('.')
                             ),
                             &attribution,
-                        )
+                        )?;
+                        Ok(None)
                     })
                     .map_err(|error| error.to_string())?;
-                report.held.push(leased.attempt_id);
+                if let Some((claimed_attempt_id, claimed_session_id)) = superseded {
+                    record_superseded_delivery(
+                        &namespace,
+                        &second.binding_id,
+                        effects,
+                        claimed_attempt_id,
+                        claimed_session_id,
+                        &mut report,
+                    );
+                } else {
+                    drop(effects);
+                    report.held.push(leased.attempt_id);
+                }
             }
         }
     }
@@ -1079,7 +1145,7 @@ pub(crate) enum AgentWait {
     /// The agent's prompt box holds a draft the person hasn't sent. Rex
     /// types at the cursor, so a prompt typed now would be sent inside it.
     Draft(crate::AgentRuntime),
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "variant preserved for delivery wait diagnostics")]
     PromptBoxUnseen,
     /// A Rex screen could not be read, or held an escape sequence Namedrop
     /// does not read, so the box was never seen: the mail waits for a read
@@ -1393,262 +1459,24 @@ fn apply_sgr(parameters: &str, faint: &mut bool, cursor: &mut bool) {
     }
 }
 
-#[cfg(test)]
-mod prompt_box_tests {
-    use super::*;
-
-    const AGY: crate::AgentRuntime = crate::AgentRuntime::Agy;
-    const RULE: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}";
-
-    fn boxed(inner: &str) -> String {
-        format!("{RULE}\n{inner}\n{RULE}\n")
-    }
-
-    #[test]
-    fn agy_empty_and_faint_placeholder_are_not_drafts() {
-        for inner in [
-            "> ",
-            ">",
-            ">   ",
-            " > ",
-            "> \u{1b}[2mAsk Antigravity anything...\u{1b}[0m",
-            // Cursor in reverse video on the first letter of a faint hint.
-            "> \u{1b}[7mA\u{1b}[0m\u{1b}[2msk Antigravity anything...\u{1b}[0m",
-            "> \u{1b}[0m\u{1b}[7mT\u{1b}[0m\u{1b}[2mype a message\u{1b}[0m\r",
-        ] {
-            assert_eq!(
-                prompt_box(&boxed(inner), AGY),
-                PromptBox::Empty,
-                "{inner:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn agy_typed_draft_and_cursor_positions_are_drafts() {
-        for inner in [
-            "> my unsent draft",
-            " > indented draft",
-            // Cursor moved back into the draft.
-            "> my unsent dr\u{1b}[0m\u{1b}[7ma\u{1b}[0mft\r",
-            // Single typed character under reverse-video cursor with no faint hint.
-            "> \u{1b}[0m\u{1b}[7mx\u{1b}[0m\r",
-            // 24-bit color parameters containing `2` are not the faint attribute.
-            "> \u{1b}[38;2;2;2;2mtyped\u{1b}[0m",
-        ] {
-            assert_eq!(
-                prompt_box(&boxed(inner), AGY),
-                PromptBox::Draft,
-                "{inner:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn agy_multiline_draft_between_rules_is_a_draft() {
-        let two_lines = boxed("> first line\n  second line");
-        assert_eq!(prompt_box(&two_lines, AGY), PromptBox::Draft);
-
-        let second_line_only = boxed("> \n  continuation draft");
-        assert_eq!(prompt_box(&second_line_only, AGY), PromptBox::Draft);
-
-        let quoted_inside_draft = boxed("> first line\n> quoted second line");
-        assert_eq!(prompt_box(&quoted_inside_draft, AGY), PromptBox::Draft);
-
-        // An earlier prompt box in the scrollback does not mask an empty bottom box.
-        let earlier_then_empty = format!(
-            "{RULE}\n> earlier prompt\n{RULE}\nassistant answer\n{RULE}\n> \u{1b}[2mAsk anything\u{1b}[0m\n{RULE}\n"
-        );
-        assert_eq!(prompt_box(&earlier_then_empty, AGY), PromptBox::Empty);
-    }
-
-    #[test]
-    fn agy_screen_without_box_is_unseen() {
-        for screen in [
-            "",
-            "plain shell output\n$ ",
-            "> an earlier prompt\n\nanswer\n",
-            // Horizontal rule shorter than 4 characters.
-            "\u{2500}\u{2500}\u{2500}\n> \n\u{2500}\u{2500}\u{2500}\n",
-            // Rule containing text is not a plain horizontal rule.
-            "\u{2500}\u{2500} title \u{2500}\u{2500}\n> \n\u{2500}\u{2500}\u{2500}\u{2500}\n",
-            // Missing space after `>`.
-            &format!("{RULE}\n>no-space\n{RULE}\n"),
-            // Unclosed box with no closing horizontal rule below.
-            &format!("{RULE}\n> \nstatus line\n"),
-        ] {
-            assert_eq!(prompt_box(screen, AGY), PromptBox::Unseen, "{screen:?}");
-        }
-    }
-
-    #[test]
-    fn pi_bypasses_prompt_box_scraping_in_agent_wait() {
-        let mux = crate::mux::fake::FakeMux::world().build();
-        let runtime = LifecycleRuntime {
-            state_directory: std::path::Path::new("/tmp"),
-            home_directory: None,
-            agent_config: crate::AgentConfigDirectories::default(),
-            cwd: std::path::Path::new("/tmp"),
-            workspace_id: Some("workspace-1"),
-            current_pane_id: None,
-            session_socket_id: "rex:/tmp/test.sock",
-            mux: &mux,
-            clock: &crate::SystemClock,
-            ids: &crate::ProcessIds::default(),
-        };
-        let make_pane = |kind: crate::AgentRuntime, status: Option<AgentState>| DiscoveredPane {
-            pane_id: "pane-1".to_owned(),
-            terminal_id: "terminal-1".to_owned(),
-            tab_id: "tab-1".to_owned(),
-            workspace_id: "workspace-1".to_owned(),
-            cwd: None,
-            pane_label: None,
-            agent: Some(crate::mux::AgentIdentity {
-                kind: crate::mux::AgentKind::Known(kind),
-                label: Some(kind.as_str().to_owned()),
-                session: crate::mux::SessionClaim::Reported(crate::AgentSessionId::new(
-                    "session-1",
-                )),
-            }),
-            agent_status: status,
-            idle_state_label: None,
-        };
-
-        // Pi returns None when settled without attempting to read the PTY screen.
-        assert_eq!(
-            agent_wait(
-                &runtime,
-                &make_pane(crate::AgentRuntime::Pi, Some(AgentState::Idle))
-            ),
-            None
-        );
-        assert_eq!(
-            agent_wait(
-                &runtime,
-                &make_pane(crate::AgentRuntime::Pi, Some(AgentState::Done))
-            ),
-            None
-        );
-        assert_eq!(
-            agent_wait(
-                &runtime,
-                &make_pane(crate::AgentRuntime::Pi, Some(AgentState::Working))
-            ),
-            Some(AgentWait::Status(Some(AgentState::Working)))
-        );
-        assert_eq!(
-            agent_wait(&runtime, &make_pane(crate::AgentRuntime::Pi, None)),
-            Some(AgentWait::Status(None))
-        );
-        assert_eq!(
-            prompt_box(&boxed("> unsent draft"), crate::AgentRuntime::Pi),
-            PromptBox::Empty
-        );
-
-        // Agy checks status first, then reads the prompt box when settled.
-        assert_eq!(
-            agent_wait(&runtime, &make_pane(AGY, Some(AgentState::Working))),
-            Some(AgentWait::Status(Some(AgentState::Working)))
-        );
-        assert!(matches!(
-            agent_wait(&runtime, &make_pane(AGY, Some(AgentState::Idle))),
-            Some(AgentWait::ScreenUnread(crate::AgentRuntime::Agy, _))
-        ));
-    }
+fn record_superseded_delivery(
+    namespace: &StateNamespace,
+    binding_id: &crate::PaneBindingId,
+    effects: crate::pane_effects::PaneEffects,
+    claimed_attempt_id: DeliveryAttemptId,
+    claimed_session_id: crate::AgentSessionId,
+    report: &mut DrainReport,
+) {
+    let replacement = crate::pane_effects::InputOwner::delivery(
+        namespace,
+        &claimed_attempt_id,
+        binding_id,
+        &claimed_session_id,
+    );
+    let _ = effects.record(&replacement);
+    drop(effects);
+    report.submitted.push(claimed_attempt_id);
 }
 
 #[cfg(test)]
-mod observation_tests {
-    use super::*;
-    use crate::{AgentSessionId, PaneAddressId, PaneBindingId};
-
-    const CREATED_AT_MS: u64 = 1_000;
-
-    fn attempt(state: DeliveryState) -> InflightDeliveryAttempt {
-        InflightDeliveryAttempt {
-            attempt_id: DeliveryAttemptId::new("attempt-1"),
-            address_id: PaneAddressId::new("address-1"),
-            binding_id: PaneBindingId::new("binding-1"),
-            state,
-            binding_active: true,
-            pane_id: "pane-1".to_owned(),
-            agent_session_id: AgentSessionId::new("session-1"),
-            created_at_ms: CREATED_AT_MS,
-            lease_expires_at_ms: None,
-        }
-    }
-
-    fn pane(session: &str, status: &str) -> DiscoveredPane {
-        DiscoveredPane {
-            pane_id: "pane-1".to_owned(),
-            terminal_id: "terminal-1".to_owned(),
-            tab_id: "tab-1".to_owned(),
-            workspace_id: "workspace-1".to_owned(),
-            cwd: None,
-            pane_label: None,
-            agent: Some(crate::mux::AgentIdentity {
-                kind: crate::mux::AgentKind::Unreported,
-                label: None,
-                session: crate::mux::SessionClaim::Reported(AgentSessionId::new(session)),
-            }),
-            agent_status: Some(AgentState::parse(status)),
-            idle_state_label: None,
-        }
-    }
-
-    #[test]
-    fn an_inflight_attempt_is_observed_against_its_session_and_the_grace() {
-        let pending = Observation::PendingGrace {
-            due_at_ms: CREATED_AT_MS + ACKNOWLEDGEMENT_GRACE_MS,
-        };
-        let cases = [
-            (
-                DeliveryState::Acknowledged,
-                "session-1",
-                "idle",
-                29_000,
-                pending,
-            ),
-            (
-                DeliveryState::Acknowledged,
-                "session-1",
-                "idle",
-                30_000,
-                Observation::Settle,
-            ),
-            (
-                DeliveryState::Submitted,
-                "session-1",
-                "idle",
-                10_000,
-                pending,
-            ),
-            (
-                DeliveryState::Acknowledged,
-                "session-1",
-                "working",
-                29_000,
-                Observation::Unchanged,
-            ),
-            (
-                DeliveryState::Acknowledged,
-                "session-2",
-                "idle",
-                29_000,
-                Observation::Hold,
-            ),
-        ];
-        for (state, session, status, elapsed_ms, expected) in cases {
-            assert_eq!(
-                observe_agent_attempt(
-                    &attempt(state),
-                    Some(&pane(session, status)),
-                    false,
-                    CREATED_AT_MS + elapsed_ms,
-                ),
-                expected,
-                "{state:?} on {session} {status} after {elapsed_ms} ms"
-            );
-        }
-    }
-}
+mod tests;

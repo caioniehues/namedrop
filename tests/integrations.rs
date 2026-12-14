@@ -633,6 +633,116 @@ fn production_onboarding_automatically_registers_and_drains_queued_work() {
 }
 
 #[test]
+fn delivery_inbox_surfaces_non_pointer_and_cold_pane_held_attempts() {
+    let directory = TestDirectory::new();
+    let herdr = ProductionHerdr::default();
+    let ids = SequenceIds(AtomicU64::new(1));
+    let base = LifecycleRuntime {
+        state_directory: directory.path(),
+        home_directory: Some(directory.home()),
+        agent_config: namedrop::AgentConfigDirectories::default(),
+        cwd: Path::new("/repo"),
+        workspace_id: None,
+        current_pane_id: Some("pane-agent"),
+        session_socket_id: "socket-a",
+        mux: &*herdr,
+        clock: &FixedClock,
+        ids: &ids,
+    };
+    execute_lifecycle_operation("activate", serde_json::json!({"confirmed": true}), &base).unwrap();
+    let created = execute_lifecycle_operation(
+        "address.create",
+        serde_json::json!({"preset": "implementer", "alias": "recipient"}),
+        &base,
+    )
+    .unwrap();
+    let address_id = created["id"].as_str().unwrap().to_owned();
+    let author = LifecycleRuntime {
+        current_pane_id: Some("pane-author"),
+        ..base
+    };
+    execute_lifecycle_operation(
+        "address.create",
+        serde_json::json!({
+            "role_name": "Author",
+            "role_description": "Sends a message whose attempt enters held without a pointer nonce",
+            "alias": "author"
+        }),
+        &author,
+    )
+    .unwrap();
+    let sent = execute_message_operation(
+        "send",
+        serde_json::json!({
+            "request_id": "non-pointer-held-1",
+            "source": "@recipient inspect this held attempt"
+        }),
+        &author,
+    )
+    .unwrap();
+    let message_id = sent["message_id"].as_str().unwrap().to_owned();
+    let delivery_id = sent["deliveries"][0]["delivery_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let drained = namedrop::drain_mailboxes(&author).unwrap();
+    let attempt_id = drained.submitted[0].as_str().to_owned();
+
+    // Force the attempt into Held via session change + status event, then clear
+    // pointer_nonce to simulate a non-pointer held attempt.
+    *herdr.session.lock().unwrap() = "session-2".to_owned();
+    execute_lifecycle_operation("event.agent-status-changed", status_event("pi"), &base).unwrap();
+    rusqlite::Connection::open(directory.path().join("namedrop.sqlite3"))
+        .unwrap()
+        .execute("UPDATE delivery_attempt_state SET pointer_nonce = NULL", [])
+        .unwrap();
+
+    // 1. Authorized session still surfaces the non-pointer held attempt matching MCP shape.
+    let inbox =
+        execute_integration_operation("delivery.inbox", serde_json::json!({}), &base).unwrap();
+    assert_eq!(inbox["envelopes"], serde_json::json!([]));
+    assert_eq!(inbox["held"]["nonces"], serde_json::json!([]));
+    assert_eq!(
+        inbox["held"]["attempts"],
+        serde_json::json!([{
+            "attempt_id": attempt_id,
+            "delivery_id": delivery_id,
+            "address_id": address_id,
+            "alias": "recipient",
+            "message_id": message_id,
+            "thread_id": sent["thread_id"],
+        }])
+    );
+    let guidance = inbox["held"]["guidance"].as_str().unwrap();
+    assert!(guidance.contains("namedrop_reply"), "{inbox}");
+    assert!(guidance.contains("delivery cancel-held"), "{inbox}");
+
+    // 2. Cold/unregistered pane still surfaces held attempts with empty envelopes instead of erroring.
+    rusqlite::Connection::open(directory.path().join("namedrop.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM integration_registrations", [])
+        .unwrap();
+    let cold_inbox =
+        execute_integration_operation("delivery.inbox", serde_json::json!({}), &base).unwrap();
+    assert_eq!(cold_inbox["envelopes"], serde_json::json!([]));
+    assert_eq!(cold_inbox["held"]["attempts"], inbox["held"]["attempts"]);
+    assert!(
+        cold_inbox["held"]["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("namedrop_reply"),
+        "{cold_inbox}"
+    );
+    assert!(
+        cold_inbox["inbox_note"]
+            .as_str()
+            .unwrap()
+            .contains("Integration Registration"),
+        "{cold_inbox}"
+    );
+}
+
+#[test]
 fn replacement_registration_clears_superseded_failure_attention() {
     let directory = TestDirectory::new();
     setup_registered_address(&directory);
@@ -3752,4 +3862,196 @@ fn installed_packages_quote_an_executable_and_state_path_containing_spaces() {
         fs::read_to_string(home.join(".claude/skills/unrelated/SKILL.md")).unwrap(),
         "# unrelated\n"
     );
+}
+
+/// Every canonical reference and companion skill under `integrations/` must stay
+/// byte-identical to its checked-in mirror under `integrations/agy-plugin/skills/`.
+#[test]
+fn mirrored_agy_plugin_skills_and_references_match_canonical_sources() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let canonical_refs = manifest_dir.join("integrations/references");
+    let mirror_refs = manifest_dir.join("integrations/agy-plugin/skills/namedrop/references");
+
+    let list_files = |dir: &Path| -> std::collections::BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()))
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                entry.file_type().ok()?.is_file().then(|| {
+                    entry
+                        .file_name()
+                        .into_string()
+                        .expect("UTF-8 reference filename")
+                })
+            })
+            .collect()
+    };
+
+    let canonical_names = list_files(&canonical_refs);
+    let mirror_names = list_files(&mirror_refs);
+    assert_eq!(
+        canonical_names, mirror_names,
+        "integrations/references and agy-plugin mirror file sets drifted"
+    );
+    assert!(!canonical_names.is_empty());
+    for name in &canonical_names {
+        let left = fs::read_to_string(canonical_refs.join(name)).unwrap();
+        let right = fs::read_to_string(mirror_refs.join(name)).unwrap();
+        assert_eq!(
+            left, right,
+            "reference mirror drifted for {name}; keep integrations/references/{name} and integrations/agy-plugin/skills/namedrop/references/{name} identical"
+        );
+    }
+
+    for skill in ["namedrop-doctor", "namedrop-orchestrate"] {
+        let left = fs::read_to_string(
+            manifest_dir
+                .join("integrations/skills")
+                .join(skill)
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        let right = fs::read_to_string(
+            manifest_dir
+                .join("integrations/agy-plugin/skills")
+                .join(skill)
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            left, right,
+            "companion skill mirror drifted for {skill}/SKILL.md"
+        );
+    }
+}
+
+/// Guardrail preventing schema-to-handler drift across `integrations/pi-extension/tools.ts`,
+/// `src/mcp.rs::tool_definitions()`, and `src/ipc.rs` (`handle_tool`).
+#[test]
+fn pi_extension_tool_schemas_match_mcp_and_ipc_contracts() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tools_ts = fs::read_to_string(manifest_dir.join("integrations/pi-extension/tools.ts"))
+        .expect("read tools.ts");
+    let mut ipc_sources =
+        fs::read_to_string(manifest_dir.join("src/ipc.rs")).expect("read src/ipc.rs");
+    for entry in fs::read_dir(manifest_dir.join("src/ipc")).expect("read src/ipc dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+            && path.file_name().and_then(|name| name.to_str()) != Some("tests.rs")
+        {
+            ipc_sources.push('\n');
+            ipc_sources.push_str(&fs::read_to_string(&path).expect("read src/ipc module"));
+        }
+    }
+
+    // Extract each `pi.registerTool({ name: "namedrop_...", ..., parameters: Type.Object({ ... }) })`.
+    let mut pi_tools: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rest = tools_ts.as_str();
+    while let Some(reg_idx) = rest.find("pi.registerTool({") {
+        rest = &rest[reg_idx + "pi.registerTool({".len()..];
+        let name_marker = "name: \"";
+        let name_start = rest.find(name_marker).expect("tool name") + name_marker.len();
+        let name_end = rest[name_start..].find('"').expect("tool name end") + name_start;
+        let tool_name = rest[name_start..name_end].to_owned();
+
+        let params_marker = "parameters: Type.Object({";
+        let params_start = rest.find(params_marker).expect("Type.Object") + params_marker.len();
+        let params_slice = &rest[params_start..];
+        let mut depth: i32 = 1;
+        let mut params_end = None;
+        for (idx, ch) in params_slice.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        params_end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &params_slice[..params_end.expect("closing Type.Object brace")];
+
+        // Collect keys at brace depth 0 within Type.Object({ ... }).
+        let mut props = BTreeSet::new();
+        let mut brace_depth: i32 = 0;
+        let mut paren_depth: i32 = 0;
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if brace_depth == 0
+                && paren_depth == 0
+                && let Some((key, _)) = trimmed.split_once(':')
+            {
+                let key = key.trim();
+                if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    props.insert(key.to_owned());
+                }
+            }
+            for ch in line.chars() {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -= 1,
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        pi_tools.insert(tool_name, props);
+    }
+
+    let mut mcp_tools: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for def in namedrop::mcp::tool_definitions() {
+        let name = def["name"].as_str().expect("mcp tool name").to_owned();
+        let props: BTreeSet<String> = def["inputSchema"]["properties"]
+            .as_object()
+            .expect("mcp tool properties")
+            .keys()
+            .cloned()
+            .collect();
+        mcp_tools.insert(name, props);
+    }
+
+    assert_eq!(
+        pi_tools.keys().collect::<Vec<_>>(),
+        mcp_tools.keys().collect::<Vec<_>>(),
+        "pi tools.ts and MCP tool_definitions() tool lists diverged"
+    );
+    assert_eq!(pi_tools.len(), 8, "expected all 8 unified namedrop_* tools");
+
+    for (tool, pi_props) in &pi_tools {
+        let mcp_props = &mcp_tools[tool];
+        assert_eq!(
+            pi_props, mcp_props,
+            "parameter schema drifted between tools.ts and src/mcp.rs for {tool}"
+        );
+        assert!(
+            namedrop::ipc::DISPATCHED_TOOLS.contains(&tool.as_str()),
+            "namedrop::ipc::DISPATCHED_TOOLS does not list {tool}"
+        );
+        assert!(
+            ipc_sources.contains(&format!("\"{tool}\"")),
+            "src/ipc/ does not dispatch tool {tool}"
+        );
+        for prop in pi_props {
+            // `alias`/`persona`/`pane_type` on namedrop_name pass straight through
+            // `strip_router_fields` into `name`; verify every other field is explicitly handled.
+            let passthrough = tool == "namedrop_name"
+                && matches!(prop.as_str(), "alias" | "persona" | "pane_type");
+            if !passthrough {
+                assert!(
+                    ipc_sources.contains(&format!("\"{prop}\"")),
+                    "tools.ts parameter `{prop}` on `{tool}` is not referenced in src/ipc/"
+                );
+            }
+        }
+    }
 }

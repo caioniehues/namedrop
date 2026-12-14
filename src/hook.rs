@@ -108,6 +108,9 @@ where
             runtime,
         )
     });
+    if delivery.is_none() {
+        crate::integration::hold_unclaimed_rollover_attempt(input.session_id.as_deref(), runtime);
+    }
     let (armed, held, woken) = observe_final_reply(&input, delivery.as_ref(), runtime);
     if let Some(delivery) = delivery {
         return Some(delivery_hook_output(

@@ -39,6 +39,12 @@ pub(super) struct Binding {
     /// The hook's `session_id`.
     pub session: String,
     pub bound_at_ms: u64,
+    /// The immediately preceding session bound in this exact same block,
+    /// runtime, foreground incarnation, and agent incarnation (for example
+    /// after `agy` `/new` or `/clear`). Cleared whenever foreground, agent, or
+    /// runtime changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session: Option<String>,
 }
 
 impl Binding {
@@ -305,6 +311,19 @@ impl Place {
         let bound = bindings.read(block);
         let decided =
             decide(caller, runtime, local, bound.as_ref()).and_then(|(foreground, agent)| {
+                let previous_session = bound.as_ref().and_then(|bound| {
+                    let same_process = bound.foreground == foreground.incarnation.0
+                        && bound.agent == agent.incarnation.0
+                        && bound.runtime == runtime.as_str();
+                    if !same_process {
+                        return None;
+                    }
+                    if bound.session == session.as_str() {
+                        bound.previous_session.clone()
+                    } else {
+                        Some(bound.session.clone())
+                    }
+                });
                 let binding = Binding {
                     block: block.to_owned(),
                     endpoint: self.endpoint.key.clone(),
@@ -314,6 +333,7 @@ impl Place {
                     runtime: runtime.as_str().to_owned(),
                     session: session.as_str().to_owned(),
                     bound_at_ms: now_ms,
+                    previous_session,
                 };
                 bindings
                     .write(&binding)
@@ -423,4 +443,48 @@ pub(crate) fn refusal(state: &Path, block: &str, foreground: &Incarnation) -> Op
     Bindings::new(state)
         .refusal(block)
         .filter(|refusal| refusal.foreground.as_ref() == Some(&foreground.0))
+}
+
+/// Read-only view of one block's `<state>/rex/sessions/<uuid>.json` binding
+/// exposed to diagnostics such as `namedrop doctor --json`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BindingSnapshot {
+    pub block: String,
+    pub runtime: String,
+    pub session: String,
+    pub previous_session: Option<String>,
+    pub foreground: String,
+    pub bound_at_ms: u64,
+}
+
+/// Read the raw binding file for `block` under `state` without creating files.
+pub(crate) fn read_binding(state: &Path, block: &str) -> Option<BindingSnapshot> {
+    let binding = Bindings::new(state).read(block)?;
+    Some(BindingSnapshot {
+        block: binding.block,
+        runtime: binding.runtime,
+        session: binding.session,
+        previous_session: binding.previous_session,
+        foreground: binding.foreground,
+        bound_at_ms: binding.bound_at_ms,
+    })
+}
+
+/// The currently bound (and immediately preceding same-process) `agy` session
+/// IDs for `block` under `state`, used as BFS roots for subagent hook isolation.
+pub(crate) fn bound_agy_sessions(state: &Path, block: &str) -> Vec<String> {
+    let Some(binding) = Bindings::new(state).read(block) else {
+        return Vec::new();
+    };
+    if binding.runtime != AgentRuntime::Agy.as_str() {
+        return Vec::new();
+    }
+    let mut sessions = vec![binding.session];
+    if let Some(prev) = binding.previous_session
+        && !prev.is_empty()
+        && !sessions.contains(&prev)
+    {
+        sessions.push(prev);
+    }
+    sessions
 }

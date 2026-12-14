@@ -136,6 +136,7 @@ mod tests {
                 idle_label: None,
                 viewport_rows: None,
                 reports_session: true,
+                same_process_rollover: None,
             },
             state_dir: state.0.join("state with spaces"),
             socket: "rex:/tmp/r.sock".into(),

@@ -227,6 +227,7 @@ struct FakeHost {
     spawned: Vec<String>,
     pids: Vec<u32>,
     workers: Workers,
+    fail_spawn: bool,
 }
 
 /// Requests a stop when dropped, so a helper thread that panics still ends
@@ -242,6 +243,9 @@ impl Drop for StopOnDrop<'_> {
 impl Host for FakeHost {
     fn spawn(&mut self, space: &SpaceId) -> Result<Child, String> {
         self.spawned.push(space.as_str().to_owned());
+        if self.fail_spawn {
+            return Err("spawn failed".to_owned());
+        }
         let worker = worker()?;
         self.pids.push(worker.id());
         Ok(worker)
@@ -345,6 +349,7 @@ fn every_worker_the_bridge_starts_is_reaped_once_it_exits() {
         spawned,
         pids,
         workers,
+        ..
     } = bridged_away(&state, &script, &stop, &NO_WAIT);
     assert_eq!(spawned.len(), 40);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1250,4 +1255,124 @@ fn a_failed_flush_waits_a_second_however_many_events_come() {
         "an event brought the retry forward by {:?}",
         failed + RETRY - pending.due().unwrap()
     );
+}
+
+#[test]
+fn a_flush_whose_worker_fails_to_spawn_schedules_a_resync_retry() {
+    let state = State::new();
+    let lock = take(&state);
+    let mut host = FakeHost {
+        fail_spawn: true,
+        ..FakeHost::default()
+    };
+    let mut pending = Pending::default();
+    pending.note(
+        MuxEvent::PaneAppeared(slot("session:s", "block:1")),
+        Instant::now(),
+    );
+    flush(&state.0, &endpoint(), &mut pending, &mut host, &lock);
+    assert!(
+        pending.due().is_some(),
+        "spawn failure should schedule retry"
+    );
+    assert_eq!(
+        pending.take(),
+        Batch {
+            every_space: false,
+            spaces: vec![(SpaceId::new("session:s"), vec![resync("session:s")])],
+        }
+    );
+}
+
+#[test]
+fn lock_write_pid_records_current_pid_and_preserves_lock_held() {
+    let state = State::new();
+    let lock = take(&state);
+    lock.write_pid();
+    assert!(lock.held());
+    let contents = fs::read_to_string(&lock.path).unwrap();
+    assert_eq!(contents.trim(), std::process::id().to_string());
+}
+
+#[test]
+fn read_bridge_pid_rejects_self_init_negative_and_overflowing_pids() {
+    let state = State::new();
+    let lock = take(&state);
+    let self_pid = format!("{}\n", std::process::id());
+    let overflow_i32 = format!("{}\n", i64::from(libc::pid_t::MAX) + 1);
+    let u32_max = format!("{}\n", u32::MAX);
+    for invalid in [
+        "",
+        "not-a-pid\n",
+        "-1\n",
+        "-42\n",
+        "0\n",
+        "1\n",
+        &self_pid,
+        &overflow_i32,
+        &u32_max,
+    ] {
+        fs::write(&lock.path, invalid).unwrap();
+        assert_eq!(
+            read_bridge_pid(&state.0, &endpoint()),
+            None,
+            "input {invalid:?} must be rejected"
+        );
+    }
+
+    let valid: libc::pid_t = if std::process::id() == 42_424 {
+        42_425
+    } else {
+        42_424
+    };
+    fs::write(&lock.path, format!("{valid}\n")).unwrap();
+    assert_eq!(read_bridge_pid(&state.0, &endpoint()), Some(valid));
+}
+
+#[test]
+fn is_same_uid_namedrop_process_rejects_non_positive_and_self_pids() {
+    let self_pid = libc::pid_t::try_from(std::process::id()).unwrap();
+    for pid in [-1, 0, 1, self_pid] {
+        assert!(
+            !is_same_uid_namedrop_process(pid),
+            "pid {pid} must never pass same-UID namedrop check"
+        );
+    }
+}
+
+#[test]
+fn restart_if_stale_returns_false_for_missing_unlocked_or_invalid_pid_locks() {
+    let state = State::new();
+    // 1. Missing lock file returns Ok(false) without spawning.
+    assert_eq!(restart_if_stale(&state.0, &endpoint()), Ok(false));
+
+    // 2. Unlocked lock file returns Ok(false) without spawning.
+    let lock = take(&state);
+    let lock_path = lock.path.clone();
+    drop(lock);
+    assert_eq!(restart_if_stale(&state.0, &endpoint()), Ok(false));
+
+    // 3. Locked file with overflowing (u32::MAX -> would wrap to -1) or self PID
+    //    returns Ok(false) without signaling or spawning.
+    let lock = take(&state);
+    for invalid in [
+        format!("{}\n", u32::MAX),
+        format!("{}\n", std::process::id()),
+    ] {
+        fs::write(&lock_path, &invalid).unwrap();
+        assert_eq!(
+            restart_if_stale(&state.0, &endpoint()),
+            Ok(false),
+            "lock contents {invalid:?} must return Ok(false)"
+        );
+    }
+
+    // 4. Locked file naming a live non-namedrop process (parent test runner) returns Ok(false).
+    // SAFETY: `getppid()` is always safe to call.
+    let ppid = unsafe { libc::getppid() };
+    if ppid > 1 && !is_same_uid_namedrop_process(ppid) {
+        fs::write(&lock_path, format!("{ppid}\n")).unwrap();
+        assert_eq!(restart_if_stale(&state.0, &endpoint()), Ok(false));
+    }
+    drop(lock);
 }

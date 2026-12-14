@@ -97,7 +97,17 @@ pub(crate) fn context_hook_on(
         .filter(|session| !session.as_str().is_empty());
 
     if let (Ok(Home::Rex(place)), Some(session), Some(runtime)) = (&home, &session, runtime) {
-        let _ = place.bind(state, session, runtime, local, now_ms);
+        let skip_subagent = runtime == AgentRuntime::Agy
+            && crate::agy_hook::is_subagent_hook_context(
+                state,
+                place.pane.as_ref().map(PaneId::as_str),
+                session.as_str(),
+                parsed.as_ref(),
+                inherited,
+            );
+        if !skip_subagent {
+            let _ = place.bind(state, session, runtime, local, now_ms);
+        }
     }
 
     HookHome {

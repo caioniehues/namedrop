@@ -327,7 +327,7 @@ impl PaneEffects {
         })
     }
 
-    fn record(&self, owner: &InputOwner) -> io::Result<()> {
+    pub(crate) fn record(&self, owner: &InputOwner) -> io::Result<()> {
         self.write_marker(&serde_json::to_vec(owner)?)
     }
 
@@ -434,6 +434,24 @@ impl PaneEffects {
         command: &str,
     ) -> InputOutcome {
         self.owned_input(mux, owner, InputKind::Line(command))
+    }
+
+    /// Best-effort bounded update of a pane's ownership marker when an
+    /// unpresented pointer attempt rolls over to a new session id.
+    pub(crate) fn rebind_delivery_owner_if_matching(
+        state: &Path,
+        socket: &str,
+        pane: &str,
+        expected: &InputOwner,
+        replacement: &InputOwner,
+        timeout: Duration,
+    ) {
+        let Ok(effects) = Self::acquire_for(state, socket, pane, timeout) else {
+            return;
+        };
+        if effects.ownership(expected) == MarkerOwnership::Match {
+            let _ = effects.record(replacement);
+        }
     }
 }
 

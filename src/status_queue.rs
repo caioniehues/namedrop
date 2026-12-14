@@ -132,13 +132,15 @@ pub fn spawn_worker(state: &Path, endpoint: &Endpoint, space: &SpaceId) -> Resul
 }
 
 /// The worker reconciles a whole space and outlives the process that started
-/// it, so it is nobody's pane and gets only its space's location.
+/// it — including `Stop` hooks capped at `NAMEDROP_REX_TIMEOUT_MS=250` — so it
+/// is nobody's pane, scrubs caller timeouts via [`Starter::DetachedWorker`],
+/// and gets only its space's location.
 fn worker_command(state: &Path, endpoint: &Endpoint, space: &SpaceId) -> Result<Command, String> {
     let executable = crate::collaboration_executable()?;
     let mut command = daemon::command(
         Path::new(&executable),
         Scope::Space(endpoint, space),
-        Starter::Caller,
+        Starter::DetachedWorker,
     );
     command.args(["hook", "agent-status-worker"]);
     Locator::StateDir.pass(&mut command, Name::of(endpoint.kind), state);
@@ -285,20 +287,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn location(command: &Command) -> BTreeMap<String, Option<String>> {
-        command
-            .get_envs()
-            .filter(|(key, _)| key.to_string_lossy().starts_with("NAMEDROP_"))
-            .map(|(key, value)| {
-                (
-                    key.to_string_lossy().into_owned(),
-                    value.map(|value| value.to_string_lossy().into_owned()),
-                )
-            })
+        daemon::command_env(command)
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("NAMEDROP_"))
             .collect()
     }
 
     /// The worker gets its state directory, endpoint, and space under the
-    /// neutral names, and no pane. It keeps the Rex timeout its starter holds.
+    /// neutral names, with no pane and no inherited Rex timeout cap.
     #[test]
     fn the_status_worker_gets_its_space_under_its_endpoint_s_names() {
         let state = Path::new("/state");
@@ -316,11 +312,28 @@ mod tests {
                     ("NAMEDROP_HOOK_RUNTIME", None),
                     ("NAMEDROP_PANE_ID", None),
                     ("NAMEDROP_REX_BRIDGE_WORKERS", None),
+                    ("NAMEDROP_REX_TIMEOUT_MS", None),
                     ("NAMEDROP_SPACE_ID", Some("s1")),
                     ("NAMEDROP_STATE_DIR", Some("/state")),
                 ]
                 .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
             )
+        );
+    }
+
+    #[test]
+    fn worker_command_scrubs_inherited_rex_timeout() {
+        let state = Path::new("/state");
+        let cmd = worker_command(
+            state,
+            &Endpoint::parse("rex:/tmp/r.sock"),
+            &SpaceId::new("s1"),
+        )
+        .unwrap();
+        assert_eq!(
+            location(&cmd).get("NAMEDROP_REX_TIMEOUT_MS"),
+            Some(&None),
+            "agent-status-worker must scrub inherited NAMEDROP_REX_TIMEOUT_MS=250"
         );
     }
 
