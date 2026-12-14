@@ -1120,7 +1120,9 @@ where
             Ok(val) => (
                 val.get("envelopes").cloned().unwrap_or_else(|| json!([])),
                 val.get("held").cloned(),
-                None,
+                val.get("inbox_note")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             ),
             Err(error) => (json!([]), None, Some(error)),
         };

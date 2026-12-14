@@ -895,3 +895,137 @@ fn cli_send_urgent_queues_once_and_skips_idempotent_replay() {
     })
     .unwrap();
 }
+
+#[test]
+fn mcp_inbox_preserves_inbox_note_and_held_guidance_on_cold_pane() {
+    let root = TempDir::new("cold-pane-inbox");
+    let state = root.0.join("state");
+    let repo = root.0.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let endpoint = "rex:/tmp/namedrop-mcp-cold-inbox.sock";
+
+    // pane-agy has no registered live Agent Session (cold pane) while durable
+    // state holds a Held delivery attempt for its bound address.
+    let fake = FakeMux::world()
+        .endpoint(endpoint)
+        .space("space-1")
+        .checkout(&repo)
+        .pane("pane-agy")
+        .pane("pane-pi")
+        .pi()
+        .session("pi-session-2")
+        .idle()
+        .build();
+    let mux: Arc<dyn Mux> = Arc::new(fake);
+
+    seed_space_agents(
+        &state,
+        endpoint,
+        "space-1",
+        &[
+            (
+                "addr-agy",
+                "role-agy",
+                "lead",
+                "pane-agy",
+                "conv-agy-old",
+                AgentRuntime::Agy,
+            ),
+            (
+                "addr-pi",
+                "role-pi",
+                "reviewer",
+                "pane-pi",
+                "pi-session-2",
+                AgentRuntime::Pi,
+            ),
+        ],
+    );
+
+    let pi = McpContext::with_mux(
+        state.clone(),
+        endpoint,
+        Some("space-1".to_owned()),
+        Some("pane-pi".to_owned()),
+        repo.clone(),
+        mux.clone(),
+    )
+    .with_home_directory(root.0.clone());
+
+    let (sent, is_err) = call_tool(
+        &pi,
+        "namedrop_send",
+        json!({
+            "recipients": ["@lead"],
+            "body": "Review on cold pane."
+        }),
+    );
+    assert!(!is_err, "send failed: {sent}");
+
+    let mut store = StateStore::open(&state).unwrap();
+    let ns = crate::StateNamespace::for_space(endpoint, "space-1");
+    store
+        .transaction(|tx| {
+            let now = 2_000;
+            let attr = crate::MutationAttribution::new(crate::ActorKind::Plugin, "test", now);
+            let candidate = tx
+                .dispatch_candidate(&ns, &crate::PaneAddressId::new("addr-agy"))?
+                .expect("queued candidate");
+            let leased = tx
+                .lease_mailbox_head(
+                    &ns,
+                    &crate::PaneAddressId::new("addr-agy"),
+                    &crate::LeaseDraft {
+                        attempt_id: crate::DeliveryAttemptId::new("attempt-cold-held"),
+                        binding_id: candidate.binding_id,
+                        agent_session_id: candidate.agent_session_id,
+                        retry_of_attempt_id: None,
+                        owner: "test".to_owned(),
+                        acquired_at_ms: now,
+                        expires_at_ms: now + 30_000,
+                    },
+                    &attr,
+                )?
+                .expect("leased");
+            tx.transition_delivery_attempt(
+                &ns,
+                &leased.attempt_id,
+                crate::DeliveryState::Submitted,
+                &attr,
+            )?;
+            tx.transition_delivery_attempt(
+                &ns,
+                &leased.attempt_id,
+                crate::DeliveryState::Held,
+                &attr,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let cold_agy = McpContext::with_mux(
+        state,
+        endpoint,
+        Some("space-1".to_owned()),
+        Some("pane-agy".to_owned()),
+        repo,
+        mux,
+    )
+    .with_home_directory(root.0.clone());
+
+    let (inbox, is_err) = call_tool(&cold_agy, "namedrop_inbox", json!({}));
+    assert!(!is_err, "cold-pane namedrop_inbox failed: {inbox}");
+    assert_eq!(inbox["envelopes"], json!([]));
+    assert_eq!(inbox["held"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["held"][0]["attempt_id"], json!("attempt-cold-held"));
+    let guidance = inbox["held_pointers"]["guidance"]
+        .as_str()
+        .expect("held_pointers.guidance must be surfaced");
+    assert!(guidance.contains("namedrop_reply"), "{guidance}");
+    assert!(guidance.contains("delivery cancel-held"), "{guidance}");
+    let note = inbox["inbox_note"]
+        .as_str()
+        .expect("cold-pane inbox_note must be preserved");
+    assert!(!note.trim().is_empty(), "{note}");
+}
