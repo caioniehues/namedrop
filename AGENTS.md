@@ -2,22 +2,14 @@
 
 Exclusive specialization of Namedrop for **Rex** (API rev `12..=41`), **Rex Rune**, **`pi`**, and **`agy` (Antigravity CLI)**. Keep legacy surfaces (Herdr, Claude Code, Codex, Channels/Tailscale, Relay, Tour) absent.
 
-## Architecture & Invariants
+## Context Pointers
 
-- **Four installed components** (`src/install.rs`, `scripts/install.sh`):
-  1. Binary at `~/.local/bin/namedrop`
-  2. Rex Rune Lua module at `~/.config/rex/namedrop.lua` + `pcall(require, "namedrop");` in `~/.config/rex/init.lua`
-  3. `agy` plugin at `~/.gemini/config/plugins/namedrop/` (stdio `namedrop mcp`, strict protojson camelCase hooks in `src/agy_hook.rs`, `rules/AGENTS.md`, skills + references)
-  4. `pi` extension at `~/.pi/agent/extensions/namedrop/` (Unix socket NDJSON IPC at `<state>/ipc.sock` `0o600` via `src/ipc.rs` / `src/rex_bridge.rs`, TypeScript extension in `integrations/pi-extension/`, skills + references)
-- **Linux systemd socket activation** (`src/mux/rex/local.rs`, `src/mux/home.rs`, `src/rex_ui.rs`): On systemd Linux, `SO_PEERCRED` returns `systemd --user` rather than `rex server run`. Preserve the `is_socket_activated_child` proof (`comm == "systemd"`, direct parent `ppid`, same UID, ancestor check); keep forwarded sockets rejected.
-- **Rex Rune Lua module** (`src/rex_ui/module.lua`): Pure Lua 5.1; `rex.mode("namedrop", { exclusive = true })` entered via `Ctrl+Alt+N` (`once = true`). Call `rex.ui.*` directly inside `rex.action` `run` (never inside `pcall`/`xpcall`), pass `{ detach = true }` to `rex.exec.start` for background/bridge spawns, and use only Rex's 16 valid `rex.ui.pick` icon names.
-- **Packaged skill & reference contracts** (`integrations/SKILL.md`, `integrations/references/`, `integrations/skills/`, `src/install.rs`, `tests/integrations.rs`):
-  - Keep `integrations/SKILL.md` under `8,000` bytes, with `<!-- namedrop-installed-command -->`, zero `allowed-tools:`, and all required literal phrases tested in `tests/integrations.rs`.
-  - Never embed `env!("CARGO_PKG_VERSION")` in any installed package file other than `package.json` and `plugin.json` (`only_package_manifests_name_the_release`).
-  - Keep `integrations/agy-plugin/skills/*` mirrored with `integrations/SKILL.md`, `integrations/references/*`, and `integrations/skills/*`. `src/install.rs` rewrites `../namedrop/` → `../../` for `pi` so relative links resolve in both runtimes.
+- **Multi-file seams, tool parity, `agy` binding/subagent entry points, delivery/rollover map, `src/store.rs` index:** read `docs/architecture-map.md`.
+- **Code review standards (IPC↔MCP parity, fail-closed/fail-open boundaries, test hermeticity, Linux systemd/bridge & Rex Rune Lua invariants):** read `CODING_STANDARDS.md`.
+- **Installed components:** binary (`~/.local/bin/namedrop`), Rex Rune module (`~/.config/rex/namedrop.lua`), `agy` plugin (`~/.gemini/config/plugins/namedrop/` — flat `hooks.json` under top-level `"namedrop"` key with direct handler arrays), `pi` extension (`~/.pi/agent/extensions/namedrop/` — Unix socket NDJSON IPC via `namedrop rex ensure` without `--from-server`).
 
-## Verification Before Commit / Install
+## Guardrails & Verification
 
-- Rust: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets --all-features`, `cargo test --doc`
-- `pi` extension (`integrations/pi-extension/`): `npm run typecheck && npm test`
-- Live deploy & check: `sh scripts/install.sh && rex config check && rex config reload && namedrop doctor`
+- **Run local checks:** `sh scripts/check.sh` (full 7-stage suite), `sh scripts/check.sh --fast` (fmt, clippy, contract tests, Pi extension, mirrors, static guardrails), or `sh scripts/check.sh --static-only` (runs in `.githooks/pre-commit`; full suite runs in `.githooks/pre-push` when `git config core.hooksPath .githooks` is set).
+- **Live-socket isolation:** Always unset `REX_BLOCK` and `XDG_RUNTIME_DIR` when running `cargo test` manually (`env -u REX_BLOCK -u XDG_RUNTIME_DIR cargo test ...`) so `tests/session_binding.rs` ignores a live host Rex socket.
+- **Live deploy & check (only when explicitly installing):** `sh scripts/install.sh && rex config check && rex config reload && namedrop doctor --ignore-unnamed` (already-running `agy` MCP child processes load the new binary on a fresh `agy` session).

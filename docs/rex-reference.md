@@ -125,8 +125,8 @@ The native `pi` extension (`integrations/pi-extension/`) communicates with `name
 | `state_update` | Reports `{ state: "idle" \| "working", model?, context_tokens? }` on `agent_start`, `turn_end`, and `agent_end` |
 | `delivery_ack` | Confirms `{ attempt_id, accepted, error? }` after `pi.sendMessage` accepts or rejects a pushed delivery (2s server ack window) |
 | `prompt_intercept` | Evaluates interactive column-0 `@mention` / `#session @mention` text in `input`; routes directly and returns `{ handled, summary?, error? }` |
-| `before_turn` | Called in `before_agent_start`; returns once-per-session `policy`, unseen `roster_delta`, and `pending_deliveries` |
-| `auto_settle` | Called in `agent_before_settle`; settles an armed claim or unambiguous single outstanding delivery from `final_text` unless `explicit_settled: true` |
+| `before_turn` | Called in `before_agent_start`; returns once-per-session `policy` and unseen `roster_delta` |
+| `auto_settle` | Called in `agent_before_settle`; settles an armed claim or the exact matching open `attempt_id` (falling back to a sole outstanding delivery only when no ID is supplied) from `final_text` unless `explicit_settled: true` |
 | `tool` | Invokes any of the 8 unified `namedrop_*` tools on behalf of the connected session |
 | `dispatch_to_pi` | Internal bridge/mailbox-worker RPC pushing a delivery to a live connected `pi` pane |
 | `live_sessions` | Internal query returning live connected sessions (`model`, `context_tokens`, `state`) for roster and Agent status |

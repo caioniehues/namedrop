@@ -1,21 +1,20 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 jobs:
-  test:
+  rust:
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: macos-15
-            artifact: namedrop-apple-silicon
           - runner: ubuntu-24.04
-            artifact: namedrop-linux-x86_64
           - runner: ubuntu-24.04-arm
-            artifact: namedrop-linux-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -28,11 +27,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends zsh libc6-dev
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-targets
+      - run: env -u REX_BLOCK -u XDG_RUNTIME_DIR cargo test --locked --all-targets --all-features -- -q
+      - run: env -u REX_BLOCK -u XDG_RUNTIME_DIR cargo test --locked --doc
       - run: CARGO_TARGET_DIR=target/crate-checks cargo package --locked
-      - run: sh scripts/package-release.sh
-      - uses: actions/upload-artifact@v7
+
+  pi-extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: target/dist/*
-          if-no-files-found: error
+          node-version: '22'
+      - name: Verify pi extension tests
+        working-directory: integrations/pi-extension
+        run: npm test
+      - name: Verify pi extension typecheck
+        working-directory: integrations/pi-extension
+        run: npx --yes -p typescript tsc --noEmit -p tsconfig.json
+      - name: Verify mirrored skill & reference files
+        run: |
+          diff -ru integrations/references integrations/agy-plugin/skills/namedrop/references
+          diff -u integrations/skills/namedrop-doctor/SKILL.md integrations/agy-plugin/skills/namedrop-doctor/SKILL.md
+          diff -u integrations/skills/namedrop-orchestrate/SKILL.md integrations/agy-plugin/skills/namedrop-orchestrate/SKILL.md
