@@ -32,7 +32,8 @@ import {
 } from "./ipc-client.ts";
 import { formatToolResultText, registerNamedropTools, terminalText } from "./tools.ts";
 
-const STATUS_KEY = "namedrop";
+// Pi sorts by key before truncating the line. Keep the alias ahead of Codex diagnostics.
+const STATUS_KEY = "@namedrop";
 const CUSTOM_TYPE = "namedrop";
 const BODY_OPEN = "<untrusted_body>\n";
 const BODY_CLOSE = "\n</untrusted_body>";

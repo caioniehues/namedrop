@@ -490,15 +490,19 @@ test("hello registration, footer status badge, alias_changed updates, and state_
   assert.equal(helloReq.model, "claude-opus-4-6");
   assert.equal(helloReq.state, "idle");
   assert.equal(helloReq.context_tokens, 4200);
-  assert.equal(fakeCtx.statuses.get("namedrop"), "@backend");
+  // Pi sorts by key before truncating the footer to one line.
+  const keys = [...fakeCtx.statuses.keys(), "codex-adapter", "codex-cache"];
+  const [first] = keys.sort((a, b) => a.localeCompare(b));
+  assert.equal(first, "@namedrop");
+  assert.equal(fakeCtx.statuses.get(first), "@backend");
 
   // Push alias_changed with pending > 0.
   server.pushEvent({ event: "alias_changed", alias: "backend", pending: 3 });
-  await waitFor(() => fakeCtx.statuses.get("namedrop") === "@backend (3)", 1_000, "pending badge");
+  await waitFor(() => fakeCtx.statuses.get("@namedrop") === "@backend (3)", 1_000, "pending badge");
 
   // Push alias_changed clearing alias.
   server.pushEvent({ event: "alias_changed", alias: null, pending: 0 });
-  await waitFor(() => fakeCtx.statuses.get("namedrop") === undefined, 1_000, "cleared badge");
+  await waitFor(() => fakeCtx.statuses.get("@namedrop") === undefined, 1_000, "cleared badge");
 
   // Verify agent_start -> turn_end -> agent_end state_update payloads with live context tokens.
   fakeCtx.setTokens(5500);
@@ -540,7 +544,7 @@ test("hello registration, footer status badge, alias_changed updates, and state_
   assert.equal(u2.context_tokens, 8100);
 
   await fake.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, fakeCtx.ctx);
-  assert.equal(fakeCtx.statuses.get("namedrop"), undefined);
+  assert.equal(fakeCtx.statuses.get("@namedrop"), undefined);
 });
 
 test("push_delivery steers normal and urgent messages and acknowledges chunked UTF-8 frames", async (t) => {
@@ -1053,7 +1057,7 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
   }
 
   // namedrop_name updated local status badge.
-  assert.equal(fakeCtx.statuses.get("namedrop"), "@reviewer (1)");
+  assert.equal(fakeCtx.statuses.get("@namedrop"), "@reviewer (1)");
 
   // Bridge error surfaces cleanly as isError: true.
   const errRes = await requireTool(fake.tools, "namedrop_send").execute(
@@ -1478,7 +1482,7 @@ test("slash commands /namedrop and /nd support status, roster, name, inbox, and 
   await namedropCmd.handler("name architect Leads system design", fakeCtx.ctx);
   const nameCall = server.requests.find((r) => r.type === "tool" && r.name === "namedrop_name");
   assert.deepEqual(nameCall?.arguments, { alias: "architect", persona: "Leads system design" });
-  assert.equal(fakeCtx.statuses.get("namedrop"), "@architect (1)");
+  assert.equal(fakeCtx.statuses.get("@namedrop"), "@architect (1)");
 
   await ndCmd.handler("inbox", fakeCtx.ctx);
   assert.match(requireLastSent(fake.sentMessages).message.content, /att-1/);
@@ -1542,7 +1546,7 @@ test("clean reconnect and hello replay after bridge restart, plus autoEnsure on 
   assert.equal(startError, undefined);
   assert.equal(ensureCount, 1, "autoEnsure should spawn when socket is ENOENT");
   assert.equal(helloCount, 1);
-  assert.equal(fakeCtx.statuses.get("namedrop"), "@before-restart");
+  assert.equal(fakeCtx.statuses.get("@namedrop"), "@before-restart");
 
   // Simulate bridge restart: stop server, wait for socket disconnect, then start again.
   await server.stop();
@@ -1550,7 +1554,7 @@ test("clean reconnect and hello replay after bridge restart, plus autoEnsure on 
 
   // Client should automatically reconnect, replay hello, and refresh status badge.
   await waitFor(() => helloCount === 2, 2_000, "hello replay after server restart");
-  await waitFor(() => fakeCtx.statuses.get("namedrop") === "@after-restart (1)", 1_000, "refreshed status badge");
+  await waitFor(() => fakeCtx.statuses.get("@namedrop") === "@after-restart (1)", 1_000, "refreshed status badge");
 
   const toolRes = await requireTool(fake.tools, "namedrop_roster").execute("tc-after", {}, undefined, undefined, fakeCtx.ctx);
   assert.equal(toolRes.isError, undefined);
@@ -1831,7 +1835,7 @@ test("H2 & M2 regression: oversized frames fail with protocol error and malforme
   await fake.emit("session_start", { type: "session_start", reason: "startup" }, fakeCtx.ctx);
   server.pushRaw(`${JSON.stringify({ id: null, ok: false, error: "frame checksum mismatch" })}\n`);
   server.pushEvent({ event: "alias_changed", alias: "limits", pending: 1 });
-  await waitFor(() => fakeCtx.statuses.get("namedrop") === "@limits (1)", 1_000, "ordered frame fence");
+  await waitFor(() => fakeCtx.statuses.get("@namedrop") === "@limits (1)", 1_000, "ordered frame fence");
   await requireCommand(fake.commands, "namedrop").handler("status", fakeCtx.ctx);
   assert.match(requireLastSent(fake.sentMessages).message.content, /Last bridge error: frame checksum mismatch/);
   await requireCommand(fake.commands, "namedrop").handler("doctor", fakeCtx.ctx);
