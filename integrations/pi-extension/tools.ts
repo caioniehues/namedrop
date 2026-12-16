@@ -1,7 +1,38 @@
-import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { stripVTControlCharacters } from "node:util";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
-import { NamedropIpcError, type NamedropIpcClient } from "./ipc-client.ts";
+import { isRecord, NamedropIpcError, type NamedropIpcClient } from "./ipc-client.ts";
+
+// Pi Text interprets terminal escapes. Only the theme may supply them.
+export function terminalText(text: string): string {
+  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+function receiptSummary(details: unknown): string | undefined {
+  if (!isRecord(details) || details.dispatch_error || details.error || details.dispatch === "waiting") return;
+  if (details.disposition === "no_reply") return "Closed without reply";
+  if (details.disposition === "reply") return "Reply recorded";
+  if (Array.isArray(details.envelopes)) {
+    const count = details.envelopes.length;
+    return count + (count === 1 ? " message" : " messages");
+  }
+  if (Array.isArray(details.deliveries)) {
+    const count = details.deliveries.length;
+    return count + (count === 1 ? " delivery" : " deliveries");
+  }
+  return undefined;
+}
+
+const renderReceipt: NonNullable<ToolDefinition["renderResult"]> = (result, options, _theme, context) => {
+  if (!options.expanded && !options.isPartial && !context.isError) {
+    const summary = receiptSummary(result.details);
+    if (summary) return new Text(summary + " · " + context.keyHint("app.tools.expand", "details"), 0, 0);
+  }
+  const text = result.content.map(part => part.type === "text" ? part.text : "").join("\n");
+  return new Text(terminalText(text), 0, 0);
+};
 
 export interface NamedropToolBridge {
   readonly ensureReady: (ctx: ExtensionContext, signal?: AbortSignal) => Promise<NamedropIpcClient>;
@@ -140,6 +171,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   // 2. namedrop_send
   pi.registerTool({
     name: "namedrop_send",
+    renderResult: renderReceipt,
     label: "Namedrop Send",
     description:
       "Send a message to one or more Namedrop recipients (aliases, groups, terminals, or cross-session handles), optionally marking it urgent, attaching context references/evidence, or starting/joining a handoff.",
@@ -179,6 +211,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   // 3. namedrop_reply
   pi.registerTool({
     name: "namedrop_reply",
+    renderResult: renderReceipt,
     label: "Namedrop Reply",
     description:
       "Reply to or settle a delivered Namedrop message using its attempt_id. Pass body to reply, or no_reply: true (with optional reason) to settle without sending a message back.",
@@ -213,6 +246,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   // 4. namedrop_inbox
   pi.registerTool({
     name: "namedrop_inbox",
+    renderResult: renderReceipt,
     label: "Namedrop Inbox",
     description:
       "Inspect pending Namedrop deliveries waiting for this pane, or include already-settled deliveries.",

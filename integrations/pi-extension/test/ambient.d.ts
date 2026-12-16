@@ -436,6 +436,12 @@ declare module "@earendil-works/pi-coding-agent" {
       openWorldHint?: boolean;
     };
     parameters: TParams;
+    renderResult?(
+      result: AgentToolResult<TDetails>,
+      options: { expanded: boolean; isPartial: boolean },
+      theme: { fg(color: string, text: string): string },
+      context: { isError: boolean; keyHint(binding: "app.tools.expand", description: string): string },
+    ): import("@earendil-works/pi-tui").Text;
     execute(
       toolCallId: string,
       params: import("typebox").Static<TParams>,
@@ -449,7 +455,7 @@ declare module "@earendil-works/pi-coding-agent" {
       customType: string,
       renderer: (
         message: { content: unknown; details?: unknown },
-        options: { expanded: boolean; outputPad: number },
+        options: { expanded: boolean; outputPad: number; keyHint(binding: "app.tools.expand", description: string): string },
         theme: { fg(color: string, text: string): string },
       ) => import("@earendil-works/pi-tui").Text | undefined,
     ): void;

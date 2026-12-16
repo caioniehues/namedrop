@@ -360,6 +360,22 @@ function parseAutoSettleResult(raw: unknown): AutoSettleResult {
   return { settled };
 }
 
+const secretField = /(?:[\w-]{1,64}[_-])?(?:api[_-]?key|token|password|passwd|secret|access_key)/;
+const secretKey = new RegExp("^" + secretField.source + "$", "i");
+const assignment = new RegExp(
+  String.raw`(\b${secretField.source}["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)`,
+  "gi",
+);
+
+// Match recognizable credentials, not arbitrary high-entropy strings such as attempt IDs.
+function redact(text: string): string {
+  return text
+    .replace(/-----BEGIN ([A-Z0-9 ]{0,32}PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, "[REDACTED]")
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|glpat-)[\w-]{16,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "[REDACTED]")
+    .replace(/\b(Bearer|Authorization:[ \t]*Basic)([ \t]+)[\w.+/=-]+/gi, "$1$2[REDACTED]")
+    .replace(assignment, "$1[REDACTED]");
+}
+
 function parsePushDeliveryEvent(frame: Record<string, unknown>): PushDeliveryEvent {
   if (typeof frame.attempt_id !== "string" || frame.attempt_id.trim().length === 0) {
     throw new NamedropIpcError("Malformed push_delivery event: expected non-empty string 'attempt_id'", "protocol");
@@ -370,9 +386,9 @@ function parsePushDeliveryEvent(frame: Record<string, unknown>): PushDeliveryEve
     delivery_id: typeof frame.delivery_id === "string" ? frame.delivery_id : "",
     message_id: typeof frame.message_id === "string" ? frame.message_id : "",
     thread_id: typeof frame.thread_id === "string" ? frame.thread_id : "",
-    sender: typeof frame.sender === "string" ? frame.sender : "",
-    body: typeof frame.body === "string" ? frame.body : "",
-    envelope: typeof frame.envelope === "string" ? frame.envelope : "",
+    sender: typeof frame.sender === "string" ? redact(frame.sender) : "",
+    body: typeof frame.body === "string" ? redact(frame.body) : "",
+    envelope: typeof frame.envelope === "string" ? redact(frame.envelope) : "",
     urgent: frame.urgent === true,
     mode: frame.mode === "steer" ? "steer" : "followUp",
   };
@@ -560,6 +576,13 @@ export class NamedropIpcClient {
   async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const result = await this.#request("tool", { name, arguments: args }, signal);
     if (typeof result === "string" || isRecord(result) || Array.isArray(result)) {
+      if (name === "namedrop_inbox") {
+        // Both the slash command and the tool consume this JSON, including nested handoffs.
+        return JSON.parse(JSON.stringify(result), (key, value: unknown) => {
+          if (typeof value !== "string") return value;
+          return secretKey.test(key) ? "[REDACTED]" : redact(value);
+        });
+      }
       return result;
     }
     throw new NamedropIpcError(

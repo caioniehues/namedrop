@@ -52,7 +52,8 @@ Ask @reviewer to check the retry logic and @build to run cargo test.
 
 - Connects over a local Unix-socket NDJSON IPC transport at `<state>/ipc-<endpoint>.sock` (mode `0600`), hosted by `namedrop rex bridge`.
 - Active Pi sessions receive all messages through `deliverAs: "steer"` after the current response and tool calls. No terminal paste is necessary.
-- Shows the sender, urgency, and message in Pi. Use Pi’s **Expand tools** shortcut (default: **Ctrl+O**) to toggle delivery IDs and routing instructions. The agent always receives the full message.
+- Pi shows the sender, urgency, body, and configured **Expand tools** shortcut (default: **Ctrl+O**). Use this shortcut to toggle routing details and full `namedrop_send`, `namedrop_reply`, and `namedrop_inbox` results. Errors stay visible.
+- The extension masks common credentials in incoming messages and inbox results before Pi records them or sends them to the model. It recognizes common token prefixes, authorization headers, password assignments, and private keys. It cannot detect every secret. Namedrop retains the original messages. Existing transcripts do not change.
 - Intercepts column-0 `@mention` / `#session @mention` prompts in the `input` event before the local model runs.
 - Injects once-per-session collaboration policy and unseen roster deltas via `before_agent_start`.
 - At `agent_before_settle`, Pi sends the final answer only to the sender who started the task, unless the agent already replied. Use `namedrop_reply` for messages that arrive during a task.

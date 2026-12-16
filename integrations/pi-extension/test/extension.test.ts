@@ -571,8 +571,8 @@ test("push_delivery steers normal and urgent messages and acknowledges chunked U
       message_id: "msg-1",
       thread_id: "thr-1",
       sender: "@lead",
-      body: "Please inspect café 🚀",
-      envelope: "Namedrop message msg-1\n<untrusted_body>\nPlease inspect café 🚀\n</untrusted_body>",
+      body: "Please inspect café 🚀 ghp_" + "a".repeat(36),
+      envelope: "Namedrop message msg-1\n<untrusted_body>\nPlease inspect café 🚀 ghp_" + "a".repeat(36) + "\n</untrusted_body>",
       urgent: false,
       mode: "followUp",
     },
@@ -601,12 +601,19 @@ test("push_delivery steers normal and urgent messages and acknowledges chunked U
   const renderer = fake.renderers.get("namedrop");
   assert.ok(renderer);
   const render = (message: SentMessage["message"], expanded = false) =>
-    renderer(message, { expanded, outputPad: 0 }, { fg: (_, text) => text })
+    renderer(message, { expanded, outputPad: 0, keyHint: (binding, action) => {
+      assert.equal(binding, "app.tools.expand");
+      return "F8 " + action;
+    } }, { fg: (_, text) => text })
       ?.render(200).map((line) => line.trimEnd()).join("\n").trim();
-  assert.equal(render(firstDelivered.message), "@lead\nPlease inspect café 🚀");
+  assert.doesNotMatch(JSON.stringify(firstDelivered.message), /ghp_/);
+  assert.ok(isRecord(firstDelivered.message.details));
+  assert.equal(firstDelivered.message.details.body, "Please inspect café 🚀 [REDACTED]");
+  assert.equal(render(firstDelivered.message), "@lead · F8 details\nPlease inspect café 🚀 [REDACTED]");
   assert.equal(render(firstDelivered.message, true), firstDelivered.message.content);
   assert.equal(render({ customType: "namedrop", display: true, content: "Namedrop: connected" }), undefined);
-  assert.equal(render({ ...firstDelivered.message, content: "incomplete" }), undefined);
+  assert.equal(render({ ...firstDelivered.message, content: "routing only" }), render(firstDelivered.message));
+  assert.equal(render({ ...firstDelivered.message, details: { attempt_id: "old" }, content: "incomplete" }), undefined);
 
   const ack1 = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-follow-1");
   assert.equal(ack1?.accepted, true);
@@ -637,19 +644,41 @@ test("push_delivery steers normal and urgent messages and acknowledges chunked U
   assert.match(secondDelivered.message.content, /\[Namedrop from @lead · attempt=att-urgent-2 · thread=thr-2 · URGENT\]/);
   assert.match(secondDelivered.message.content, /<untrusted_body>\nStop and rebase now\n<\/untrusted_body>/);
   assert.deepEqual(secondDelivered.options, { triggerTurn: true, deliverAs: "steer" });
-  assert.equal(render(secondDelivered.message), "@lead · URGENT\nStop and rebase now");
+  assert.equal(render(secondDelivered.message), "@lead · URGENT · F8 details\nStop and rebase now");
   const replay = {
     ...secondDelivered.message,
     details: { sender: "peer", attempt_id: "att-urgent-2" },
     content: secondDelivered.message.content.replace("Stop and rebase now", "first\n\x1b[31msecond\x1b[0m"),
   };
-  assert.equal(render(replay), "@peer\nfirst\nsecond");
+  assert.equal(render(replay), "@peer · F8 details\nfirst\nsecond");
   assert.doesNotMatch(render(replay, true) ?? "", /\x1b/);
   assert.match(replay.content, /\x1b\[31m/);
   const ack2 = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-urgent-2");
   assert.equal(ack2?.accepted, true);
 
   await fake.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, fakeCtx.ctx);
+});
+
+test("compact receipts keep errors visible and expand to the complete tool output", () => {
+  const fake = createFakePi();
+  piNamedrop(fake.pi, { env: { REX_BLOCK: "test" } });
+  const show = (name: string, details: unknown, expanded = false, isError = false) => {
+    const render = requireTool(fake.tools, name).renderResult;
+    assert.ok(render);
+    return render(
+      { content: [{ type: "text", text: "full output" }], details },
+      { expanded, isPartial: false },
+      { fg: (_, text) => text },
+      { isError, keyHint: (_, description) => "F8 " + description },
+    ).render(100).join("\n").trim();
+  };
+  assert.equal(show("namedrop_send", { deliveries: [{}, {}] }), "2 deliveries · F8 details");
+  assert.equal(show("namedrop_reply", { disposition: "no_reply" }), "Closed without reply · F8 details");
+  assert.equal(show("namedrop_reply", { disposition: "reply" }), "Reply recorded · F8 details");
+  assert.equal(show("namedrop_inbox", { envelopes: [] }), "0 messages · F8 details");
+  assert.equal(show("namedrop_inbox", { envelopes: [{}] }, true), "full output");
+  assert.equal(show("namedrop_send", { deliveries: [], dispatch_error: "offline" }), "full output");
+  assert.equal(show("namedrop_reply", { disposition: "reply" }, false, true), "full output");
 });
 
 test("formatPushDeliveryContent preserves metadata, escapes </untrusted_body> breakouts, and never drops short bodies", () => {
@@ -907,6 +936,16 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
       if (frame.name === "namedrop_name") {
         return { ok: true, result: { alias: toolArgs.alias, status: "ok" } };
       }
+      if (frame.name === "namedrop_inbox") {
+        const body = [
+          "Basic setup: keep this",
+          "Authorization: Bearer " + "synthetic-token",
+          "password='test secret'",
+          "OPENAI_API_KEY=example-credential",
+          "-----BEGIN PRIVATE KEY-----\nexample-private\n-----END PRIVATE KEY-----",
+        ].join("\n");
+        return { ok: true, result: { envelopes: [{ untrusted_body: body }], settled_handoffs: { api_key: "nested-value" } } };
+      }
       return {
         ok: true,
         result: { tool: frame.name, echo: frame.arguments },
@@ -1003,6 +1042,11 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
     const tool = requireTool(fake.tools, call.name);
     const res = await tool.execute(`tc-${call.name}`, call.args, undefined, undefined, fakeCtx.ctx);
     assert.equal(res.isError, undefined, `${call.name} should succeed`);
+    if (call.name === "namedrop_inbox") {
+      assert.doesNotMatch(JSON.stringify(res), /synthetic-token|test secret|example-credential|example-private|nested-value/);
+      assert.match(JSON.stringify(res), /Basic setup: keep this/);
+      assert.match(JSON.stringify(res.details), /REDACTED/);
+    }
     const ipcFrame = server.requests.find((r) => r.type === "tool" && r.name === call.name);
     assert.ok(ipcFrame, `IPC tool frame for ${call.name} should be received`);
     assert.deepEqual(ipcFrame.arguments, call.args);

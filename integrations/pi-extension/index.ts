@@ -1,5 +1,4 @@
 import fsPromises from "node:fs/promises";
-import { stripVTControlCharacters } from "node:util";
 import { Text } from "@earendil-works/pi-tui";
 
 import type {
@@ -31,7 +30,7 @@ import {
   type NamedropIpcClientOptions,
   type PushDeliveryEvent,
 } from "./ipc-client.ts";
-import { formatToolResultText, registerNamedropTools } from "./tools.ts";
+import { formatToolResultText, registerNamedropTools, terminalText } from "./tools.ts";
 
 const STATUS_KEY = "namedrop";
 const CUSTOM_TYPE = "namedrop";
@@ -151,11 +150,6 @@ export function formatPushDeliveryContent(event: PushDeliveryEvent): string {
   return parts.join("\n\n");
 }
 
-// Pi Text interprets terminal escapes. Only the theme may supply them.
-function terminalText(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-}
-
 export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionOptions = {}): void {
   const env = options.env ?? process.env;
   // Exclude pi-rex-agents subagent children so spawning workers never mutates parent Namedrop roster.
@@ -163,18 +157,30 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     return;
   }
 
-  pi.registerMessageRenderer(CUSTOM_TYPE, ({ content, details }, { expanded, outputPad }, theme) => {
+  const displayCache = new WeakMap<object, { body: string; full?: string }>();
+  pi.registerMessageRenderer(CUSTOM_TYPE, (message, { expanded, outputPad, keyHint }, theme) => {
+    const { content, details } = message;
     // Slash commands share this type, but only deliveries carry attempt IDs.
     if (typeof content !== "string" || !isRecord(details) || typeof details.attempt_id !== "string") return;
-    const start = content.indexOf(BODY_OPEN);
-    if (start < 0 || !content.endsWith(BODY_CLOSE)) return;
-    if (expanded) return new Text(terminalText(content), outputPad, 0);
+    let display = displayCache.get(message);
+    if (!display) {
+      let body = typeof details.body === "string" ? details.body : "";
+      if (!body) {
+        // Old transcripts store only the wrapped message.
+        const start = content.indexOf(BODY_OPEN);
+        if (start < 0 || !content.endsWith(BODY_CLOSE)) return;
+        body = content.slice(start + BODY_OPEN.length, -BODY_CLOSE.length);
+      }
+      display = { body: terminalText(body) };
+      displayCache.set(message, display);
+    }
+    if (expanded) return new Text(display.full ??= terminalText(content), outputPad, 0);
 
     const sender = typeof details.sender === "string" ? terminalText(details.sender).replace(/\s+/g, " ").trim() : "";
     const label = theme.fg("accent", formatStatusBadge(sender, 0) ?? "Namedrop");
     const urgent = details.urgent === true ? theme.fg("warning", " · URGENT") : "";
-    const body = content.slice(start + BODY_OPEN.length, -BODY_CLOSE.length);
-    return new Text(`${label}${urgent}\n${terminalText(body)}`, outputPad, 0);
+    const hint = keyHint("app.tools.expand", "details");
+    return new Text(`${label}${urgent} · ${hint}\n${display.body}`, outputPad, 0);
   });
 
   let client: NamedropIpcClient | undefined;
@@ -253,6 +259,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
             message_id: event.message_id,
             thread_id: event.thread_id,
             sender: event.sender,
+            body: event.body,
             urgent: event.urgent,
           },
         },

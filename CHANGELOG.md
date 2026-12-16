@@ -6,7 +6,8 @@ Each release is a section here, newest first. The GitHub release for a version u
 
 - Active Pi and agy agents receive ready messages at the next model step, without waiting for the task to finish. Normal messages keep their normal priority.
 
-- Pi now shows the sender and message for incoming Namedrop deliveries. Urgent messages have an **URGENT** label. Press **Ctrl+O** (default) to show or hide the full delivery details.
+- Pi shows the sender, message, urgency, and configured shortcut for details (default: **Ctrl+O**). The shortcut also expands compact send, reply, and inbox results. Pi reuses cleaned text when it redraws a message.
+- The Pi extension masks common credentials in new deliveries and inbox reads. This does not change stored Namedrop messages or earlier transcripts.
 
 ## [1.14.0] - 2026-12-09
 
