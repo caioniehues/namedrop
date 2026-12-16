@@ -35,7 +35,11 @@ struct TestClient {
 
 impl TestClient {
     fn connect(state: &Path) -> Self {
-        let stream = UnixStream::connect(ipc_socket_path(state)).unwrap();
+        Self::connect_to(state, &test_endpoint().key)
+    }
+
+    fn connect_to(state: &Path, endpoint_key: &str) -> Self {
+        let stream = UnixStream::connect(ipc_socket_path(state, endpoint_key)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -248,8 +252,24 @@ impl ToolsFixture {
             .unwrap();
 
         let server = start_inner(&state, &endpoint, Some(mux), Some(home)).unwrap();
-        let pi = connect_hello(&state, &repo, "h-pi", "pi-sess-1", "pane-pi", space_id);
-        let peer = connect_hello(&state, &repo, "h-peer", "agy-sess-2", "pane-peer", space_id);
+        let pi = connect_hello(
+            &state,
+            endpoint_str,
+            &repo,
+            "h-pi",
+            "pi-sess-1",
+            "pane-pi",
+            space_id,
+        );
+        let peer = connect_hello(
+            &state,
+            endpoint_str,
+            &repo,
+            "h-peer",
+            "agy-sess-2",
+            "pane-peer",
+            space_id,
+        );
 
         Self {
             _root: root,
@@ -352,13 +372,14 @@ impl ToolsFixture {
 
 fn connect_hello(
     state: &Path,
+    endpoint_key: &str,
     repo: &Path,
     id: &str,
     session_id: &str,
     rex_block: &str,
     rex_session: &str,
 ) -> TestClient {
-    let mut client = TestClient::connect(state);
+    let mut client = TestClient::connect_to(state, endpoint_key);
     client.send_json(&json!({
         "id": id,
         "type": "hello",
@@ -426,7 +447,7 @@ fn call_tool(
 fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
     let state = TestState::new();
     let server = start(&state.0, &test_endpoint()).unwrap();
-    let socket = ipc_socket_path(&state.0);
+    let socket = ipc_socket_path(&state.0, &test_endpoint().key);
     let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
@@ -450,7 +471,7 @@ fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
     assert_eq!(reply["result"]["pending"], 0);
     assert!(reply["result"]["policy"].as_str().is_some());
 
-    let sessions = query_live_sessions(&state.0);
+    let sessions = query_live_sessions(&state.0, &test_endpoint().key);
     assert_eq!(
         sessions,
         vec![LiveSessionInfo {
@@ -468,10 +489,12 @@ fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
 
     drop(client);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !query_live_sessions(&state.0).is_empty() && Instant::now() < deadline {
+    while !query_live_sessions(&state.0, &test_endpoint().key).is_empty()
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(query_live_sessions(&state.0).is_empty());
+    assert!(query_live_sessions(&state.0, &test_endpoint().key).is_empty());
 
     drop(server);
     assert!(!socket.exists());
@@ -502,7 +525,7 @@ fn state_update_updates_hub_metadata() {
     assert_eq!(reply["id"], "u1");
     assert_eq!(reply["ok"], true);
 
-    let sessions = query_live_sessions(&state.0);
+    let sessions = query_live_sessions(&state.0, &test_endpoint().key);
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].state, "working");
     assert_eq!(sessions[0].model.as_deref(), Some("claude-opus-4"));
@@ -529,7 +552,8 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
     ] {
         let state_dir = state.0.clone();
         let req = sample_delivery("block:pi-3", "sess-3", attempt_id, urgent);
-        let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
+        let dispatcher =
+            thread::spawn(move || try_dispatch_to_pi(&state_dir, &test_endpoint().key, &req));
 
         let push = pi.recv_json();
         assert_eq!(push["event"], "push_delivery");
@@ -558,7 +582,8 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
     // A rejection means pi never took the message, so it can be retried.
     let state_dir = state.0.clone();
     let req = sample_delivery("block:pi-3", "sess-3", "attempt-reject", false);
-    let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
+    let dispatcher =
+        thread::spawn(move || try_dispatch_to_pi(&state_dir, &test_endpoint().key, &req));
     let push = pi.recv_json();
     assert_eq!(push["attempt_id"], "attempt-reject");
     pi.send_json(&json!({
@@ -593,7 +618,8 @@ fn a_push_without_an_ack_is_ambiguous_and_never_retried() {
 
     let state_dir = state.0.clone();
     let req = sample_delivery("block:pi-slow", "sess-slow", "attempt-slow", false);
-    let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
+    let dispatcher =
+        thread::spawn(move || try_dispatch_to_pi(&state_dir, &test_endpoint().key, &req));
     assert_eq!(pi.recv_json()["attempt_id"], "attempt-slow");
     assert_eq!(
         dispatcher.join().unwrap(),
@@ -605,8 +631,11 @@ fn a_push_without_an_ack_is_ambiguous_and_never_retried() {
 fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none() {
     let state = TestState::new();
     let req = sample_delivery("block:missing", "sess-missing", "attempt-none", false);
-    assert_eq!(try_dispatch_to_pi(&state.0, &req), PiDispatch::NotConnected);
-    assert!(query_live_sessions(&state.0).is_empty());
+    assert_eq!(
+        try_dispatch_to_pi(&state.0, &test_endpoint().key, &req),
+        PiDispatch::NotConnected
+    );
+    assert!(query_live_sessions(&state.0, &test_endpoint().key).is_empty());
 
     let _server = start(&state.0, &test_endpoint()).unwrap();
     let mut client = TestClient::connect(&state.0);
@@ -630,7 +659,10 @@ fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none
     assert_eq!(reply["result"]["delivered"], false);
     assert_eq!(reply["result"]["reason"], "not_connected");
 
-    assert_eq!(try_dispatch_to_pi(&state.0, &req), PiDispatch::NotConnected);
+    assert_eq!(
+        try_dispatch_to_pi(&state.0, &test_endpoint().key, &req),
+        PiDispatch::NotConnected
+    );
 }
 
 #[test]
@@ -1313,6 +1345,7 @@ fn prompt_intercept_distinguishes_known_miss_ambiguous_error_and_handled() {
     // 3. Operational/mux discovery failure (client points at a vanished space) -> outcome: "ambiguous".
     let mut broken = connect_hello(
         &fx.state,
+        fx.endpoint_str,
         &fx.repo,
         "h-broken",
         "pi-sess-broken",
@@ -1392,7 +1425,7 @@ fn disconnect_mid_request_cancels_pending_acks_without_timeout() {
     let disconnected_at = Instant::now();
     drop(fx.pi);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while query_live_sessions(&fx.state)
+    while query_live_sessions(&fx.state, fx.endpoint_str)
         .iter()
         .any(|session| session.pane_id == "pane-pi")
         && Instant::now() < deadline
@@ -1400,7 +1433,7 @@ fn disconnect_mid_request_cancels_pending_acks_without_timeout() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !query_live_sessions(&fx.state)
+        !query_live_sessions(&fx.state, fx.endpoint_str)
             .iter()
             .any(|session| session.pane_id == "pane-pi"),
         "disconnected pane-pi must be unregistered"
@@ -1626,4 +1659,31 @@ fn auto_settle_multi_delivery_does_not_short_circuit_on_unrelated_final_reply_cl
         fx.outstanding_attempts("addr-peer", "agy-sess-2")
             .is_empty()
     );
+}
+
+#[test]
+fn two_rex_servers_sharing_a_state_directory_keep_their_own_sockets() {
+    let state = TestState::new();
+    let first = test_endpoint();
+    let second = Endpoint::parse("rex:/tmp/namedrop-ipc-other-server.sock");
+    let _first_server = start(&state.0, &first).unwrap();
+    let _second_server = start(&state.0, &second).unwrap();
+    assert_ne!(
+        ipc_socket_path(&state.0, &first.key),
+        ipc_socket_path(&state.0, &second.key)
+    );
+
+    let mut pi = TestClient::connect_to(&state.0, &first.key);
+    pi.send_json(&json!({
+        "id": "h1",
+        "type": "hello",
+        "runtime": "pi",
+        "session_id": "sess-first",
+        "rex_block": "block:first",
+    }));
+    assert_eq!(pi.recv_json()["ok"], true);
+
+    // The second bridge did not take over the first one's pi sessions.
+    assert_eq!(query_live_sessions(&state.0, &first.key).len(), 1);
+    assert!(query_live_sessions(&state.0, &second.key).is_empty());
 }

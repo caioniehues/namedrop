@@ -55,4 +55,4 @@ For health checks, run `doctor` with the installed prefix above and no input; re
 - [`references/tools.md`](references/tools.md) — 8-tool schemas, return shapes, `pi`/`agy` differences, `/namedrop` (`/nd`) commands.
 - [`references/handoffs-and-context.md`](references/handoffs-and-context.md) — Tracked handoffs (`work_outcome`, `reconciled_assignments`, `handoff.adopt`), pinned git context & freshness, `@terminal` remote grants, `@group`, reminders.
 - [`references/envelopes-and-cli.md`](references/envelopes-and-cli.md) — Envelope fields, `pi` IPC vs `agy` hooks, bound CLI flags (`--plugin-state`, `--endpoint`, `--space`, `--pane`, `--input-json-file`), `@mention` vs `@file` picker.
-- [`references/troubleshooting.md`](references/troubleshooting.md) — `ND-*` codes, held deliveries, reply limits, `ipc.sock`/bridge/systemd, `agy` draft-hold, Rex Rune `Ctrl+Alt+N`.
+- [`references/troubleshooting.md`](references/troubleshooting.md) — `ND-*` codes, held deliveries, reply limits, `ipc-<endpoint>.sock`/bridge/systemd, `agy` draft-hold, Rex Rune `Ctrl+Alt+N`.

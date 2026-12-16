@@ -10,8 +10,8 @@ Technical reference for Namedrop (`v2.0.0-rex.1`) on [Rex](https://www.superlogi
 | **Pane** | A Rex block (`block:<uuid>`). Namedrop's output refers to it as a Rex pane or block |
 | **Layer** | A floating Rex layer opened via `session.new_layer` (used for Agent status, Namedrop Doctor, and fallback TUI screens) |
 | **Module** | `namedrop.lua`, the managed Lua module loaded from Rex's `init.lua` that defines Namedrop's key mode, native modals, and palette actions |
-| **Bridge** | `namedrop rex bridge`, one long-lived background process per Rex server. It consumes Rex's event stream, retires names of closed panes, drives mailbox dispatch, and hosts `<state>/ipc.sock` |
-| **IPC socket** | `<state>/ipc.sock` (Unix domain socket, mode `0600`), the NDJSON transport connecting live `pi` extensions to `namedrop rex bridge` |
+| **Bridge** | `namedrop rex bridge`, one long-lived background process per Rex server. It consumes Rex's event stream, retires names of closed panes, drives mailbox dispatch, and hosts `<state>/ipc-<endpoint>.sock` |
+| **IPC socket** | `<state>/ipc-<endpoint>.sock` (Unix domain socket, mode `0600`), the NDJSON transport connecting live `pi` extensions to `namedrop rex bridge` |
 | **MCP server** | `namedrop mcp`, the built-in zero-dependency JSON-RPC 2.0 stdio MCP server (`2024-11-05`) used by `agy` |
 
 ## Installer and CLI
@@ -115,7 +115,7 @@ Example:
 
 ## `pi` Extension IPC Protocol
 
-The native `pi` extension (`integrations/pi-extension/`) communicates with `namedrop rex bridge` over `<state>/ipc.sock` using line-delimited JSON (NDJSON, max 1 MiB per line):
+The native `pi` extension (`integrations/pi-extension/`) communicates with `namedrop rex bridge` over `<state>/ipc-<endpoint>.sock` using line-delimited JSON (NDJSON, max 1 MiB per line):
 
 ### Client → Bridge requests
 
@@ -199,7 +199,7 @@ Identical tool names across both `pi` (via IPC) and `agy` (via `namedrop mcp`):
 | Path | Purpose |
 | :--- | :--- |
 | `namedrop.sqlite3` | Durable SQLite database (schema 8, rollback journal): spaces, pane addresses, bindings, messages, deliveries, coordinations, context grants, reminders |
-| `ipc.sock` | Local Unix-socket NDJSON server (mode `0600`) hosted by `namedrop rex bridge` for `pi` |
+| `ipc-<endpoint>.sock` | Local Unix-socket NDJSON server (mode `0600`) hosted by `namedrop rex bridge` for `pi`, one per Rex server (`namedrop rex ipc-socket` prints it) |
 | `urgent/<session>.jsonl` | Per-session queue of mid-turn urgent interrupts drained by `agy`'s `PreInvocation` hook |
 | `roster-shown/` | Per-session, per-pane memory of the last roster shown so subsequent turns inject diffs only |
 | `rex-bridge/<sha256>.lock` | Per-endpoint singleton lock for `namedrop rex bridge` |

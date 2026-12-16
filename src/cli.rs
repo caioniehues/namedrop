@@ -299,6 +299,17 @@ impl Cli {
         )
     }
 
+    /// Return `true` when the subcommand is `namedrop rex ipc-socket`.
+    #[must_use]
+    pub fn is_rex_ipc_socket(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Rex {
+                command: RexCommand::IpcSocket
+            }
+        )
+    }
+
     /// Return `true` when the subcommand is `namedrop rex ensure` without `--from-server`.
     #[must_use]
     pub fn is_rex_ensure(&self) -> bool {
@@ -485,6 +496,8 @@ enum RexCommand {
     Bridge,
     /// Run a Namedrop palette action in this process.
     Action { name: String },
+    /// Print the path of the bridge socket `pi` uses for the current Rex server.
+    IpcSocket,
     /// Start the bridge for the current Rex server.
     Ensure {
         /// Require the parent process to be the Rex server itself (load-time start).
@@ -545,6 +558,9 @@ impl Command {
             Self::Rex {
                 command: RexCommand::Ensure { .. },
             } => "rex.ensure",
+            Self::Rex {
+                command: RexCommand::IpcSocket,
+            } => "rex.ipc-socket",
         }
     }
 }

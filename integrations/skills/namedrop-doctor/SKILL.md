@@ -21,13 +21,13 @@ Keep this step strictly read-only while gathering the full diagnostic picture.
 Verify the Rex host layer and bridge transport:
 
 - Run `rex config check` to confirm `init.lua` and `namedrop.lua` parse cleanly.
-- Resolve `<state>` (`$NAMEDROP_STATE_DIR`, `~/.config/namedrop/state-directory`, `$XDG_STATE_HOME/namedrop`, or `~/.local/state/namedrop`) and verify `<state>/ipc.sock` exists with mode `0600` (hosted by `namedrop rex bridge`).
+- Resolve `<state>` (`$NAMEDROP_STATE_DIR`, `~/.config/namedrop/state-directory`, `$XDG_STATE_HOME/namedrop`, or `~/.local/state/namedrop`) and verify `<state>/ipc-<endpoint>.sock` exists with mode `0600` (hosted by `namedrop rex bridge`).
 - On Linux, check that the running `namedrop rex bridge` is not executing a `(deleted)` binary (`readlink -f /proc/<pid>/exe`) and that `<state>/agent-status-reconciliation/*/` has no backlog of undrained `pending-*` markers.
 - When `ND-SESSION-002` appears for a running `pi` or `agy` pane, inspect `<state>/rex/sessions/` and `<state>/rex/refusals/` to verify whether the pane wrote a session binding or recorded a bind refusal.
 - Run read-only `namedrop rex sessions` to confirm live `pi` and `agy` panes report their runtime, session ID, and status.
 - On Linux, note that systemd socket-activated Rex servers (`SO_PEERCRED` peer `systemd`, direct parent of `rex server run`, same local UID) are supported by Namedrop's local-server proof; forwarded Unix sockets (SSH/`socat`) are rejected by design.
 
-**Done when:** `rex config check` status, `<state>/ipc.sock` existence/permissions (`0600`), bridge binary/queue health, session binding/refusal state, and live pane discovery from `namedrop rex sessions` are each verified and recorded.
+**Done when:** `rex config check` status, `<state>/ipc-<endpoint>.sock` existence/permissions (`0600`), bridge binary/queue health, session binding/refusal state, and live pane discovery from `namedrop rex sessions` are each verified and recorded.
 
 ## 3. Inspect inbox & held work
 

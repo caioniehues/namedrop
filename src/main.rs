@@ -162,21 +162,39 @@ fn main() -> ExitCode {
             namedrop::rex_bridge::ensure(&state, &endpoint).map(|_| serde_json::Value::Null)
         }));
     }
+    // The endpoint `rex ensure` starts a bridge for, proven to be a local server.
+    let local_rex_endpoint = || -> Result<namedrop::mux::Endpoint, String> {
+        let Home::Rex(place) = home::resolve(&cli.runtime.flags(), inherited)?;
+        let socket = place
+            .endpoint
+            .unix_socket()
+            .ok_or("Namedrop needs a Rex Unix socket")?;
+        namedrop::rex_ui::local_endpoint(socket)
+            .ok_or_else(|| format!("could not prove local Rex server at {}", socket.display()))
+    };
     if cli.is_rex_ensure() {
         let result = (|| -> Result<serde_json::Value, String> {
             let state = selected_state.ok_or_else(state_required)?;
-            let Home::Rex(place) = home::resolve(&cli.runtime.flags(), inherited)?;
-            let socket = place
-                .endpoint
-                .unix_socket()
-                .ok_or("Namedrop needs a Rex Unix socket")?;
-            let endpoint = namedrop::rex_ui::local_endpoint(socket).ok_or_else(|| {
-                format!("could not prove local Rex server at {}", socket.display())
-            })?;
-            namedrop::rex_bridge::ensure(&state, &endpoint)?;
+            namedrop::rex_bridge::ensure(&state, &local_rex_endpoint()?)?;
             Ok(serde_json::Value::Null)
         })();
         return rex_action_result(result);
+    }
+    if cli.is_rex_ipc_socket() {
+        let path = selected_state.ok_or_else(state_required).and_then(|state| {
+            let endpoint = local_rex_endpoint()?;
+            Ok(namedrop::settings::ipc_socket_path(&state, &endpoint.key))
+        });
+        return match path {
+            Ok(path) => {
+                println!("{}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(65)
+            }
+        };
     }
     if let Some(name) = cli.rex_action()
         && let Err(error) = namedrop::rex_ui::action(name)

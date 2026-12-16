@@ -859,7 +859,11 @@ where
                             envelope: payload.envelope,
                             urgent,
                         };
-                        match crate::ipc::try_dispatch_to_pi(runtime.state_directory, &req) {
+                        match crate::ipc::try_dispatch_to_pi(
+                            runtime.state_directory,
+                            runtime.session_socket_id,
+                            &req,
+                        ) {
                             crate::ipc::PiDispatch::NotConnected => None,
                             crate::ipc::PiDispatch::Delivered(_) => Some(InputOutcome::Delivered),
                             crate::ipc::PiDispatch::Declined(why) => {
@@ -1188,14 +1192,15 @@ where
         if pane.accepts_prompt() {
             return None;
         }
-        let connected = crate::ipc::query_live_sessions(runtime.state_directory)
-            .into_iter()
-            .any(|live| {
-                live.pane_id == pane.pane_id
-                    || pane
-                        .agent_session_id()
-                        .is_some_and(|session| live.session_id == session.as_str())
-            });
+        let connected =
+            crate::ipc::query_live_sessions(runtime.state_directory, runtime.session_socket_id)
+                .into_iter()
+                .any(|live| {
+                    live.pane_id == pane.pane_id
+                        || pane
+                            .agent_session_id()
+                            .is_some_and(|session| live.session_id == session.as_str())
+                });
         return if connected {
             None
         } else {

@@ -33,7 +33,7 @@ Open the Rex command palette (**`Ctrl+Shift+P`** → **`Namedrop`** category) or
 
 ## Unified 8-Tool Surface (`pi` & `agy`)
 
-Available identically in `pi` (over `<state>/ipc.sock`) and `agy` (over stdio `namedrop mcp`):
+Available identically in `pi` (over `<state>/ipc-<endpoint>.sock`) and `agy` (over stdio `namedrop mcp`):
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
@@ -56,7 +56,7 @@ Invoke with **`/namedrop`** or **`/nd`** (footer badge shows `@alias` or `@alias
 | `/namedrop roster` | Calls `namedrop_roster` for reachable peers |
 | `/namedrop name <alias> [persona]` | Names/renames current pane and updates footer badge |
 | `/namedrop inbox [--all \| --settled]` | Calls `namedrop_inbox` (add `--all` or `--settled` for settled history) |
-| `/namedrop doctor` | Checks `REX_BLOCK`, `<state>/ipc.sock`, IPC latency, and runs `namedrop doctor` |
+| `/namedrop doctor` | Checks `REX_BLOCK`, `<state>/ipc-<endpoint>.sock`, IPC latency, and runs `namedrop doctor` |
 
 ## Installed Skills & Docs Map
 

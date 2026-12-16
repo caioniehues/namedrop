@@ -285,9 +285,9 @@ fn read_bridge_pid(state: &Path, endpoint: &Endpoint) -> Option<libc::pid_t> {
     {
         return Some(pid);
     }
-    // Once older PID-less bridge binaries are no longer deployed, remove the
-    // `<state>/ipc.sock` fallback or scope `ipc.sock` per endpoint hash.
-    let ipc_path = crate::settings::ipc_socket_path(state);
+    // shortcut: bridges older than the PID lock file served `<state>/ipc.sock`;
+    // delete this fallback once no such bridge can still be running.
+    let ipc_path = state.join("ipc.sock");
     let stream = std::os::unix::net::UnixStream::connect(ipc_path).ok()?;
     let pid = libc::pid_t::try_from(crate::mux::rex::peer_pid(&stream).ok()?).ok()?;
     (pid > 1 && pid != self_pid).then_some(pid)

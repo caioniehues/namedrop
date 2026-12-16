@@ -47,7 +47,7 @@ Make sure `~/.local/bin` is on your `PATH`, then open new `pi` / `agy` sessions 
 ## Start `pi` and `agy` in Rex
 
 1. Start `pi` or `agy` inside a Rex pane (or use **`Ctrl+Alt+N a`** to spawn and name a pane in one step).
-   - **`pi`** loads `~/.pi/agent/extensions/namedrop/index.ts`, connects automatically to `<state>/ipc.sock` hosted by `namedrop rex bridge`, auto-activates the Rex session, and shows its alias badge in the footer once named.
+   - **`pi`** loads `~/.pi/agent/extensions/namedrop/index.ts`, connects automatically to `<state>/ipc-<endpoint>.sock` hosted by `namedrop rex bridge`, auto-activates the Rex session, and shows its alias badge in the footer once named.
    - **`agy`** loads `~/.gemini/config/plugins/namedrop/` (its `namedrop mcp` server, `hooks.json`, `rules/AGENTS.md`, and `skills/namedrop/SKILL.md`). Its `SessionStart` / `PreInvocation` hooks bind `conversationId` to `$REX_BLOCK` automatically.
 2. Name each pane with **`Ctrl+Alt+N i`**, from a shell with `namedrop name @alias`, from inside `pi` with `/namedrop name <alias> [persona]`, or by asking an agent to call `namedrop_name`.
 3. Send a test mention from one pane to another:

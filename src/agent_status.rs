@@ -144,7 +144,8 @@ where
     });
 
     let ordered = wait_first_order(&visible, origin, &waits);
-    let live_ipc = crate::ipc::query_live_sessions(runtime.state_directory);
+    let live_ipc =
+        crate::ipc::query_live_sessions(runtime.state_directory, runtime.session_socket_id);
     let row_context = PaneRowContext {
         addresses: &addresses,
         live_ipc: &live_ipc,

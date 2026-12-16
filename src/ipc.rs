@@ -1,6 +1,6 @@
 //! Local Unix-socket NDJSON IPC server hosted by `namedrop rex bridge`.
 //!
-//! Live `pi` extensions connect to `<state>/ipc.sock` so the bridge can track
+//! Live `pi` extensions connect to `<state>/ipc-<endpoint>.sock` so the bridge can track
 //! active sessions, push deliveries directly without terminal keystroke
 //! emulation, intercept leading `@mentions`, inject once-per-session policy and
 //! unseen roster deltas, auto-settle final replies, and dispatch the 8 unified
@@ -302,7 +302,7 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Starts the Unix-socket NDJSON IPC server at `<state>/ipc.sock` with mode `0o600`.
+/// Starts the Unix-socket NDJSON IPC server at `<state>/ipc-<endpoint>.sock` with mode `0o600`.
 pub fn start(state: &Path, endpoint: &Endpoint) -> io::Result<ServerHandle> {
     start_inner(state, endpoint, None, None)
 }
@@ -313,7 +313,7 @@ fn start_inner(
     mux: Option<Arc<dyn Mux>>,
     home_directory: Option<PathBuf>,
 ) -> io::Result<ServerHandle> {
-    let socket_path = ipc_socket_path(state);
+    let socket_path = ipc_socket_path(state, &endpoint.key);
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -368,7 +368,7 @@ pub enum PiDispatch {
 }
 
 /// Pushes a delivery directly to a live `pi` session via the bridge IPC socket.
-pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> PiDispatch {
+pub fn try_dispatch_to_pi(state: &Path, endpoint_key: &str, req: &PiDeliveryRequest) -> PiDispatch {
     let payload = json!({
         "id": "dispatch-to-pi",
         "type": "dispatch_to_pi",
@@ -383,7 +383,7 @@ pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> PiDispatch {
         "envelope": req.envelope,
         "urgent": req.urgent,
     });
-    let Ok(stream) = client_connect(state) else {
+    let Ok(stream) = client_connect(state, endpoint_key) else {
         return PiDispatch::NotConnected;
     };
     // Once the request is written, the bridge may have pushed it to `pi`.
@@ -412,12 +412,12 @@ pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> PiDispatch {
 
 /// Queries live sessions currently connected to the bridge IPC socket.
 /// Returns an empty list if the bridge is not running or unreachable.
-pub fn query_live_sessions(state: &Path) -> Vec<LiveSessionInfo> {
+pub fn query_live_sessions(state: &Path, endpoint_key: &str) -> Vec<LiveSessionInfo> {
     let payload = json!({
         "id": "live-sessions",
         "type": "live_sessions",
     });
-    let Ok(response) = client_rpc(state, &payload, CLIENT_QUERY_TIMEOUT) else {
+    let Ok(response) = client_rpc(state, endpoint_key, &payload, CLIENT_QUERY_TIMEOUT) else {
         return Vec::new();
     };
     if response["ok"] != true {
@@ -426,12 +426,17 @@ pub fn query_live_sessions(state: &Path) -> Vec<LiveSessionInfo> {
     serde_json::from_value(response["result"]["sessions"].clone()).unwrap_or_default()
 }
 
-fn client_rpc(state: &Path, request: &Value, read_timeout: Duration) -> io::Result<Value> {
-    client_exchange(client_connect(state)?, request, read_timeout)
+fn client_rpc(
+    state: &Path,
+    endpoint_key: &str,
+    request: &Value,
+    read_timeout: Duration,
+) -> io::Result<Value> {
+    client_exchange(client_connect(state, endpoint_key)?, request, read_timeout)
 }
 
-fn client_connect(state: &Path) -> io::Result<UnixStream> {
-    UnixStream::connect(ipc_socket_path(state))
+fn client_connect(state: &Path, endpoint_key: &str) -> io::Result<UnixStream> {
+    UnixStream::connect(ipc_socket_path(state, endpoint_key))
 }
 
 fn client_exchange(

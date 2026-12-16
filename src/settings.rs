@@ -49,8 +49,13 @@ pub fn settings_path(home: &Path) -> PathBuf {
     config_dir(home).join("settings.json")
 }
 
-pub fn ipc_socket_path(state: &Path) -> PathBuf {
-    state.join("ipc.sock")
+/// The bridge socket `pi` uses for the Rex server `endpoint_key`. Each server
+/// gets its own, so two servers sharing a state directory never take over each
+/// other's socket. 16 hex digits keep the path under the 108-byte Unix limit.
+pub fn ipc_socket_path(state: &Path, endpoint_key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = crate::lower_hex(&Sha256::digest(endpoint_key.as_bytes()));
+    state.join(format!("ipc-{}.sock", &hash[..16]))
 }
 
 pub fn load_settings(home: &Path) -> Result<Settings, String> {

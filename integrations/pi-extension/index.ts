@@ -623,8 +623,15 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     const trimmed = args.trim();
     const parts = trimmed.length > 0 ? trimmed.split(/\s+/) : [];
     const subcommand = (parts[0] ?? "status").toLowerCase();
-    const socketPath = options.socketPath ?? resolveNamedropSocketPath(env);
     const namedropBin = options.namedropBin ?? resolveNamedropBin(env);
+    // Only status and doctor show the socket, so other commands never run the binary for it.
+    const describeSocketPath = (): string => {
+      try {
+        return options.socketPath ?? resolveNamedropSocketPath(env, namedropBin);
+      } catch (err) {
+        return `unresolved (${err instanceof Error ? err.message : String(err)})`;
+      }
+    };
 
     if (subcommand === "status") {
       const rexBlock = getRexBlock();
@@ -633,7 +640,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
         say(
           [
             "Namedrop: inactive (not running inside a Rex pane; REX_BLOCK is unset).",
-            `Socket: ${socketPath}`,
+            `Socket: ${describeSocketPath()}`,
           ].join("\n"),
         );
         return;
@@ -656,7 +663,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
         `Alias: ${aliasDisplay} · Pending: ${pendingCount}`,
         `Rex block: ${rexBlock}${rexSession ? ` · Session: ${rexSession}` : ""}`,
         ...(spaceId ? [`Space: ${spaceId}`] : []),
-        `Socket: ${socketPath}`,
+        `Socket: ${describeSocketPath()}`,
         ...(connectError ? [`Error: ${connectError}`] : []),
         ...(lastBridgeError && !connectError ? [`Last bridge error: ${lastBridgeError}`] : []),
       ];
@@ -667,6 +674,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     if (subcommand === "doctor") {
       const rexBlock = getRexBlock();
       const rexSession = getRexSession();
+      const socketPath = describeSocketPath();
       const socketExists = await fsPromises
         .access(socketPath)
         .then(() => true)
