@@ -115,6 +115,10 @@ Example:
 
 ## `pi` Extension IPC Protocol
 
+Run `namedrop rex ipc-socket` to find the socket for this Rex server.
+If the state path exceeds the Unix socket limit, Namedrop uses a private directory under `/tmp`.
+The fallback name includes hashes of both the state path and the Rex endpoint.
+
 The native `pi` extension (`integrations/pi-extension/`) communicates with `namedrop rex bridge` over `<state>/ipc-<endpoint>.sock` using line-delimited JSON (NDJSON, max 1 MiB per line):
 
 ### Client → Bridge requests

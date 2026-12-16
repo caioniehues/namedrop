@@ -313,7 +313,7 @@ fn start_inner(
     mux: Option<Arc<dyn Mux>>,
     home_directory: Option<PathBuf>,
 ) -> io::Result<ServerHandle> {
-    let socket_path = ipc_socket_path(state, &endpoint.key);
+    let socket_path = ipc_socket_path(state, &endpoint.key)?;
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -438,7 +438,7 @@ fn client_rpc(
 }
 
 fn client_connect(state: &Path, endpoint_key: &str) -> io::Result<UnixStream> {
-    UnixStream::connect(ipc_socket_path(state, endpoint_key))
+    UnixStream::connect(ipc_socket_path(state, endpoint_key)?)
 }
 
 fn client_exchange(

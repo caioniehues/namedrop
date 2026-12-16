@@ -39,7 +39,7 @@ impl TestClient {
     }
 
     fn connect_to(state: &Path, endpoint_key: &str) -> Self {
-        let stream = UnixStream::connect(ipc_socket_path(state, endpoint_key)).unwrap();
+        let stream = UnixStream::connect(ipc_socket_path(state, endpoint_key).unwrap()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -104,6 +104,7 @@ struct ToolsFixture {
     space_id: &'static str,
     ns: StateNamespace,
     store: StateStore,
+    mux: FakeMux,
     _server: ServerHandle,
     pi: TestClient,
     peer: TestClient,
@@ -173,7 +174,7 @@ impl ToolsFixture {
             .session("pi-sess-3")
             .idle()
             .build();
-        let mux: Arc<dyn Mux> = Arc::new(fake);
+        let mux: Arc<dyn Mux> = Arc::new(fake.clone());
 
         let ns = StateNamespace::for_space(endpoint_str, space_id);
         let attr = MutationAttribution::new(ActorKind::Human, "test", 1_000);
@@ -279,6 +280,7 @@ impl ToolsFixture {
             space_id,
             ns,
             store,
+            mux: fake,
             _server: server,
             pi,
             peer,
@@ -447,7 +449,7 @@ fn call_tool(
 fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
     let state = TestState::new();
     let server = start(&state.0, &test_endpoint()).unwrap();
-    let socket = ipc_socket_path(&state.0, &test_endpoint().key);
+    let socket = ipc_socket_path(&state.0, &test_endpoint().key).unwrap();
     let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
@@ -598,6 +600,95 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
         dispatcher.join().unwrap(),
         PiDispatch::Declined("session closing".to_owned())
     );
+}
+
+#[test]
+fn long_state_paths_still_reach_their_own_bridge() {
+    let root = TestState::new();
+    let endpoint = test_endpoint();
+    let mut paths = std::collections::HashSet::new();
+    for len in [77_usize, 78, 81, 82, 98, 99, 150] {
+        let width = len.saturating_sub(root.0.as_os_str().len() + 1);
+        let state = root.0.join(format!("{len:0width$}"));
+        fs::create_dir_all(&state).unwrap();
+        let _server = start(&state, &endpoint).unwrap();
+        let path = ipc_socket_path(&state, &endpoint.key).unwrap();
+        assert!(paths.insert(path));
+        let mut client = TestClient::connect(&state);
+        client.send_json(&json!({"id":"list", "type":"live_sessions"}));
+        assert_eq!(client.recv_json()["ok"], true);
+    }
+}
+
+#[test]
+fn lost_bridge_reply_after_dispatch_is_ambiguous() {
+    let state = TestState::new();
+    let endpoint = test_endpoint();
+    let socket = UnixListener::bind(ipc_socket_path(&state.0, &endpoint.key).unwrap()).unwrap();
+    let bridge = thread::spawn(move || {
+        let (stream, _) = socket.accept().unwrap();
+        let line = read_bounded_line(&mut BufReader::new(stream), MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("dispatch_to_pi"));
+    });
+    let req = sample_delivery("pane", "session", "attempt", false);
+    assert!(matches!(
+        try_dispatch_to_pi(&state.0, &endpoint.key, &req),
+        PiDispatch::Ambiguous(_)
+    ));
+    bridge.join().unwrap();
+}
+
+#[test]
+fn unacknowledged_push_stays_held_across_drains_without_pasting() {
+    let mut fx = ToolsFixture::new();
+    let sent = call_tool(
+        &mut fx.peer,
+        &mut fx.pushed_attempts,
+        "s1",
+        "namedrop_send",
+        json!({"recipients":["@lead"], "body":"only once"}),
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    let runtime = LifecycleRuntime {
+        state_directory: &fx.state,
+        home_directory: None,
+        agent_config: AgentConfigDirectories::default(),
+        cwd: &fx.repo,
+        workspace_id: Some(fx.space_id),
+        current_pane_id: None,
+        session_socket_id: fx.endpoint_str,
+        mux: &fx.mux,
+        clock: &SystemClock,
+        ids: &ProcessIds::default(),
+    };
+    let report = crate::drain_mailboxes(&runtime).unwrap();
+    assert_eq!(report.held.len(), 1, "{report:?}");
+    let attempt = &report.held[0];
+    let push = fx.pi.recv_json();
+    assert_eq!(push["attempt_id"], attempt.as_str(), "{push}");
+    let again = crate::drain_mailboxes(&runtime).unwrap();
+    assert!(again.held.is_empty() && again.submitted.is_empty() && again.requeued.is_empty());
+    assert_eq!(
+        fx.store
+            .transaction(|tx| tx.delivery_attempt_state(&fx.ns, attempt))
+            .unwrap(),
+        DeliveryState::Held
+    );
+    assert!(fx.mux.attempts().is_empty());
+    let items = fx
+        .store
+        .transaction(|tx| tx.unresolved_attention_items(&fx.ns))
+        .unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item.summary.contains("ack_timeout"))
+    );
+    fx.pi
+        .send_json(&json!({"id":"barrier", "type":"live_sessions"}));
+    assert_eq!(fx.pi.recv_json()["id"], "barrier");
 }
 
 #[test]
@@ -1669,8 +1760,8 @@ fn two_rex_servers_sharing_a_state_directory_keep_their_own_sockets() {
     let _first_server = start(&state.0, &first).unwrap();
     let _second_server = start(&state.0, &second).unwrap();
     assert_ne!(
-        ipc_socket_path(&state.0, &first.key),
-        ipc_socket_path(&state.0, &second.key)
+        ipc_socket_path(&state.0, &first.key).unwrap(),
+        ipc_socket_path(&state.0, &second.key).unwrap()
     );
 
     let mut pi = TestClient::connect_to(&state.0, &first.key);

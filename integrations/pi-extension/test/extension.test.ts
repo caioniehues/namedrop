@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net, { type Server, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import type {
   AgentBeforeSettleEvent,
@@ -2159,21 +2159,22 @@ test("C2: ambiguous or malformed post-submission prompt_intercept fails closed w
 });
 
 /** A stand-in `namedrop` binary that runs `body` as a shell script. */
-function fakeNamedropBin(body: string): string {
+function fakeNamedropBin(t: TestContext, body: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "namedrop-pi-bin-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, "namedrop");
   fs.writeFileSync(bin, `#!/bin/sh\n${body}\n`);
   fs.chmodSync(bin, 0o755);
   return bin;
 }
 
-test("the socket path comes from `namedrop rex ipc-socket`, which picks it per Rex server", () => {
-  const bin = fakeNamedropBin('[ "$1 $2" = "rex ipc-socket" ] && echo /state/ipc-0123456789abcdef.sock');
+test("the socket path comes from `namedrop rex ipc-socket`, which picks it per Rex server", (t) => {
+  const bin = fakeNamedropBin(t, '[ "$1 $2" = "rex ipc-socket" ] && echo /state/ipc-0123456789abcdef.sock');
   assert.equal(resolveNamedropSocketPath({}, bin), "/state/ipc-0123456789abcdef.sock");
 });
 
-test("a socket path the binary cannot name fails without a send, carrying its reason", () => {
-  const failing = fakeNamedropBin("echo 'could not locate a Rex server' >&2; exit 65");
+test("a socket path the binary cannot name fails without a send, carrying its reason", (t) => {
+  const failing = fakeNamedropBin(t, "echo 'could not locate a Rex server' >&2; exit 65");
   assert.throws(
     () => resolveNamedropSocketPath({}, failing),
     (err: unknown) =>
@@ -2182,7 +2183,7 @@ test("a socket path the binary cannot name fails without a send, carrying its re
       !err.transmitted &&
       err.message.includes("could not locate a Rex server"),
   );
-  const relative = fakeNamedropBin("echo ipc.sock");
+  const relative = fakeNamedropBin(t, "echo ipc.sock");
   assert.throws(() => resolveNamedropSocketPath({}, relative), /no absolute path/);
 });
 

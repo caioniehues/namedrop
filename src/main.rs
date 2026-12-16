@@ -182,7 +182,7 @@ fn main() -> ExitCode {
     if cli.is_rex_ipc_socket() {
         let path = selected_state.ok_or_else(state_required).and_then(|state| {
             let endpoint = local_rex_endpoint()?;
-            Ok(namedrop::settings::ipc_socket_path(&state, &endpoint.key))
+            namedrop::settings::ipc_socket_path(&state, &endpoint.key).map_err(|e| e.to_string())
         });
         return match path {
             Ok(path) => {

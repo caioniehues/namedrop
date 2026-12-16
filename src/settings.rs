@@ -55,12 +55,34 @@ pub fn settings_path(home: &Path) -> PathBuf {
 
 /// The bridge socket `pi` uses for the Rex server `endpoint_key`. Each server
 /// gets its own, so two servers sharing a state directory never take over each
-/// other's socket. 16 hex digits keep the path under the 108-byte Unix limit.
-#[must_use]
-pub fn ipc_socket_path(state: &Path, endpoint_key: &str) -> PathBuf {
+/// other's socket. Long paths need a private directory outside the state tree.
+pub fn ipc_socket_path(state: &Path, endpoint_key: &str) -> std::io::Result<PathBuf> {
     use sha2::{Digest, Sha256};
+    use std::os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::SocketAddr,
+    };
+
     let hash = crate::lower_hex(&Sha256::digest(endpoint_key.as_bytes()));
-    state.join(format!("ipc-{}.sock", &hash[..16]))
+    let path = state.join(format!("ipc-{}.sock", &hash[..16]));
+    if SocketAddr::from_pathname(&path).is_ok() {
+        return Ok(path);
+    }
+
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/namedrop-ipc-{uid}"));
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&dir)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err);
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other("unsafe Namedrop IPC directory"));
+    }
+    let state_hash = crate::lower_hex(&Sha256::digest(state.as_os_str().as_encoded_bytes()));
+    Ok(dir.join(format!("{}-{}.sock", &state_hash[..16], &hash[..16])))
 }
 
 pub fn load_settings(home: &Path) -> Result<Settings, String> {

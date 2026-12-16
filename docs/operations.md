@@ -189,7 +189,7 @@ To prevent runaway agent-to-agent loops, Namedrop pauses a thread after **10 con
 
 | Symptom | Check and Remedy |
 | :--- | :--- |
-| `pi` pane shows `disconnected` in `/namedrop status` | Check `<state>/ipc-<endpoint>.sock` with `/namedrop doctor`; ensure Rex loaded `namedrop.lua` (`rex config reload`) so `namedrop rex bridge` is running |
+| `pi` pane shows `disconnected` in `/namedrop status` | Check the socket from `namedrop rex ipc-socket` with `/namedrop doctor`; ensure Rex loaded `namedrop.lua` (`rex config reload`) so `namedrop rex bridge` is running |
 | `agy` tools missing or hooks not firing | Verify `~/.gemini/config/plugins/namedrop/` exists (`namedrop doctor`), rerun `sh scripts/install.sh`, and start a fresh `agy` session |
 | `ND-SESSION-004` refuses to bind pane | Launch `pi` or `agy` directly as the Rex pane's foreground program (not inside a subshell tool or MCP server) and send one prompt |
 | Messages to `agy` stay queued (`ND-DELIVERY-005`) | Check `held_by`: wait while `working`, answer approvals if `blocked`, or clear/send an unsent draft in `agy`'s prompt box |
