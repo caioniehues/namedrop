@@ -38,7 +38,7 @@ fn refused_config_start_and_unknown_action_write_nothing_and_call_no_host() {
         assert!(out.stdout.is_empty(), "{out:?}");
         if args[1] == "ensure" {
             assert!(out.status.success());
-            assert!(out.stderr.is_empty());
+            assert_eq!(out.stderr, [] as [u8; 0]);
         } else if args[2] != "name" {
             // The palette shows one plain line, whatever the error holds.
             assert_eq!(out.status.code(), Some(1));

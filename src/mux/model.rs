@@ -34,6 +34,7 @@ impl MuxKind {
     }
 
     /// Translate legacy space wording to Rex session wording.
+    #[must_use]
     pub fn authored_error(self, error: String) -> String {
         match error.as_str() {
             "Namedrop is not activated for this space" => {
@@ -60,16 +61,19 @@ impl MuxKind {
         }
     }
 
+    #[must_use]
     pub fn title(self) -> &'static str {
         "Rex"
     }
 
+    #[must_use]
     pub fn word(self) -> &'static str {
         "rex"
     }
 }
 
 impl Endpoint {
+    #[must_use]
     pub fn parse(value: &str) -> Self {
         Self {
             kind: MuxKind::Rex,
@@ -77,6 +81,7 @@ impl Endpoint {
         }
     }
 
+    #[must_use]
     pub fn unix_socket(&self) -> Option<&Path> {
         if let Some(path) = self.key.strip_prefix(REX_SCHEME) {
             let path = Path::new(path);
@@ -102,6 +107,7 @@ impl Budget {
         max_output_bytes: usize::MAX,
     };
 
+    #[must_use]
     pub fn tighter(self, other: Self) -> Self {
         Self {
             timeout: self.timeout.min(other.timeout),
@@ -137,6 +143,7 @@ pub struct Allowance<'a> {
 impl<'a> Allowance<'a> {
     /// Every command held to `budget`. The connection's own flag still
     /// cancels it.
+    #[must_use]
     pub fn fixed(budget: Budget) -> Self {
         Self {
             budget: Box::new(move || Ok(budget)),
@@ -166,6 +173,7 @@ impl<'a> Allowance<'a> {
 
     /// The flag that cancels this connection's commands, or `None` for the
     /// connection's own.
+    #[must_use]
     pub fn cancelled(&self) -> Option<&'a AtomicBool> {
         self.cancelled
     }
@@ -182,6 +190,7 @@ pub enum AgentState {
 }
 
 impl AgentState {
+    #[must_use]
     pub fn parse(status: &str) -> Self {
         match status {
             "idle" => Self::Idle,
@@ -192,6 +201,7 @@ impl AgentState {
         }
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
             Self::Idle => "idle",
@@ -202,6 +212,7 @@ impl AgentState {
         }
     }
 
+    #[must_use]
     pub fn accepts_prompt(&self) -> bool {
         matches!(self, Self::Idle | Self::Done)
     }
@@ -242,6 +253,7 @@ pub enum SessionClaim {
 
 /// The session a claim binds to. Only a reported session resolves until a
 /// multiplexer that reports none records its own binding.
+#[must_use]
 pub fn resolve_session(claim: &SessionClaim) -> Option<&AgentSessionId> {
     match claim {
         SessionClaim::Reported(session) => Some(session),

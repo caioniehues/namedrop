@@ -72,7 +72,7 @@ const RECONCILIATION_INDEX_REPAIRS: &[SchemaGap] = &[
 /// rather than on the role record the native naming path overwrites. Upgrading
 /// keeps a meaningful description a human wrote; an auto-registered native name
 /// has no description of its own, so it starts Generic.
-const PERSONA_SCHEMA: &str = r#"
+const PERSONA_SCHEMA: &str = r"
 ALTER TABLE pane_addresses ADD COLUMN persona TEXT;
 UPDATE pane_addresses SET persona = (
     SELECT r.description FROM pane_roles r
@@ -82,7 +82,7 @@ UPDATE pane_addresses SET persona = (
       AND r.description NOT LIKE 'Native collaborator addressed as @%'
       AND trim(r.description) <> ''
 );
-"#;
+";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum MessageAppendMode {
@@ -2705,14 +2705,13 @@ impl StateTransaction<'_> {
                 false,
             )?;
             let (channel_thread, direct_message) =
-                match thread_modes.get(&message.thread_id).copied() {
-                    Some(modes) => modes,
-                    None => {
-                        let channel = self.channel_thread(namespace, &message.thread_id)?;
-                        let private = false;
-                        thread_modes.insert(message.thread_id.clone(), (channel, private));
-                        (channel, private)
-                    }
+                if let Some(modes) = thread_modes.get(&message.thread_id).copied() {
+                    modes
+                } else {
+                    let channel = self.channel_thread(namespace, &message.thread_id)?;
+                    let private = false;
+                    thread_modes.insert(message.thread_id.clone(), (channel, private));
+                    (channel, private)
                 };
             let parent_id = message.in_reply_to.clone().filter(|_| {
                 channel_thread && message.author_kind == ActorKind::AgentSession.as_str()
@@ -4311,7 +4310,7 @@ impl StateTransaction<'_> {
 
     /// The exact pending grant a message asked one recipient to fulfill. This
     /// is also the authorization seam for the otherwise terminal
-    /// report_to_human leg of a one-shot human relay.
+    /// `report_to_human` leg of a one-shot human relay.
     pub(crate) fn answers_report_to_human_context_request(
         &self,
         namespace: &StateNamespace,
@@ -5337,10 +5336,10 @@ impl StateTransaction<'_> {
         } else {
             None
         };
-        let coordination_message = result_set
-            .as_ref()
-            .map(|set| set.source_message_id.clone())
-            .unwrap_or_else(|| MessageId::new(message_id.clone()));
+        let coordination_message = result_set.as_ref().map_or_else(
+            || MessageId::new(message_id.clone()),
+            |set| set.source_message_id.clone(),
+        );
         let tracked = self.tracked_message(namespace, &coordination_message)?;
         let assignments = tracked
             .as_ref()
@@ -5531,7 +5530,7 @@ impl StateTransaction<'_> {
                     let (ns, address) = (&principal.ns, &principal.address_id);
                     let disabled: bool = self.transaction.query_row("SELECT collaboration_disabled FROM pane_addresses WHERE session_socket_id=?1 AND worktree_id=?2 AND address_id=?3",params![ns.session_socket_id,ns.space_id.as_str(),address.as_str()],|r|r.get(0))?;
                     let mention = self.optional_routing_address_by_id(ns, address)?
-                        .filter(|snapshot| !disabled && snapshot.agent_session_id.as_ref().map(|s| s.as_str()) == Some(session.as_str()))
+                        .filter(|snapshot| !disabled && snapshot.agent_session_id.as_ref().map(super::domain::AgentSessionId::as_str) == Some(session.as_str()))
                         .map(|snapshot| if ns == namespace {
                             format!("@{}", snapshot.alias)
                         } else {
@@ -7337,10 +7336,12 @@ impl StoreError {
         Self::invalid_input(REPLY_LIMIT)
     }
 
+    #[must_use]
     pub fn kind(&self) -> StoreErrorKind {
         self.kind
     }
 
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -7482,8 +7483,8 @@ fn purge_summary(
          WHERE session_socket_id = ?1 AND worktree_id = ?2
            AND state NOT IN ('settled', 'failed', 'cancelled')",
         namespace_params(namespace),
-        |row| row.get::<_, i64>(0),
-    )? as u64;
+        |row| from_i64(row.get(0)?),
+    )?;
     Ok(WorktreePurgeSummary {
         space_id: namespace.space_id.as_str().to_owned(),
         deactivated,
@@ -7544,8 +7545,8 @@ fn affected_record_count_for_storage_key(
                     quoted_identifier(&table)
                 ),
                 params![session_socket_id, storage_key],
-                |row| row.get::<_, i64>(0),
-            )? as u64;
+                |row| from_i64(row.get(0)?),
+            )?;
             Ok(total + count)
         })
 }
@@ -7925,7 +7926,7 @@ fn schema_is_current(connection: &Connection) -> Result<bool, StoreError> {
         && reconciliation_index_gaps(connection)?.is_empty())
 }
 
-/// The public `experimental` branch wrote user_version 6 before 1.4.0 added
+/// The public `experimental` branch wrote `user_version` 6 before 1.4.0 added
 /// these two pieces to schema 6, so a database at version 6 may lack either.
 fn pre_release_schema_6_gaps(connection: &Connection) -> Result<Vec<SchemaGap>, rusqlite::Error> {
     let present = |query: &str| {
@@ -7987,7 +7988,7 @@ fn check_read_only_schema(connection: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-const SCHEMA: &str = r#"
+const SCHEMA: &str = r"
 CREATE TABLE agent_session_observations (
     session_socket_id TEXT NOT NULL,
     worktree_id TEXT NOT NULL,
@@ -8589,7 +8590,7 @@ CREATE UNIQUE INDEX one_active_binding_per_pane
 CREATE UNIQUE INDEX one_attention_item_per_unresolved_source
     ON attention_items (session_socket_id, worktree_id, source_kind, source_id)
     WHERE resolved_at_ms IS NULL;
-"#;
+";
 
 #[cfg(test)]
 mod tests {

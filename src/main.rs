@@ -128,12 +128,11 @@ fn main() -> ExitCode {
     }
     if let Some((event, explicit_state)) = cli.agy_hook() {
         let state = explicit_state.or(selected_state.as_deref());
-        return match state {
-            Some(state) => run_agy_hook(event, state, inherited),
-            None => {
-                println!("{{}}");
-                ExitCode::SUCCESS
-            }
+        return if let Some(state) = state {
+            run_agy_hook(event, state, inherited)
+        } else {
+            println!("{{}}");
+            ExitCode::SUCCESS
         };
     }
     if cli.is_rex_sessions() {
@@ -149,7 +148,7 @@ fn main() -> ExitCode {
         );
     }
     if cli.rex_ensure_from_server() {
-        let parent = unsafe { libc::getppid() } as u32;
+        let parent = unsafe { libc::getppid() }.cast_unsigned();
         let Some(endpoint) = namedrop::rex_ui::server_start_endpoint(
             inherited,
             parent,
@@ -218,12 +217,11 @@ fn main() -> ExitCode {
             .as_deref()
             .filter(|endpoint| endpoint.starts_with("rex:"))
             .map(namedrop::mux::Endpoint::parse);
-        return match (selected_state.as_deref(), endpoint) {
-            (Some(state), Some(endpoint)) => namedrop::rex_bridge::run(state, &endpoint),
-            _ => {
-                eprintln!("namedrop rex bridge needs a rex: --endpoint and a state directory");
-                ExitCode::from(64)
-            }
+        return if let (Some(state), Some(endpoint)) = (selected_state.as_deref(), endpoint) {
+            namedrop::rex_bridge::run(state, &endpoint)
+        } else {
+            eprintln!("namedrop rex bridge needs a rex: --endpoint and a state directory");
+            ExitCode::from(64)
         };
     }
     if cli.is_agent_status_worker_hook() {
@@ -324,7 +322,7 @@ fn main() -> ExitCode {
             eprintln!("Result saved; could not wake delivery: {error}");
         }
         return match result {
-            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(u8::MAX)),
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::from(65)
@@ -1314,16 +1312,15 @@ fn run_agent_status_worker(inherited: &dyn Inherited) -> ExitCode {
         Ok((state, socket, space)) => reconciliation_directory(&state, &socket, &space),
         Err(_) => return ExitCode::SUCCESS,
     };
-    let lock = match fs::OpenOptions::new()
+    let Ok(lock) = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
         .open(directory.join("worker.lock"))
-    {
-        Ok(lock) => lock,
-        Err(_) => return ExitCode::SUCCESS,
+    else {
+        return ExitCode::SUCCESS;
     };
     if lock.try_lock().is_err() {
         return ExitCode::SUCCESS;
@@ -1393,7 +1390,7 @@ impl DraftRecheck {
 /// rather than overflow the clock.
 fn instant_at_unix_ms(due_ms: u64) -> Instant {
     let wait = Duration::from_millis(due_ms.saturating_sub(SystemClock.now_unix_ms()));
-    Instant::now() + wait.min(Duration::from_secs(24 * 60 * 60))
+    Instant::now() + wait.min(Duration::from_hours(24))
 }
 
 fn permanently_unreadable_marker(error: &io::Error) -> bool {
@@ -1678,8 +1675,8 @@ fn serve_queue<E: UnitFailure>(
             namedrop::status_queue::clear_failure(directory, marker);
         }
         match outcome {
-            Ok(result) => match drain_report(&result) {
-                Ok(report) => {
+            Ok(result) => {
+                if let Ok(report) = drain_report(&result) {
                     if !report.awaits_retry()
                         || !report.submitted.is_empty()
                         || !report.settled.is_empty()
@@ -1707,12 +1704,11 @@ fn serve_queue<E: UnitFailure>(
                     if work.remove_marker().is_err() {
                         wait_for_reconciliation_retry(&mut failures, false);
                     }
-                }
-                Err(_) => {
+                } else {
                     let _ = work.remove_marker();
                     failures = 0;
                 }
-            },
+            }
             Err(error) if !error.retryable() => {
                 let _ = work.remove_marker();
                 failures = 0;
@@ -1991,7 +1987,7 @@ mod worker_shutdown_tests {
                                 due_at_ms: SystemClock.now_unix_ms() + 10,
                             }),
                             "check-in" => {
-                                report.check_in_due_ms = Some(SystemClock.now_unix_ms() + 10)
+                                report.check_in_due_ms = Some(SystemClock.now_unix_ms() + 10);
                             }
                             "error" => return Err("temporary storage failure".to_owned()),
                             _ => {}
@@ -2075,7 +2071,7 @@ mod worker_shutdown_tests {
             inputs[1].1,
             serde_json::json!({"operation":"draft-recheck","held":[draft_hold()]})
         );
-        let waited = inputs[1].0 - inputs[0].0;
+        let waited = inputs[1].0.checked_sub(inputs[0].0).unwrap();
         assert!(
             (Duration::from_millis(2_000)..Duration::from_millis(3_000)).contains(&waited),
             "{waited:?}"
@@ -2215,10 +2211,9 @@ mod worker_shutdown_tests {
         assert_eq!(reconciled, 2);
         assert_eq!(reads.len(), 2);
         assert!(reads.values().all(|count| *count == 4));
-        assert!(
-            pending_agent_status_reconciliations(&queue.0)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            pending_agent_status_reconciliations(&queue.0).unwrap(),
+            [] as [std::path::PathBuf; 0]
         );
         queue.lock();
     }

@@ -158,6 +158,7 @@ impl CommandResult {
         }
     }
 
+    #[must_use]
     pub fn success(operation: &'static str, data: serde_json::Value) -> Self {
         Self {
             protocol_version: INTEGRATION_PROTOCOL_VERSION,
@@ -169,6 +170,7 @@ impl CommandResult {
     }
 }
 
+#[must_use]
 pub fn is_lifecycle_operation(operation: &str) -> bool {
     matches!(
         operation,
@@ -191,10 +193,12 @@ pub fn is_lifecycle_operation(operation: &str) -> bool {
     )
 }
 
+#[must_use]
 pub fn is_message_operation(operation: &str) -> bool {
     matches!(operation, "send" | "reply")
 }
 
+#[must_use]
 pub fn is_integration_operation(operation: &str) -> bool {
     matches!(
         operation,
@@ -202,6 +206,7 @@ pub fn is_integration_operation(operation: &str) -> bool {
     )
 }
 
+#[must_use]
 pub fn is_context_operation(operation: &str) -> bool {
     matches!(
         operation,
@@ -213,6 +218,7 @@ pub fn is_context_operation(operation: &str) -> bool {
     )
 }
 
+#[must_use]
 pub fn is_control_operation(operation: &str) -> bool {
     matches!(
         operation,
@@ -238,6 +244,7 @@ pub(crate) fn input_schema_error(error: serde_json::Error) -> String {
 }
 
 #[doc(hidden)]
+#[must_use]
 pub fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -268,6 +275,7 @@ mod sync_cell;
 mod work_counters;
 
 #[cfg(feature = "test-support")]
+#[must_use]
 pub fn test_process_opens(pid: u32, path: &std::path::Path) -> bool {
     mux::processes::opens(pid, path)
 }
@@ -275,6 +283,7 @@ pub fn test_process_opens(pid: u32, path: &std::path::Path) -> bool {
 /// The `<pid>@<start>` incarnation that a Rex binding records for a live
 /// local process, as the survey reads it.
 #[cfg(feature = "test-support")]
+#[must_use]
 pub fn test_process_incarnation(pid: u32) -> Option<String> {
     use mux::processes::{LocalProcesses, LocalRead, ThisMachine};
     match ThisMachine.read(pid) {

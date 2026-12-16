@@ -22,7 +22,7 @@ pub fn sessions(
         state,
         &endpoint,
         Budget::ADAPTER_DEFAULT,
-        Default::default(),
+        std::sync::Arc::default(),
     )
     .map_err(|e| e.to_string())?;
     let survey = mux

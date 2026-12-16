@@ -24,6 +24,7 @@ pub struct Settings {
 }
 
 impl Settings {
+    #[must_use]
     pub fn pi_argv(&self) -> Vec<String> {
         self.pi_command
             .as_ref()
@@ -32,6 +33,7 @@ impl Settings {
             .unwrap_or_else(|| vec!["pi".to_owned()])
     }
 
+    #[must_use]
     pub fn agy_argv(&self) -> Vec<String> {
         self.agy_command
             .as_ref()
@@ -41,10 +43,12 @@ impl Settings {
     }
 }
 
+#[must_use]
 pub fn config_dir(home: &Path) -> PathBuf {
     home.join(".config/namedrop")
 }
 
+#[must_use]
 pub fn settings_path(home: &Path) -> PathBuf {
     config_dir(home).join("settings.json")
 }
@@ -52,6 +56,7 @@ pub fn settings_path(home: &Path) -> PathBuf {
 /// The bridge socket `pi` uses for the Rex server `endpoint_key`. Each server
 /// gets its own, so two servers sharing a state directory never take over each
 /// other's socket. 16 hex digits keep the path under the 108-byte Unix limit.
+#[must_use]
 pub fn ipc_socket_path(state: &Path, endpoint_key: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let hash = crate::lower_hex(&Sha256::digest(endpoint_key.as_bytes()));
@@ -69,6 +74,7 @@ pub fn load_settings(home: &Path) -> Result<Settings, String> {
 }
 
 /// Whether the process is running inside an agent session (`pi` or `agy`).
+#[must_use]
 pub fn runs_in_agent_session() -> bool {
     AGENT_SESSION_MARKERS
         .iter()

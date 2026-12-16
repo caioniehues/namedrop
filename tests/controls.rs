@@ -204,7 +204,7 @@ fn confirmed_cancel_held_is_exact_and_never_retries_or_stops_an_agent() {
         } else {
             assert!(result.is_err(), "{state:?} was cancellable");
         }
-        assert!(herdr.attempts().is_empty());
+        assert_eq!(herdr.attempts(), [] as [namedrop::mux::fake::Attempt; 0]);
     }
 }
 
@@ -399,7 +399,7 @@ fn a_human_can_acknowledge_a_missing_disposition_only_for_a_retired_recipient() 
         .unwrap();
     assert_eq!(acknowledgements, 1);
     assert_eq!(state_and_dispositions(), ("settled".to_owned(), 0));
-    assert!(herdr.attempts().is_empty());
+    assert_eq!(herdr.attempts(), [] as [namedrop::mux::fake::Attempt; 0]);
 }
 
 #[test]
@@ -537,7 +537,7 @@ fn expired_unsent_delivery_has_truthful_health_and_confirmed_exact_cancellation(
             .iter()
             .all(|issue| issue.repair.operation.as_deref() != Some("delivery.cancel-held"))
     );
-    assert!(herdr.attempts().is_empty());
+    assert_eq!(herdr.attempts(), [] as [namedrop::mux::fake::Attempt; 0]);
 }
 
 struct TestDirectory {
@@ -917,10 +917,9 @@ fn human_message_continues_a_limit_pause_and_releases_a_queued_agent_delivery() 
             assert_eq!(state.reply_allowance, 10);
             assert!(!state.paused);
             assert!(!state.reply_limit_paused);
-            assert!(
-                transaction
-                    .unresolved_attention_items(&namespace)?
-                    .is_empty()
+            assert_eq!(
+                transaction.unresolved_attention_items(&namespace)?,
+                [] as [namedrop::AttentionItemRecord; 0]
             );
             assert!(
                 transaction

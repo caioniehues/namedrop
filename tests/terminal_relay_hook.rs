@@ -204,8 +204,8 @@ fn both_installed_stop_hooks_return_before_the_worker_settles_a_claim() {
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(output.stderr, [] as [u8; 0]);
         assert!(!fixture.0.join("finished").exists(), "Stop waited for Rex");
         for _ in 0..200 {
             if fixture.0.join("ready").exists() {
@@ -275,7 +275,7 @@ fn both_installed_stop_hooks_return_before_the_worker_settles_a_claim() {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         assert!(
             !fixture.0.join("finished").exists(),
             "Agy Stop did not honor its 250ms timeout"
@@ -310,8 +310,8 @@ fn stop_command_is_silent_and_does_not_create_state_when_unavailable() {
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(output.stderr, [] as [u8; 0]);
         assert!(!state.exists());
     }
 }
@@ -484,15 +484,15 @@ impl Fixture {
             });
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_eq!(output.stderr, [] as [u8; 0]);
         let mut completion = libc::pollfd {
             fd: worker_done.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         assert_eq!(
-            unsafe { libc::poll(&mut completion, 1, 5000) },
+            unsafe { libc::poll(&raw mut completion, 1, 5000) },
             1,
             "Stop completion wait failed or timed out"
         );

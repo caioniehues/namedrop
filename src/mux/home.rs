@@ -43,6 +43,7 @@ pub enum BindRefused {
 }
 
 impl Home {
+    #[must_use]
     pub fn kind(&self) -> MuxKind {
         MuxKind::Rex
     }
@@ -241,7 +242,7 @@ fn percent_decoded(text: &str) -> String {
         };
         match (bytes[at], hex(1), hex(2)) {
             (b'%', Some(high), Some(low)) => {
-                decoded.push((high * 16 + low) as u8);
+                decoded.push(u8::try_from(high * 16 + low).expect("two hex digits fit a byte"));
                 at += 3;
             }
             (byte, _, _) => {

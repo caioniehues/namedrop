@@ -573,7 +573,7 @@ fn production_onboarding_automatically_registers_and_drains_queued_work() {
         .expect("pi auto-registers during address.create");
     assert_eq!(registration.runtime, AgentRuntime::Pi);
     assert_eq!(registration.capabilities, complete_capability_profile());
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 
     let author = LifecycleRuntime {
         current_pane_id: Some("pane-author"),
@@ -601,7 +601,7 @@ fn production_onboarding_automatically_registers_and_drains_queued_work() {
     assert_eq!(sent["deliveries"][0]["state"], "queued");
     let sent_drain = namedrop::drain_mailboxes(&author).unwrap();
     assert_eq!(sent_drain.submitted.len(), 1);
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 
     *herdr.session.lock().unwrap() = "session-2".to_owned();
     let unauthorized =
@@ -615,11 +615,11 @@ fn production_onboarding_automatically_registers_and_drains_queued_work() {
     let replacement = active_registration(&directory, &address_id, "session-2")
         .expect("replacement session auto-registers on status event");
     assert_eq!(replacement.runtime, AgentRuntime::Pi);
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 
     *herdr.session.lock().unwrap() = "session-1".to_owned();
     execute_lifecycle_operation("event.agent-status-changed", status_event("pi"), &base).unwrap();
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
     let inbox =
         execute_integration_operation("delivery.inbox", serde_json::json!({}), &base).unwrap();
     assert_eq!(inbox["envelopes"], serde_json::json!([]));
@@ -881,7 +881,7 @@ fn registered_working_recipient_drains_on_settle_without_explicit_reconciliation
     .unwrap();
     let sent_drain = namedrop::drain_mailboxes(&author).unwrap();
     assert_eq!(sent["deliveries"][0]["state"], "queued");
-    assert!(sent_drain.submitted.is_empty());
+    assert_eq!(sent_drain.submitted, [] as [namedrop::DeliveryAttemptId; 0]);
 
     *herdr.status.lock().unwrap() = "idle".to_owned();
     let settled = execute_lifecycle_operation(
@@ -960,7 +960,7 @@ fn production_onboarding_failure_keeps_delivery_queued_and_opens_attention() {
         .unwrap();
 
     assert_eq!(sent["deliveries"][0]["state"], "queued");
-    assert!(sent_drain.submitted.is_empty());
+    assert_eq!(sent_drain.submitted, [] as [namedrop::DeliveryAttemptId; 0]);
     assert_eq!(attention_items.len(), 1);
 }
 
@@ -2275,7 +2275,7 @@ fn a_registration_under_a_smaller_profile_is_expired_and_re_registered() {
         .expect("reconcile re-registers under the complete profile");
     assert_ne!(replacement.registration_id, original.registration_id);
     assert_eq!(replacement.capabilities, COMPLETE_PROFILE);
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -2663,7 +2663,7 @@ fn activation_installs_both_shared_packages_before_registering_either_runtime() 
     let agy_registration = active_registration(&directory, &address_id, "session-2")
         .expect("agy auto-registers after packages are installed");
     assert_eq!(agy_registration.runtime, AgentRuntime::Agy);
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 }
 
 /// Installation is idempotent: repeated activation, reconciliation, and status
@@ -2848,9 +2848,9 @@ fn an_unowned_package_blocks_its_runtime_until_a_later_refresh_succeeds() {
     .unwrap();
     let sent_drain = namedrop::drain_mailboxes(&author).unwrap();
 
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
     assert_eq!(sent["deliveries"][0]["state"], "queued");
-    assert!(sent_drain.submitted.is_empty());
+    assert_eq!(sent_drain.submitted, [] as [namedrop::DeliveryAttemptId; 0]);
     // The other runtime is unaffected by this runtime's conflict.
     assert_installed_package(directory.home(), AgentRuntime::Pi);
     assert_eq!(file_fingerprint(&conflict.join("SKILL.md")), unowned);
@@ -2885,14 +2885,14 @@ fn an_unowned_package_blocks_its_runtime_until_a_later_refresh_succeeds() {
     .unwrap();
 
     assert_installed_package(directory.home(), AgentRuntime::Agy);
-    assert!(
+    assert_eq!(
         StateStore::open(directory.path())
             .unwrap()
             .transaction(|transaction| transaction.unresolved_attention_items(&namespace))
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [namedrop::AttentionItemRecord; 0]
     );
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
     assert_eq!(
         recovered["drain"]["submitted"].as_array().unwrap().len(),
         1,
@@ -2939,7 +2939,7 @@ fn naming_reports_its_failed_runtime_without_claiming_readiness() {
         result["hook_activation"]["agy"]["status"],
         "installation_failed"
     );
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 }
 
 /// A non-directory target is refused without being followed or modified.
@@ -3078,7 +3078,7 @@ fn installed_hook_wrapper_emits_only_the_confirmed_block_result() {
         String::from_utf8(output.stdout).unwrap(),
         r#"{"decision":"block","reason":"Collaboration message sent."}"#
     );
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, [] as [u8; 0]);
 
     install_fake("printf '%s' 'unexpected output'");
     let output = run();
@@ -3207,7 +3207,7 @@ fn an_unwritable_skill_root_blocks_its_runtime_and_recovers() {
     )
     .unwrap_err();
     assert!(error.contains(&target.display().to_string()), "{error}");
-    assert!(installed_names(&unwritable).is_empty());
+    assert_eq!(installed_names(&unwritable), [] as [std::string::String; 0]);
 
     let herdr = ProductionHerdr::default();
     let ids = SequenceIds(AtomicU64::new(1));
@@ -3265,9 +3265,9 @@ fn an_unwritable_skill_root_blocks_its_runtime_and_recovers() {
         .transaction(|transaction| transaction.unresolved_attention_items(&namespace))
         .unwrap();
 
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
     assert_eq!(sent["deliveries"][0]["state"], "queued");
-    assert!(sent_drain.submitted.is_empty());
+    assert_eq!(sent_drain.submitted, [] as [namedrop::DeliveryAttemptId; 0]);
     assert_eq!(attention.len(), 1, "{attention:?}");
     assert_eq!(
         attention[0].source_kind,
@@ -3286,14 +3286,14 @@ fn an_unwritable_skill_root_blocks_its_runtime_and_recovers() {
         execute_lifecycle_operation("reconcile", serde_json::json!({}), &recipient).unwrap();
 
     assert_installed_package(directory.home(), AgentRuntime::Pi);
-    assert!(
+    assert_eq!(
         StateStore::open(directory.path())
             .unwrap()
             .transaction(|transaction| transaction.unresolved_attention_items(&namespace))
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [namedrop::AttentionItemRecord; 0]
     );
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
     assert_eq!(
         reconciled["drain"]["submitted"].as_array().unwrap().len(),
         1,
@@ -3422,12 +3422,12 @@ fn a_registered_runtime_stops_delivering_while_its_package_refresh_fails() {
         execute_lifecycle_operation("reconcile", serde_json::json!({}), &recipient).unwrap();
 
     assert_installed_package(directory.home(), AgentRuntime::Pi);
-    assert!(
+    assert_eq!(
         StateStore::open(directory.path())
             .unwrap()
             .transaction(|transaction| transaction.unresolved_attention_items(&namespace))
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [namedrop::AttentionItemRecord; 0]
     );
     assert_eq!(
         reconciled["drain"]["submitted"].as_array().unwrap().len(),
@@ -3435,7 +3435,7 @@ fn a_registered_runtime_stops_delivering_while_its_package_refresh_fails() {
         "{}",
         reconciled["drain"]
     );
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 }
 
 /// The dispatch gate is per runtime. One runtime's failed package must not stop
@@ -3487,7 +3487,7 @@ fn a_failed_package_leaves_the_other_runtime_delivering() {
         active_registration(&directory, created["id"].as_str().unwrap(), "session-1")
             .expect("agy auto-registers while pi package is in conflict");
     assert_eq!(registration.runtime, AgentRuntime::Agy);
-    assert!(herdr.registration_prompts().is_empty());
+    assert_eq!(herdr.registration_prompts(), [] as [std::string::String; 0]);
 
     let author = LifecycleRuntime {
         current_pane_id: Some("pane-author"),
@@ -3584,13 +3584,15 @@ fn installed_instructions_distinguish_direct_relays_from_intent_shaped_handoffs(
             .instructions
             .split_once(HEADING)
             .and_then(|(_, remainder)| remainder.split_once("\n## "))
-            .map(|(section, _)| section)
-            .unwrap_or_else(|| {
-                panic!(
-                    "installed {} instructions do not contain the Mention routing section",
-                    runtime.as_str()
-                )
-            })
+            .map_or_else(
+                || {
+                    panic!(
+                        "installed {} instructions do not contain the Mention routing section",
+                        runtime.as_str()
+                    )
+                },
+                |(section, _)| section,
+            )
     };
 
     let codex = section(AgentRuntime::Pi);
@@ -3625,7 +3627,7 @@ fn installed_instructions_distinguish_direct_relays_from_intent_shaped_handoffs(
 
 /// A send-with-context envelope names the recipient's exact Context Grant and
 /// binds a runnable snapshot read to it; every other envelope keeps today's
-/// shape with no attached_context key at all.
+/// shape with no `attached_context` key at all.
 #[test]
 fn an_attached_context_envelope_binds_its_grant_to_a_runnable_context_read() {
     let mut draft = delivery_control_draft(vec![], permitted_context_delivery_operations());
@@ -3690,7 +3692,7 @@ fn an_attached_context_envelope_binds_its_grant_to_a_runnable_context_read() {
 /// A context-request envelope names the pending grant the requester created and
 /// pre-binds the fulfillment: the reply example carries a `context` block whose
 /// `grant_ids` names exactly that grant. Every other envelope keeps today's
-/// shape with no context_request key at all.
+/// shape with no `context_request` key at all.
 #[test]
 fn a_context_request_envelope_binds_a_fulfillment_reply() {
     let mut draft = delivery_control_draft(vec![], permitted_context_delivery_operations());

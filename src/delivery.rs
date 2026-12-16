@@ -88,10 +88,12 @@ impl Default for DrainReport {
 }
 
 impl DrainReport {
+    #[must_use]
     pub fn awaits_retry(&self) -> bool {
         !self.pane_lock_deferred.is_empty() || !self.requeued.is_empty() || self.awaits_terminal()
     }
 
+    #[must_use]
     pub fn needs_mailbox_worker(&self) -> bool {
         !self.pane_lock_deferred.is_empty()
             || self.retry_without_event
@@ -100,12 +102,14 @@ impl DrainReport {
             || !self.draft_held.is_empty()
     }
 
+    #[must_use]
     pub fn awaits_terminal(&self) -> bool {
         !self.terminal_waiting.is_empty() || !self.terminal_running.is_empty()
     }
 
     /// When the drain must run again with no other event: the end of an
     /// acknowledgement grace or of a held check-in.
+    #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         self.pending_grace
             .iter()
@@ -152,6 +156,7 @@ pub fn drain_reports(result: &Value) -> impl Iterator<Item = (Option<&str>, Drai
 /// space of the Rex server holding a queued forwarded copy, and every space
 /// whose open coordination has an assignee here, so a worker going idle
 /// reaches its lead's nudge. State that cannot be read still wakes this space.
+#[must_use]
 pub fn spaces_to_wake(
     state_directory: &std::path::Path,
     session_socket_id: &str,
@@ -184,6 +189,7 @@ pub fn spaces_to_wake(
 }
 
 /// Whether mail queued in `space` waits for the Agent Session `session`.
+#[must_use]
 pub fn mail_waits_for_session(
     state: &std::path::Path,
     socket: &str,
@@ -213,6 +219,7 @@ pub fn mail_waits_for_session(
         .unwrap_or(false)
 }
 
+#[must_use]
 pub fn drain_receipt<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
 where
     M: crate::mux::Mux,
@@ -877,19 +884,18 @@ where
                 } else {
                     None
                 };
-            match ipc_outcome {
-                Some(outcome) => outcome,
-                None => {
-                    let expect = pane.agent.as_ref().expect("live candidate checked");
-                    effects.prompt(
-                        runtime.mux,
-                        &owner,
-                        crate::mux::PromptRequest {
-                            expect,
-                            text: &prompt,
-                        },
-                    )
-                }
+            if let Some(outcome) = ipc_outcome {
+                outcome
+            } else {
+                let expect = pane.agent.as_ref().expect("live candidate checked");
+                effects.prompt(
+                    runtime.mux,
+                    &owner,
+                    crate::mux::PromptRequest {
+                        expect,
+                        text: &prompt,
+                    },
+                )
             }
         };
         let attribution = MutationAttribution::new(
@@ -1353,7 +1359,7 @@ fn typed<'a>(held: &'a [&'a Cell]) -> impl Iterator<Item = char> + 'a {
     let hinted = held.iter().any(|cell| cell.faint);
     held.iter()
         .filter(move |cell| {
-            !cell.character.is_whitespace() && !cell.faint && !(cell.cursor && hinted)
+            !(cell.character.is_whitespace() || cell.faint || cell.cursor && hinted)
         })
         .map(|cell| cell.character)
 }

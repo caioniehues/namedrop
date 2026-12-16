@@ -178,6 +178,10 @@ impl StateTransaction<'_> {
             .ok_or_else(|| inconsistent_bridge("a forwarded copy lost its recipient"))
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "outer: the message has this recipient; inner: its session snapshot"
+    )]
     pub(crate) fn recipient_session_snapshot(
         &self,
         ns: &StateNamespace,

@@ -124,7 +124,7 @@ name@example.com, \\@literal, and `@inline`.";
 
     assert_eq!(parsed.recipients.aliases, ["reviewer", "planner"]);
     assert_eq!(parsed.body, source);
-    assert!(parsed.context_mentions.is_empty());
+    assert_eq!(parsed.context_mentions, [] as [namedrop::BodyMention; 0]);
     assert!(
         parse_prompt_mentions("Please ask @reviewer to inspect this.").is_err(),
         "an embedded Mention must remain available to the local agent"

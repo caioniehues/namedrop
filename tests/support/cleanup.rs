@@ -53,7 +53,7 @@ fn stop_background_writers(root: &Path, deadline: Instant) {
                 libc::kill(writer.pid, libc::SIGKILL);
             }
         }
-        while Instant::now() < deadline && writers.iter().any(|writer| writer.alive()) {
+        while Instant::now() < deadline && writers.iter().any(Writer::alive) {
             thread::sleep(Duration::from_millis(5));
         }
     }

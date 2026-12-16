@@ -161,6 +161,10 @@ pub(super) fn blocks(payload: Value) -> Result<Vec<BlockEntry>, MuxError> {
 
 /// The host of `block` in a `session.attach` view, which lists every placed
 /// block, or `None` for a block the view does not hold.
+#[expect(
+    clippy::option_option,
+    reason = "outer: the view holds the block; inner: the block has a host"
+)]
 pub(super) fn view_host(view: &Value, block: &str) -> Option<Option<String>> {
     view["view"]["windows"]
         .as_array()?

@@ -18,6 +18,10 @@ impl Scope {
         });
         Self
     }
+    #[expect(
+        clippy::unused_self,
+        reason = "taking the guard by value means one count finishes once"
+    )]
     pub fn finish(self) -> Counts {
         ACTIVE.with(|active| active.take().unwrap())
     }

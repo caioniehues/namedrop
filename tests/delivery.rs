@@ -493,9 +493,9 @@ fn a_contended_pane_defers_only_its_mailbox_until_the_next_drain() {
         serde_json::json!([blocked.id])
     );
     assert_eq!(first.submitted.len(), 1);
-    assert!(first.held.is_empty());
-    assert!(first.failed.is_empty());
-    assert!(first.requeued.is_empty());
+    assert_eq!(first.held, [] as [namedrop::DeliveryAttemptId; 0]);
+    assert_eq!(first.failed, [] as [namedrop::DeliveryAttemptId; 0]);
+    assert_eq!(first.requeued, [] as [namedrop::DeliveryAttemptId; 0]);
     assert_eq!(
         mailbox_state(),
         vec![
@@ -547,7 +547,10 @@ fn a_contended_pane_defers_only_its_mailbox_until_the_next_drain() {
         submitted[1]["control"]["tool"]["environment"]["NAMEDROP_PANE_ID"],
         "pane-author"
     );
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(envelopes().len(), 2);
 }
 
@@ -742,7 +745,10 @@ fn assert_expired_unsent_cancellation(fail_before_expiry: bool) {
     let expired = drain_mailboxes(&runtime).unwrap();
     assert_eq!(expired.expired, [DeliveryId::new("delivery-1")]);
     herdr.set_occupant("session-1", "idle");
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(herdr.prompt_count(), failed_prompts);
 
     let cancelled = execute_control_operation(
@@ -771,7 +777,10 @@ fn assert_expired_unsent_cancellation(fail_before_expiry: bool) {
         .is_err(),
         "the old identifier cannot cancel anything else"
     );
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(herdr.prompt_count(), failed_prompts + 1);
     let attention = StateStore::open(directory.path())
         .unwrap()
@@ -1071,7 +1080,10 @@ fn human_mention_round_trip(hold_report: bool) {
     let attempt_id = first.submitted[0].clone();
     clock.now_ms.store(3_000, Ordering::Relaxed);
     let during_acknowledgement_grace = drain_mailboxes(&runtime).unwrap();
-    assert!(during_acknowledgement_grace.held.is_empty());
+    assert_eq!(
+        during_acknowledgement_grace.held,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(
         StateStore::open(directory.path())
             .unwrap()
@@ -1107,7 +1119,10 @@ fn human_mention_round_trip(hold_report: bool) {
     assert_eq!(notifications[0].0, "@recipient replied");
     assert_eq!(notifications[0].1, "REVIEW COMPLETE");
     drop(notifications);
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     let prompts = herdr.prompts();
     assert_eq!(prompts.len(), 2);
     let returned: serde_json::Value = delivered::envelope_of(&prompts[1]);
@@ -1178,7 +1193,10 @@ fn human_mention_round_trip(hold_report: bool) {
     )
     .unwrap();
     assert_eq!(completed["disposition"], "no_reply");
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(
         StateStore::open(directory.path())
             .unwrap()
@@ -1317,7 +1335,7 @@ fn human_mention_round_trip(hold_report: bool) {
     let after_ambiguous = drain_mailboxes(&runtime).unwrap();
 
     assert_eq!(ambiguous.held.len(), 1);
-    assert!(after_ambiguous.held.is_empty());
+    assert_eq!(after_ambiguous.held, [] as [namedrop::DeliveryAttemptId; 0]);
     let held = ambiguous.held[0].clone();
     let summaries: Vec<String> = StateStore::open(directory.path())
         .unwrap()
@@ -1378,7 +1396,7 @@ fn human_mention_round_trip(hold_report: bool) {
     let failed_attempt_id = failed.failed[0].clone();
     let after_failed = drain_mailboxes(&runtime).unwrap();
 
-    assert!(after_failed.failed.is_empty());
+    assert_eq!(after_failed.failed, [] as [namedrop::DeliveryAttemptId; 0]);
     assert_eq!(herdr.prompts().len(), 5);
     StateStore::open(directory.path())
         .unwrap()
@@ -1562,7 +1580,10 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
         })
         .unwrap();
 
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(herdr.prompt_count(), 0);
 
     StateStore::open(directory.path())
@@ -1575,7 +1596,10 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
             )
         })
         .unwrap();
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
 
     StateStore::open(directory.path())
         .unwrap()
@@ -1627,7 +1651,10 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
             )
         })
         .unwrap();
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
 
     herdr.set_occupant("session-1", "idle");
     StateStore::open(directory.path())
@@ -1661,7 +1688,10 @@ fn status_events_preserve_busy_fifo_then_hold_a_submitted_attempt_on_session_cha
         &runtime,
     )
     .unwrap();
-    assert!(drain_mailboxes(&runtime).unwrap().submitted.is_empty());
+    assert_eq!(
+        drain_mailboxes(&runtime).unwrap().submitted,
+        [] as [namedrop::DeliveryAttemptId; 0]
+    );
     assert_eq!(herdr.prompt_count(), 0);
 
     herdr.set_occupant("session-1", "idle");
@@ -1907,12 +1937,12 @@ fn an_acknowledged_mention_waits_out_its_grace_and_then_settles_flagged() {
 
     let inside_grace = fixture.drain_at(10_000);
     assert_eq!(inside_grace.pending_grace, vec![fixture.grace_deadline()]);
-    assert!(inside_grace.settled.is_empty());
+    assert_eq!(inside_grace.settled, [] as [namedrop::DeliveryAttemptId; 0]);
     assert_eq!(fixture.attempt_state(), DeliveryState::Acknowledged);
 
     let past_grace = fixture.drain_at(31_000);
     assert_eq!(past_grace.settled, vec![fixture.attempt_id.clone()]);
-    assert!(past_grace.pending_grace.is_empty());
+    assert_eq!(past_grace.pending_grace, [] as [namedrop::GraceDeadline; 0]);
     assert_eq!(fixture.attempt_state(), DeliveryState::Settled);
     assert_eq!(fixture.disposition(), None);
     assert_eq!(
@@ -1930,12 +1960,12 @@ fn a_submitted_attempt_on_an_idle_pane_waits_out_its_grace_and_then_holds() {
 
     let inside_grace = fixture.drain_at(10_000);
     assert_eq!(inside_grace.pending_grace, vec![fixture.grace_deadline()]);
-    assert!(inside_grace.held.is_empty());
+    assert_eq!(inside_grace.held, [] as [namedrop::DeliveryAttemptId; 0]);
     assert_eq!(fixture.attempt_state(), DeliveryState::Submitted);
 
     let past_grace = fixture.drain_at(30_000);
     assert_eq!(past_grace.held, vec![fixture.attempt_id.clone()]);
-    assert!(past_grace.pending_grace.is_empty());
+    assert_eq!(past_grace.pending_grace, [] as [namedrop::GraceDeadline; 0]);
     assert_eq!(fixture.attempt_state(), DeliveryState::Held);
 }
 

@@ -695,7 +695,6 @@ fn persona_editor(alias: &str, saved: Option<&str>) -> Result<Persona, String> {
             editor.notice.clear();
         }
         match key {
-            EditorKey::Idle | EditorKey::Other | EditorKey::Up | EditorKey::Down => {}
             EditorKey::Cancel if editor.editing => {
                 editor.draft = std::mem::take(&mut editor.before_edit);
                 editor.editing = false;
@@ -714,7 +713,11 @@ fn persona_editor(alias: &str, saved: Option<&str>) -> Result<Persona, String> {
                     .is_some_and(|byte| !starts_character(byte))
                 {}
             }
-            EditorKey::Backspace => {}
+            EditorKey::Idle
+            | EditorKey::Other
+            | EditorKey::Up
+            | EditorKey::Down
+            | EditorKey::Backspace => {}
             EditorKey::Char(byte) if editor.editing => {
                 // A character arrives one byte at a time. The limit is
                 // applied to the byte that starts one, and a continuation
@@ -834,7 +837,7 @@ fn write_frame(
     if rows.len() > height
         && let Some(last) = visible.last_mut()
     {
-        *last = rows.last().expect("nonempty frame").clone();
+        last.clone_from(rows.last().expect("nonempty frame"));
     }
     output.write_all(chrome::render(&visible, color).as_bytes())?;
     output.flush()

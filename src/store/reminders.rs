@@ -3,7 +3,7 @@ use crate::reminder::{Reminder, ReminderOwner, ReminderSpec, ReminderState};
 use crate::{AgentSessionId, DeliveryId};
 use serde_json::{Value, json};
 
-pub(super) const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r"
 CREATE TABLE reminders (
  session_socket_id TEXT NOT NULL, worktree_id TEXT NOT NULL, reminder_id TEXT NOT NULL,
  owner_session_id TEXT NOT NULL, owner_json TEXT NOT NULL, spec_json TEXT NOT NULL,
@@ -27,7 +27,7 @@ CREATE TABLE reminder_fires (
  FOREIGN KEY(session_socket_id,worktree_id,message_id) REFERENCES collaboration_messages(session_socket_id,worktree_id,message_id),
  FOREIGN KEY(session_socket_id,worktree_id,delivery_id) REFERENCES mailbox_deliveries(session_socket_id,worktree_id,delivery_id)
 );
-"#;
+";
 
 fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|e| StoreError::invalid_input(e.to_string()))
@@ -278,13 +278,12 @@ impl StateTransaction<'_> {
         let address = self.routing_address_by_id(ns, &owner.address)?;
         let by = MutationAttribution::new(ActorKind::Plugin, "namedrop-reminder", now);
         let key = format!("{id}:{due_at_ms}");
-        let thread = match &reminder.spec.in_reply_to {
-            Some(message) => self.message_route(ns, message)?.thread_id,
-            None => {
-                let t = ThreadId::new(format!("reminder-thread:{key}"));
-                self.create_thread(ns, &t, "Reminder", &by)?;
-                t
-            }
+        let thread = if let Some(message) = &reminder.spec.in_reply_to {
+            self.message_route(ns, message)?.thread_id
+        } else {
+            let t = ThreadId::new(format!("reminder-thread:{key}"));
+            self.create_thread(ns, &t, "Reminder", &by)?;
+            t
         };
         let message = MessageId::new(format!("reminder-message:{key}"));
         let delivery = DeliveryId::new(format!("reminder-delivery:{key}"));
@@ -389,6 +388,10 @@ impl StateTransaction<'_> {
         self.reminder_state(ns, &id, &next)
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "outer: a reminder fired the message; inner: it replies to one"
+    )]
     pub(crate) fn reminder_reply_target(
         &self,
         ns: &StateNamespace,

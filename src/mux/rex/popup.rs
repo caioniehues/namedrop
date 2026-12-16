@@ -89,10 +89,8 @@ fn popup_argv(popup: &PopupSpec, endpoint: &Endpoint, launcher: &Path) -> Vec<St
     let mode = match popup.screen {
         PopupScreen::Name => "name",
         PopupScreen::Manage => "manage",
-        PopupScreen::Doctor => "doctor",
         PopupScreen::Status => "status",
-        #[allow(unreachable_patterns)]
-        _ => "doctor",
+        PopupScreen::Doctor => "doctor",
     };
     vec![
         "/usr/bin/env".into(),

@@ -22,6 +22,7 @@ pub enum Locator {
 impl Locator {
     pub const ALL: [Self; 4] = [Self::StateDir, Self::Endpoint, Self::Space, Self::Pane];
 
+    #[must_use]
     pub const fn neutral_var(self) -> &'static str {
         match self {
             Self::StateDir => "NAMEDROP_STATE_DIR",
@@ -31,6 +32,7 @@ impl Locator {
         }
     }
 
+    #[must_use]
     pub const fn flag_for(self, _variable: Name) -> &'static str {
         match self {
             Self::StateDir => "--plugin-state",
@@ -40,6 +42,7 @@ impl Locator {
         }
     }
 
+    #[must_use]
     pub const fn var(self, _name: Name) -> &'static str {
         self.neutral_var()
     }
@@ -52,6 +55,7 @@ impl Locator {
         Some((Name::Neutral, value))
     }
 
+    #[must_use]
     pub fn in_envelope(self, environment: &Map<String, Value>) -> Option<(&'static str, &str)> {
         self.resolve(|key| environment.get(key).and_then(Value::as_str))
             .map(|(name, value)| (self.flag_for(name), value))
@@ -66,6 +70,7 @@ impl Locator {
     }
 }
 
+#[must_use]
 pub fn inherited_state_directory() -> Option<PathBuf> {
     Locator::StateDir
         .resolve(|name| env::var_os(name))
@@ -78,10 +83,12 @@ pub enum Name {
 }
 
 impl Name {
+    #[must_use]
     pub const fn of(_kind: MuxKind) -> Self {
         Self::Neutral
     }
 
+    #[must_use]
     pub fn for_endpoint(_value: &str) -> Self {
         Self::Neutral
     }
@@ -120,6 +127,7 @@ pub fn state_directory(
     })
 }
 
+#[must_use]
 pub fn install_record(home: &Path) -> PathBuf {
     home.join(".config/namedrop/state-directory")
 }
@@ -128,6 +136,7 @@ pub(crate) fn rex_registration(home: &Path) -> PathBuf {
     home.join(".config/namedrop/rex.json")
 }
 
+#[must_use]
 pub fn read_install_record(record: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(record).ok()?;
     let directory = PathBuf::from(text.strip_suffix('\n').unwrap_or(&text));

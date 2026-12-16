@@ -1396,7 +1396,7 @@ fn every_new_setter_panics_on_an_unknown_id() {
         (
             "pane",
             Box::new(|mux| {
-                mux.facts("pane-9");
+                let _ = mux.facts("pane-9");
             }),
         ),
         (

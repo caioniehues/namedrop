@@ -23,6 +23,7 @@ impl WorkspaceLabel {
         (label.0 != "all").then_some(label)
     }
 
+    #[must_use]
     pub fn from_herdr(label: &str) -> Self {
         let mut folded = String::new();
         let mut separator = false;
@@ -40,6 +41,7 @@ impl WorkspaceLabel {
         Self(folded.chars().take(MAX_LABEL_CHARS).collect())
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }

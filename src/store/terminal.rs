@@ -1,7 +1,7 @@
 use super::*;
 use crate::PaneType;
 
-pub(super) const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r"
 ALTER TABLE pane_addresses ADD COLUMN pane_type TEXT NOT NULL DEFAULT 'agent' CHECK(pane_type IN ('agent','terminal'));
 CREATE TABLE terminal_executions (
     session_socket_id TEXT NOT NULL,
@@ -22,7 +22,7 @@ BEGIN SELECT RAISE(ABORT,'terminal command identity is immutable'); END;
 CREATE TRIGGER terminal_result_immutable BEFORE UPDATE OF completed_at_ms,exit_code,output ON terminal_executions
 WHEN OLD.completed_at_ms IS NOT NULL
 BEGIN SELECT RAISE(ABORT,'terminal result is immutable'); END;
-"#;
+";
 
 /// The physical terminal a person allowed other workspaces to command.
 pub(super) const REMOTE_SCHEMA: &str =

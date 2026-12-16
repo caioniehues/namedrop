@@ -1139,7 +1139,7 @@ fn credential_file_aliases_are_blocked_until_an_exact_human_reveal() {
         assert!(execute_context_operation("context.read", revealed.clone(), &reviewer).is_err());
         let allowed = execute_human_context_operation("context.read", revealed, &reviewer).unwrap();
         assert_eq!(allowed["human_reveal"], true);
-        assert!(!allowed["content"].as_str().unwrap().is_empty());
+        assert_ne!(allowed["content"].as_str().unwrap(), "");
     }
 }
 
@@ -2155,7 +2155,7 @@ fn replaying_a_send_with_context_reuses_the_original_message_and_grants() {
 /// id IS the request, binds it into the caller's delivery control as
 /// `context_request`, and pre-binds a fulfillment reply example. The caller
 /// answers with the same reply `context` block in activate-mode (`grant_ids`),
-/// and the requester's notification is an ordinary attached_context delivery.
+/// and the requester's notification is an ordinary `attached_context` delivery.
 #[test]
 fn a_reply_can_request_context_and_the_caller_fulfills_it() {
     let directory = TestDirectory::new();
@@ -2265,7 +2265,7 @@ fn a_reply_can_request_context_and_the_caller_fulfills_it() {
 /// A human Mention may ask the recipient to pull the source agent's context.
 /// The typed pull is fulfilled by that source Agent Session without another
 /// human prompt, then the recipient returns exactly one context-grounded answer
-/// through the original relay. The final report_to_human leg cannot reply.
+/// through the original relay. The final `report_to_human` leg cannot reply.
 #[test]
 fn a_context_request_decline_revokes_the_pending_grant() {
     let directory = TestDirectory::new();
@@ -2488,7 +2488,7 @@ fn a_pending_context_request_expires_when_the_callers_session_changes() {
 }
 
 /// The request and fulfillment ride the reply gate: agent-authored replies on
-/// agent_thread deliveries only, addressed to the exact counterparty, one
+/// `agent_thread` deliveries only, addressed to the exact counterparty, one
 /// direction per reply.
 #[test]
 fn context_request_and_fulfillment_guard_their_reply_routes() {
@@ -3428,7 +3428,7 @@ fn an_invalid_or_unattached_checkout_selector_writes_nothing() {
     };
     let refused = attempt(worker.to_str().unwrap(), &detached);
     assert!(refused.contains("no attached Git Worktree"), "{refused}");
-    assert!(context_pin_refs(&directory).is_empty());
+    assert_eq!(context_pin_refs(&directory), [] as [std::string::String; 0]);
     assert_eq!(stored_rows(&directory, "context_grants"), 0);
     assert_eq!(stored_rows(&directory, "working_context_snapshots"), 0);
     assert_eq!(herdr.prompts.lock().unwrap().len(), prompts);
@@ -3687,7 +3687,7 @@ fn a_sweep_from_one_checkout_keeps_the_pin_of_an_active_grant_in_another() {
     let pins = |expected: &[&String]| {
         let mut expected = expected
             .iter()
-            .map(|pin| pin.to_string())
+            .map(|pin| (*pin).clone())
             .collect::<Vec<_>>();
         expected.sort();
         assert_eq!(context_pin_refs(&directory), expected);

@@ -46,6 +46,7 @@ const SCRUBBED: [&str; 6] = [
 
 const TIMEOUTS: [&str; 1] = ["NAMEDROP_REX_TIMEOUT_MS"];
 
+#[must_use]
 pub fn command(executable: &Path, scope: Scope<'_>, starter: Starter) -> Command {
     let mut command = Command::new(executable);
     command

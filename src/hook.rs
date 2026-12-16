@@ -39,6 +39,7 @@ struct SessionStartInput {
 /// or its host rebuilds the context (resume, clear, compaction, fork). The
 /// policy is fixed text, so reading it per turn would only repeat it; the
 /// roster it governs arrives with a prompt whenever it changed.
+#[must_use]
 pub fn execute_session_start_hook<M, C, I>(
     input: &str,
     runtime: &LifecycleRuntime<'_, M, C, I>,
@@ -69,16 +70,20 @@ where
     ))
 }
 
-/// Routes one runtime UserPromptSubmit payload when a column-zero leading
+/// Routes one runtime `UserPromptSubmit` payload when a column-zero leading
 /// Mention can be confirmed as a Collaboration Message. Non-Mention input stays
 /// invisible; a failed leading handoff preserves the prompt and adds only safe,
 /// non-authoritative local guidance, beneath the same roster the turn it stays
 /// on would have carried. Every roster carries only the parts this host
 /// session, in this pane, was not last shown.
-/// The reason of the UserPromptSubmit output that blocks a prompt whose
+/// The reason of the `UserPromptSubmit` output that blocks a prompt whose
 /// mention was sent, after which the hook wakes the mailboxes.
 pub const MESSAGE_SENT: &str = "Collaboration message sent.";
 
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a hook runs for its side effects; tests may drop the reply"
+)]
 pub fn execute_user_prompt_submit_hook<M, C, I>(
     input: &str,
     runtime: &LifecycleRuntime<'_, M, C, I>,

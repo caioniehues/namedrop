@@ -731,7 +731,7 @@ fn a_collection_failure_leaves_the_panel_usable_and_refreshable() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "prints panels for a person to review; run by hand"]
 fn capture_panels_for_review() {
     let show = |name: &str, text: String| {
         println!("\n===== {name} =====\n{text}\n===== end =====");

@@ -121,6 +121,7 @@ impl HealthReport {
 }
 
 /// Inspect Namedrop without reconciling, retrying, cancelling, or changing state.
+#[must_use]
 pub fn diagnose_collaboration<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> HealthReport
 where
     M: crate::mux::Mux,
@@ -606,8 +607,7 @@ where
         let cause = if item.source_kind == AttentionSourceKind::ContextGrant {
             item.summary
                 .strip_prefix("Shared context failed:")
-                .map(str::trim_start)
-                .unwrap_or(&item.summary)
+                .map_or(item.summary.as_str(), str::trim_start)
         } else {
             &item.summary
         };
@@ -1258,8 +1258,7 @@ fn add_operation<M, C, I>(
         ];
         let cli_operation = operation
             .strip_prefix("worktree.")
-            .map(|suffix| format!("space.{suffix}"))
-            .unwrap_or_else(|| operation.to_owned());
+            .map_or_else(|| operation.to_owned(), |suffix| format!("space.{suffix}"));
         command.extend(cli_operation.split('.').map(str::to_owned));
         if operation == "name" {
             command.push(input["alias"].as_str().unwrap_or_default().to_owned());
@@ -1676,7 +1675,7 @@ mod tests {
         let runtime = LifecycleRuntime {
             state_directory: std::path::Path::new("/state"),
             home_directory: None,
-            agent_config: Default::default(),
+            agent_config: crate::AgentConfigDirectories::default(),
             cwd: std::path::Path::new("/repo"),
             workspace_id: None,
             current_pane_id: None,
@@ -1735,7 +1734,7 @@ mod tests {
         let runtime = LifecycleRuntime {
             state_directory: &state,
             home_directory: None,
-            agent_config: Default::default(),
+            agent_config: crate::AgentConfigDirectories::default(),
             cwd: std::path::Path::new("/repo"),
             workspace_id: Some("session:1"),
             current_pane_id: None,

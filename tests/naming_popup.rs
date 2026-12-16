@@ -87,10 +87,14 @@ fn send_ws_frame(stream: &mut UnixStream, opcode: u8, payload: &[u8]) -> io::Res
     let mut frame = Vec::with_capacity(10 + payload.len());
     frame.push(0x80 | opcode);
     if payload.len() < 126 {
-        frame.push(payload.len() as u8);
-    } else if payload.len() <= usize::from(u16::MAX) {
+        frame.push(u8::try_from(payload.len()).expect("checked above"));
+    } else if u16::try_from(payload.len()).is_ok() {
         frame.push(126);
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(
+            &u16::try_from(payload.len())
+                .expect("checked above")
+                .to_be_bytes(),
+        );
     } else {
         frame.push(127);
         frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
@@ -1747,7 +1751,7 @@ fn management_single_keys_and_escape_work_in_a_real_terminal() {
         .envs(command.get_envs().filter_map(|(key, value)| value.map(|v| (key, v))))
         // Colour splits a hint into runs; this test reads words, not colour.
         .env("NO_COLOR", "1")
-        .args(["-c", r#"
+        .args(["-c", r"
 import os, pty, select, subprocess, sys, termios, time
 master, slave = pty.openpty()
 saved = termios.tcgetattr(slave)
@@ -1803,7 +1807,7 @@ finally:
         child.wait()
     os.close(master)
     os.close(slave)
-"#])
+"])
         .arg(crate::binary::namedrop_path())
         .output()
         .unwrap();
@@ -1895,7 +1899,7 @@ fn pane_type_steps_and_words_match_the_saved_type_in_a_real_terminal() {
         let out = crate::binary::command("/usr/bin/python3")
             .envs(command.get_envs().filter_map(|(key, value)| value.map(|v| (key, v))))
             .env("NO_COLOR", "1")
-            .args(["-c", r#"
+            .args(["-c", r"
 import os, pty, select, subprocess, sys, time
 master, slave = pty.openpty()
 child = subprocess.Popen([sys.argv[1], 'ui', 'run', 'name'], stdin=slave, stdout=slave, stderr=slave)
@@ -1935,7 +1939,7 @@ finally:
         child.wait()
     os.close(master)
     os.close(slave)
-"#])
+"])
             .arg(crate::binary::namedrop_path())
             .arg(answer)
             .output()

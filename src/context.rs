@@ -1769,7 +1769,7 @@ fn sweep_context_pin_refs(worktree: &Path, store: &mut StateStore) {
 /// flight. A pin ref is written before the publish's store transaction
 /// commits, so a fresh ref with no grants is indistinguishable from live work;
 /// sweeping it would leave an active grant pointing at a gc-prunable commit.
-const CONTEXT_PIN_SWEEP_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const CONTEXT_PIN_SWEEP_GRACE: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// True when a pin ref with no stored grants is young enough to belong to an
 /// uncommitted publish. Judged by the loose ref file's age; a missing loose

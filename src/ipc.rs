@@ -368,6 +368,7 @@ pub enum PiDispatch {
 }
 
 /// Pushes a delivery directly to a live `pi` session via the bridge IPC socket.
+#[must_use]
 pub fn try_dispatch_to_pi(state: &Path, endpoint_key: &str, req: &PiDeliveryRequest) -> PiDispatch {
     let payload = json!({
         "id": "dispatch-to-pi",
@@ -412,6 +413,7 @@ pub fn try_dispatch_to_pi(state: &Path, endpoint_key: &str, req: &PiDeliveryRequ
 
 /// Queries live sessions currently connected to the bridge IPC socket.
 /// Returns an empty list if the bridge is not running or unreachable.
+#[must_use]
 pub fn query_live_sessions(state: &Path, endpoint_key: &str) -> Vec<LiveSessionInfo> {
     let payload = json!({
         "id": "live-sessions",
@@ -510,7 +512,7 @@ fn accept_loop(
                         .spawn(move || handle_connection(stream, ctx));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
@@ -1029,6 +1031,10 @@ fn summarize_send_receipt(receipt: &Value) -> String {
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every IPC handler returns the same Result for dispatch_request"
+)]
 fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String> {
     let Some(session) = session_snapshot(ctx, conn_id) else {
         return Ok(json!({
@@ -1466,6 +1472,10 @@ fn handle_dispatch_to_pi(ctx: &ServerContext, request: Value) -> Result<Value, S
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every IPC handler returns the same Result for dispatch_request"
+)]
 fn handle_live_sessions(ctx: &ServerContext) -> Result<Value, String> {
     let mut sessions: Vec<LiveSessionInfo> = lock_mutex(&ctx.hub)
         .sessions

@@ -25,6 +25,7 @@ pub struct HostTurn(String);
 
 impl HostTurn {
     /// `None` unless exactly one of the two ids is present and non-blank.
+    #[must_use]
     pub fn from_ids(prompt_id: Option<&str>, turn_id: Option<&str>) -> Option<Self> {
         let identity = match (prompt_id, turn_id) {
             (Some(id), None) if !id.trim().is_empty() => format!("prompt:{id}"),
@@ -34,6 +35,7 @@ impl HostTurn {
         Some(Self(crate::lower_hex(&Sha256::digest(identity))))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -47,6 +49,7 @@ pub struct FinalText {
 }
 
 impl FinalText {
+    #[must_use]
     pub fn bounded(text: &str) -> Self {
         let mut chars = text.chars();
         let text: String = chars
@@ -324,7 +327,7 @@ pub fn notice_opens_turn(path: &Path, prompt_id: &str, prompt: &str) -> bool {
     let Some(end) = file
         .metadata()
         .ok()
-        .filter(|metadata| metadata.is_file())
+        .filter(std::fs::Metadata::is_file)
         .map(|metadata| metadata.len())
     else {
         return false;
@@ -660,7 +663,7 @@ impl Settlement {
 }
 
 /// One claim against one Stop of its session.
-pub(crate) fn decide(claim: &Claim, stop: &StopFacts, settle: &SettleFacts) -> Verdict {
+pub(crate) fn decide(claim: &Claim, stop: &StopFacts, settle: SettleFacts) -> Verdict {
     match claim.state {
         ClaimState::Done(_) | ClaimState::Left(_) => Verdict::Ignore,
         ClaimState::Open if stop.turn.as_ref() != Some(&claim.turn) => {
@@ -701,7 +704,7 @@ pub(crate) enum TrackedOutcome {
 /// Splits a strict closing line off a tracked worker's message:
 /// `work_outcome: completed`, `work_outcome: needs_continuation` or
 /// `work_outcome: blocked: <reason>`. Without one the body stays as written and
-/// the outcome is the one the bound line pre-binds, needs_continuation.
+/// the outcome is the one the bound line pre-binds, `needs_continuation`.
 pub(crate) fn split_outcome_trailer(body: &str) -> (&str, TrackedOutcome) {
     let body = body.trim_end();
     let (head, last) = body.rsplit_once('\n').unwrap_or(("", body));
@@ -1091,9 +1094,11 @@ impl Claims {
         let mut kept = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let seen = (!name.ends_with(".next"))
-                .then(|| self.turn_seen(&HostTurn(name)))
-                .flatten();
+            let seen = (!std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("next")))
+            .then(|| self.turn_seen(&HostTurn(name)))
+            .flatten();
             match seen {
                 Some(seen) if live && seen.started_at_ms.saturating_add(KEEP_MS) > now_ms => {
                     kept.push((seen.started_at_ms, entry.path()));
@@ -1815,7 +1820,7 @@ pub fn settle_at_stop(
         } else {
             (SettleFacts::default(), Vec::new())
         };
-        let next = match decide(claim, stop, &facts) {
+        let next = match decide(claim, stop, facts) {
             Verdict::Ignore => continue,
             Verdict::Leave(LeaveReason::Held) => {
                 claim.awaits = stop.awaited(claim);

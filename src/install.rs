@@ -80,20 +80,12 @@ pub struct AgentConfigDirectories<'a> {
 impl AgentConfigDirectories<'_> {
     pub fn agy(self, home: &Path) -> PathBuf {
         self.agy
-            .map(Path::to_owned)
-            .unwrap_or_else(|| home.join(".gemini/config"))
+            .map_or_else(|| home.join(".gemini/config"), Path::to_owned)
     }
 
     pub fn pi(self, home: &Path) -> PathBuf {
         self.pi
-            .map(Path::to_owned)
-            .unwrap_or_else(|| home.join(".pi/agent"))
-    }
-
-    /// Where the installer records the state directory it bakes into the
-    /// hook wrappers.
-    pub(crate) fn install_record(self, home: &Path) -> PathBuf {
-        crate::locator::install_record(home)
+            .map_or_else(|| home.join(".pi/agent"), Path::to_owned)
     }
 }
 
@@ -106,6 +98,7 @@ pub struct InheritedDirectories {
 }
 
 impl InheritedDirectories {
+    #[must_use]
     pub fn from_environment() -> Self {
         let non_empty = |name: &str| {
             std::env::var_os(name)
@@ -119,10 +112,12 @@ impl InheritedDirectories {
         }
     }
 
+    #[must_use]
     pub fn home(&self) -> Option<&Path> {
         self.home.as_deref()
     }
 
+    #[must_use]
     pub fn agent_config(&self) -> AgentConfigDirectories<'_> {
         AgentConfigDirectories {
             agy: self.agy.as_deref(),
@@ -141,6 +136,7 @@ impl InheritedDirectories {
 }
 
 /// The dedicated package directory for one runtime under `home` and `config`.
+#[must_use]
 pub fn package_directory(
     home: &Path,
     runtime: AgentRuntime,
@@ -285,7 +281,7 @@ pub fn install_integration_package_with_config(
     for (name, contents, mode) in files {
         changed |= replace_if_changed(&directory.join(name), &contents, mode)?;
     }
-    let record = config.install_record(home);
+    let record = crate::locator::install_record(home);
     if let Err(error) = crate::locator::write_install_record(&record, state) {
         eprintln!(
             "Namedrop could not record its state directory in {}: {error}",
@@ -451,12 +447,12 @@ pub fn inspect_integration_package(
 }
 
 /// A diagnostic message when the install record names another state directory
-/// than an installed SessionStart wrapper bakes.
+/// than an installed `SessionStart` wrapper bakes.
 pub(crate) fn install_record_mismatch(
     home: &Path,
     config: AgentConfigDirectories<'_>,
 ) -> Option<String> {
-    let record = config.install_record(home);
+    let record = crate::locator::install_record(home);
     let recorded = crate::locator::read_install_record(&record)?;
     packages_bake_another_state_with_config(home, &recorded, config).then(|| {
         format!(
@@ -467,7 +463,7 @@ pub(crate) fn install_record_mismatch(
     })
 }
 
-/// Whether an installed SessionStart wrapper bakes another state directory
+/// Whether an installed `SessionStart` wrapper bakes another state directory
 /// than `expected_state`.
 pub(crate) fn packages_bake_another_state(home: &Path, expected_state: &Path) -> bool {
     packages_bake_another_state_with_config(home, expected_state, AgentConfigDirectories::default())
@@ -487,25 +483,26 @@ fn packages_bake_another_state_with_config(
     )
     .is_ok_and(|wrapper| !wrapper.contains(&baked));
     let agy_dir = package_directory(home, AgentRuntime::Agy, config);
-    let agy_hooks_mismatch = fs::read_to_string(agy_dir.join(AGY_HOOKS_FILE))
-        .ok()
-        .is_some_and(|manifest| match serde_json::from_str::<Value>(&manifest) {
-            Ok(parsed) => {
-                let mut commands = Vec::new();
-                if let Some(specs) = parsed.as_object() {
-                    for spec in specs.values().filter_map(Value::as_object) {
-                        for entries in spec.values() {
-                            for hook in entries.as_array().into_iter().flatten() {
-                                if let Some(cmd) = hook["command"].as_str() {
-                                    commands.push(cmd);
+    let agy_hooks_mismatch =
+        fs::read_to_string(agy_dir.join(AGY_HOOKS_FILE)).is_ok_and(|manifest| {
+            match serde_json::from_str::<Value>(&manifest) {
+                Ok(parsed) => {
+                    let mut commands = Vec::new();
+                    if let Some(specs) = parsed.as_object() {
+                        for spec in specs.values().filter_map(Value::as_object) {
+                            for entries in spec.values() {
+                                for hook in entries.as_array().into_iter().flatten() {
+                                    if let Some(cmd) = hook["command"].as_str() {
+                                        commands.push(cmd);
+                                    }
                                 }
                             }
                         }
                     }
+                    commands.is_empty() || commands.iter().any(|cmd| !cmd.contains(&baked))
                 }
-                commands.is_empty() || commands.iter().any(|cmd| !cmd.contains(&baked))
+                Err(_) => !manifest.contains(&baked),
             }
-            Err(_) => !manifest.contains(&baked),
         });
     let agy_mcp_mismatch = fs::read_to_string(agy_dir.join(AGY_MCP_CONFIG_FILE))
         .ok()
@@ -517,7 +514,7 @@ fn packages_bake_another_state_with_config(
     pi_mismatch || agy_hooks_mismatch || agy_mcp_mismatch
 }
 
-/// Each installed SessionStart or UserPromptSubmit wrapper that sets no
+/// Each installed `SessionStart` or `UserPromptSubmit` wrapper that sets no
 /// `NAMEDROP_HOOK_RUNTIME`, so its hooks never bind a session in a Rex pane.
 pub(crate) fn wrappers_without_runtime(home: &Path) -> Vec<String> {
     let config = AgentConfigDirectories::default();

@@ -115,7 +115,7 @@ pub(super) fn one_line(text: &str) -> String {
         .collect()
 }
 
-impl<'a, 'w> RawChannel for RexChannel<'a, 'w> {
+impl<'w> RawChannel for RexChannel<'_, 'w> {
     type Tap = RexTap<'w>;
 
     /// The connection was attached before the channel was made, so the tap
@@ -299,20 +299,17 @@ impl StatusTap for RexTap<'_> {
         let deadline = Instant::now().checked_add(within);
         loop {
             let pending = self.seen.borrow_mut().pending.pop_front();
-            let event = match pending {
-                Some(event) => event,
-                None => {
-                    let left = deadline.map_or(Duration::MAX, |deadline| {
-                        deadline.saturating_duration_since(Instant::now())
-                    });
-                    match self.call.borrow_mut().control.next_event(left) {
-                        Ok(Some(event)) => event,
-                        Ok(None) => return Ok(None),
-                        Err(fault) => {
-                            return Err(ChannelError(
-                                wire::mux_error(fault, Gone::Pane).to_string(),
-                            ));
-                        }
+            let event = if let Some(event) = pending {
+                event
+            } else {
+                let left = deadline.map_or(Duration::MAX, |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                });
+                match self.call.borrow_mut().control.next_event(left) {
+                    Ok(Some(event)) => event,
+                    Ok(None) => return Ok(None),
+                    Err(fault) => {
+                        return Err(ChannelError(wire::mux_error(fault, Gone::Pane).to_string()));
                     }
                 }
             };

@@ -255,7 +255,7 @@ fn name_activates_binds_registers_and_labels_the_current_native_pane() {
     let runtime_without_home = LifecycleRuntime {
         state_directory: no_home.path(),
         home_directory: None,
-        agent_config: Default::default(),
+        agent_config: namedrop::AgentConfigDirectories::default(),
         ..runtime
     };
     let named = execute_lifecycle_operation(
@@ -1823,16 +1823,13 @@ fn agent_status_events_replace_and_clear_the_current_occupant() {
     let occupant = Arc::new(Mutex::new(Some(("session-1", "working"))));
     let current = Arc::clone(&occupant);
     space.on_read(move |mux, _| {
-        match *current.lock().unwrap() {
-            Some((session, status)) => {
-                mux.set_session("pane-live", session);
-                mux.set_state("pane-live", AgentState::parse(status));
-            }
-            None => {
-                mux.clear_session("pane-live");
-                mux.set_agent("pane-live", None);
-                mux.clear_state("pane-live");
-            }
+        if let Some((session, status)) = *current.lock().unwrap() {
+            mux.set_session("pane-live", session);
+            mux.set_state("pane-live", AgentState::parse(status));
+        } else {
+            mux.clear_session("pane-live");
+            mux.set_agent("pane-live", None);
+            mux.clear_state("pane-live");
         }
         Ok(())
     });

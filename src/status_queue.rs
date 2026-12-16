@@ -28,7 +28,7 @@ const SET_ASIDE: &str = "set-aside.json";
 /// An event keeps the queue waiting this long, and at least `MIN_ATTEMPTS`
 /// tries, before it is set aside. A later status event inspects the same
 /// current state, so a set-aside event loses nothing a later one cannot redo.
-pub const GIVE_UP_AFTER: Duration = Duration::from_secs(10 * 60);
+pub const GIVE_UP_AFTER: Duration = Duration::from_mins(10);
 const MIN_ATTEMPTS: u32 = 5;
 /// The longest a worker spends between two attempts: its backoff, a Rex
 /// timeout and a short gate wait. A longer gap, such as a laptop asleep, counts
@@ -38,6 +38,7 @@ const LONGEST_RETRY_GAP_MS: u64 = 30_000;
 pub const STALE_AFTER_MS: u64 = 2 * 60_000;
 const ERROR_LIMIT: usize = 600;
 
+#[must_use]
 pub fn directory(state: &Path, socket_id: &str, space_id: &str) -> PathBuf {
     let scope = crate::lower_hex(&Sha256::digest(format!("{socket_id}\0{space_id}")));
     state.join("agent-status-reconciliation").join(scope)
@@ -78,6 +79,7 @@ impl Marker {
         }
     }
 
+    #[must_use]
     pub fn to_value(&self) -> Value {
         match self {
             Self::Wake => json!({"operation": "mailbox-wake"}),
@@ -229,12 +231,15 @@ pub fn clear_failure(directory: &Path, marker: &Path) {
     }
 }
 
+#[must_use]
 pub fn should_set_aside(failure: &Failure, give_up_after: Duration) -> bool {
-    failure.attempts >= MIN_ATTEMPTS && failure.retrying_ms >= give_up_after.as_millis() as u64
+    failure.attempts >= MIN_ATTEMPTS
+        && failure.retrying_ms >= u64::try_from(give_up_after.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Whether a recorded failure is still being retried: its worker is alive
 /// and tried again recently. After a reboot or a killed worker it is not.
+#[must_use]
 pub fn still_retrying(failure: &Failure, now_ms: u64) -> bool {
     let alive = failure.worker_pid != 0
         && (unsafe { libc::kill(failure.worker_pid as libc::pid_t, 0) } == 0
@@ -274,6 +279,7 @@ pub fn set_aside(
 
 /// What Doctor reports for one space's queue: the event it is failing on now,
 /// and the last event it set aside.
+#[must_use]
 pub fn health(directory: &Path) -> (Option<Failure>, Option<SetAside>) {
     (
         read(&directory.join(FAILING)),

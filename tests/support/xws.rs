@@ -231,7 +231,7 @@ impl FakeHerdr {
             let pane = attempt.pane.as_str().to_owned();
             match &attempt.input {
                 SentInput::Prompt(prompt) => {
-                    herdr.prompts.lock().unwrap().push((pane, prompt.clone()))
+                    herdr.prompts.lock().unwrap().push((pane, prompt.clone()));
                 }
                 SentInput::Line(line) => herdr.runs.lock().unwrap().push((pane, line.clone())),
                 SentInput::Keys { .. } => {}

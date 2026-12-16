@@ -104,7 +104,7 @@ impl Workers {
             let mut status = 0;
             // SAFETY: waits only for `pid` and writes its status to a live
             // integer.
-            while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+            while unsafe { libc::waitpid(pid, &raw mut status, 0) } == -1
                 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
             {}
             lock(&live).remove(&pid);
@@ -622,12 +622,11 @@ fn flush(
             queued = true;
         }
         if queued {
-            match host.spawn(&space) {
-                Ok(worker) => host.workers().reap(worker),
-                Err(_) => {
-                    pending.note(MuxEvent::Resync(space.clone()), Instant::now());
-                    pending.wait_until(retry);
-                }
+            if let Ok(worker) = host.spawn(&space) {
+                host.workers().reap(worker);
+            } else {
+                pending.note(MuxEvent::Resync(space.clone()), Instant::now());
+                pending.wait_until(retry);
             }
         }
     }

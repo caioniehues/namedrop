@@ -2404,10 +2404,14 @@ fn cli_exposes_all_features_and_keeps_management_out_of_delivery_permissions() {
         let mut frame = Vec::with_capacity(data.len() + 10);
         frame.push(0x81);
         if data.len() < 126 {
-            frame.push(data.len() as u8);
-        } else if data.len() <= usize::from(u16::MAX) {
+            frame.push(u8::try_from(data.len()).expect("checked above"));
+        } else if u16::try_from(data.len()).is_ok() {
             frame.push(126);
-            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            frame.extend_from_slice(
+                &u16::try_from(data.len())
+                    .expect("checked above")
+                    .to_be_bytes(),
+            );
         } else {
             frame.push(127);
             frame.extend_from_slice(&(data.len() as u64).to_be_bytes());

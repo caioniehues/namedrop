@@ -442,7 +442,10 @@ mod tests {
             let original = read_input(serialized.as_bytes()).unwrap();
             let oversized = serialized.replace(
                 "\"short\"",
-                &serde_json::to_string(&"x".repeat(MAX_INPUT_BYTES as usize + 100)).unwrap(),
+                &serde_json::to_string(
+                    &"x".repeat(usize::try_from(MAX_INPUT_BYTES).unwrap() + 100),
+                )
+                .unwrap(),
             );
             let bounded = read_input(oversized.as_bytes()).unwrap();
             assert_eq!(bounded.session_id, original.session_id);
@@ -474,7 +477,10 @@ mod tests {
         ] {
             assert!(read_input(value.to_string().as_bytes()).is_none());
         }
-        assert!(read_input(vec![b' '; MAX_INPUT_BYTES as usize + 1].as_slice()).is_none());
+        assert!(
+            read_input(vec![b' '; usize::try_from(MAX_INPUT_BYTES).unwrap() + 1].as_slice())
+                .is_none()
+        );
     }
 
     #[test]
@@ -485,7 +491,10 @@ mod tests {
         let first = json!({"type":"assistant", "sessionId":"test", "message":{"content":[{"type":"text","text":"old answer"}]}}).to_string();
         fs::write(
             &transcript,
-            format!("{first}\n{}\n", " ".repeat(MAX_INPUT_BYTES as usize)),
+            format!(
+                "{first}\n{}\n",
+                " ".repeat(usize::try_from(MAX_INPUT_BYTES).unwrap())
+            ),
         )
         .unwrap();
         let mut input = parse(

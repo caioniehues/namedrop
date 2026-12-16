@@ -287,7 +287,6 @@ impl Fixture {
                     "idle",
                     &MutationAttribution::new(ActorKind::Human, "synthetic-replacement", 100),
                 )
-                .map(|_| ())
             })
             .unwrap();
     }
@@ -408,6 +407,7 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    #[expect(clippy::unused_self, reason = "fixture helpers read alike as methods")]
     fn ns(&self) -> StateNamespace {
         StateNamespace::for_space("synthetic-socket", "synthetic-workspace")
     }
@@ -1879,7 +1879,7 @@ fn acknowledgement_refuses_open_foreign_and_unfinished_handoffs() {
             .unwrap_err()
             .contains("this Rex session")
     );
-    let _request = f.send(&id, "still-working", "worker");
+    let request = f.send(&id, "still-working", "worker");
     let resolved = f.handoff(
         "handoff.resolve",
         json!({"request_id":"resolve", "coordination_id":id,
@@ -1909,7 +1909,7 @@ fn acknowledgement_refuses_open_foreign_and_unfinished_handoffs() {
         .unwrap()
         .insert("worker".into(), "replacement-worker".into());
     f.drain();
-    assert_eq!(f.delivery(&_request["message_id"], "worker").1, "held");
+    assert_eq!(f.delivery(&request["message_id"], "worker").1, "held");
     assert!(
         execute_control_operation(
             "handoff.acknowledge",
@@ -3326,7 +3326,7 @@ fn a_message_addressed_only_to_its_author_is_refused() {
 /// restarted sub-lead resolved its coordination inside the post-adoption
 /// nudge's turn and ended that turn without the nudge's bound complete. The
 /// wake attempt then sat acknowledged with no disposition for five idle
-/// minutes, the report_to_human delivery stayed queued behind it, and once a
+/// minutes, the `report_to_human` delivery stayed queued behind it, and once a
 /// later prompt got things moving the wake settled with no disposition and
 /// Doctor kept ND-DELIVERY-003 for the rest of the run.
 #[test]
@@ -3568,7 +3568,7 @@ fn an_open_assignment_whose_worker_idles_past_the_grace_is_not_flagged_and_its_l
 }
 
 /// Sends one assignment and lets the worker's turn end without a reply: the
-/// delivery settles at 100 + 31_000 and the lead is idle.
+/// delivery settles at 100 + `31_000` and the lead is idle.
 fn worker_turn_ended_without_reply(f: &Fixture) -> Value {
     let id = f.begin();
     let a = f.send(&id, "first", "worker");

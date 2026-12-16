@@ -35,3 +35,28 @@ test-support = []
 
 [dev-dependencies]
 namedrop = { path = ".", features = ["test-support"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Pedantic lints that do not fit this crate. Each names why.
+# Store submodules extend `StateTransaction` through `use super::*` on purpose.
+wildcard_imports = "allow"
+# `scripts/check.sh` caps module size; functions split by job, never by line count.
+too_many_lines = "allow"
+# An application with `String` errors that already say what failed; the docs would repeat them.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# `assert!(x.is_empty())` reads better than `assert_eq!(x.as_slice(), [])` and keeps types inferable.
+assert_is_empty = "allow"
+# Owned arguments match what callers hand over; borrowing would churn signatures for no measured cost.
+needless_pass_by_value = "allow"
+# Local helper items sit next to their only use.
+items_after_statements = "allow"
+# Naming taste, not correctness.
+similar_names = "allow"
+many_single_char_names = "allow"
+struct_field_names = "allow"
+struct_excessive_bools = "allow"
+# Text building is not on a hot path; `format!` reads more plainly than `write!`.
+format_push_string = "allow"
+format_collect = "allow"

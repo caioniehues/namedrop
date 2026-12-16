@@ -54,7 +54,7 @@ pub fn module_text(launcher: &Path, state: &Path) -> Result<String, String> {
     for line in include_str!("rex_ui/module.lua").lines() {
         match line {
             "local NAMEDROP = __LAUNCHER__" => {
-                module.push_str(&format!("local NAMEDROP = {launcher}"))
+                module.push_str(&format!("local NAMEDROP = {launcher}"));
             }
             "local STATE = __STATE__" => module.push_str(&format!("local STATE = {state}")),
             "__ACTIONS__" => module.push_str(&actions),
@@ -210,6 +210,7 @@ fn shortcut_report(inspected: Option<Result<Value, String>>) -> Value {
 }
 
 /// Palette errors are plain text, including a failure returned as an envelope.
+#[must_use]
 pub fn error_line(error: &str) -> String {
     let decoded = serde_json::from_str::<Value>(error).ok();
     let message = decoded
@@ -239,6 +240,7 @@ pub fn server_start_endpoint(
 }
 
 /// The endpoint the local Rex server at `socket` names itself by.
+#[must_use]
 pub fn local_endpoint(socket: &Path) -> Option<Endpoint> {
     crate::mux::rex::local_endpoint(socket).ok()
 }

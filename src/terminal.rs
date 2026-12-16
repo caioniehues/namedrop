@@ -342,7 +342,7 @@ mod tests {
             let runtime = LifecycleRuntime {
                 state_directory: Path::new("/state"),
                 home_directory: None,
-                agent_config: Default::default(),
+                agent_config: crate::AgentConfigDirectories::default(),
                 cwd: Path::new("/repo"),
                 workspace_id: None,
                 current_pane_id: None,

@@ -77,6 +77,7 @@ pub enum Listing {
 /// surveys. A checkout survey also runs `worktree list --workspace` for each
 /// listed space whose listing names no checkout, which is left out here
 /// because the count depends on the world.
+#[must_use]
 pub fn listings(kind: ScopeKind, depth: Depth) -> &'static [Listing] {
     match (kind, depth) {
         (ScopeKind::Space, Depth::Spaces) => &[Listing::Space],
@@ -92,6 +93,7 @@ pub fn listings(kind: ScopeKind, depth: Depth) -> &'static [Listing] {
 }
 
 /// Whether `read` is a survey that runs `listing`.
+#[must_use]
 pub fn runs(read: &Read, listing: Listing) -> bool {
     matches!(read, Read::Survey { scope, depth } if listings(scope.kind(), *depth).contains(&listing))
 }
@@ -108,6 +110,7 @@ pub struct Takes {
 
 impl Takes {
     /// Neither `agent prompt` nor `pane report-metadata`, nor anything else.
+    #[must_use]
     pub fn nothing() -> Self {
         Self {
             input: Vec::new(),
@@ -117,17 +120,20 @@ impl Takes {
 
     /// `agent prompt` to any pane, and `pane report-metadata`, which carried
     /// a pane's identity and badges.
+    #[must_use]
     pub fn prompts_and_metadata() -> Self {
         Self::nothing()
             .input(|attempt| matches!(attempt.input, SentInput::Prompt(_)))
             .effect(|effect| matches!(effect, Effect::Identify { .. } | Effect::Badges { .. }))
     }
 
+    #[must_use]
     pub fn input(mut self, allow: impl Fn(&Attempt) -> bool + Send + Sync + 'static) -> Self {
         self.input.push(Box::new(allow));
         self
     }
 
+    #[must_use]
     pub fn effect(mut self, allow: impl Fn(&Effect) -> bool + Send + Sync + 'static) -> Self {
         self.effect.push(Box::new(allow));
         self
@@ -147,6 +153,7 @@ impl StrictSpace {
     ///
     /// When `mux` already answers only some surveys, as it does when it is a
     /// clone of another space's world.
+    #[must_use]
     pub fn new(mux: FakeMux, surveys: &[(ScopeKind, Depth)], takes: Takes) -> Self {
         Self {
             mux: mux.strict_reads().strict_surveys(surveys),

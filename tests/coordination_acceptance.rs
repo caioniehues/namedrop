@@ -99,6 +99,7 @@ impl Fixture {
         }
         f
     }
+    #[expect(clippy::unused_self, reason = "fixture helpers read alike as methods")]
     fn ns(&self) -> StateNamespace {
         StateNamespace::for_space("synthetic-socket", "synthetic-workspace")
     }
@@ -137,6 +138,7 @@ impl Fixture {
             _ => panic!("unexpected bound action {token}"),
         }
     }
+    #[expect(clippy::unused_self, reason = "fixture helpers read alike as methods")]
     fn bound(&self, envelope: &Value, token: &str) -> Value {
         envelope["control"]["tool"]["operations"]
             .as_array()
@@ -745,7 +747,7 @@ fn coordination_protocol_and_legacy_routes() {
         .filter(|o| o["token"] == "context.read")
         .cloned()
         .collect();
-    assert!(!reads.is_empty());
+    assert_ne!(reads, [] as [serde_json::Value; 0]);
     for action in reads {
         let data = context.execute("worker", action);
         assert!(data.to_string().contains("Synthetic boundary review"));
@@ -794,11 +796,11 @@ fn a_lead_that_reads_the_reply_and_goes_idle_is_checked_in_on_after_the_hold() {
     f.complete("lead", reply);
     f.status("lead", "idle");
     f.drain();
-    assert!(f.nudges().is_empty());
+    assert_eq!(f.nudges(), [] as [serde_json::Value; 0]);
 
     f.now.store(read_at + 600_000 - 1, Ordering::Relaxed);
     f.drain();
-    assert!(f.nudges().is_empty());
+    assert_eq!(f.nudges(), [] as [serde_json::Value; 0]);
 
     f.now.store(read_at + 600_000, Ordering::Relaxed);
     f.drain();

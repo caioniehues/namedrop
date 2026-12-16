@@ -87,7 +87,7 @@ fn read_ws_frame(stream: &mut UnixStream) -> io::Result<Option<Value>> {
     } else if len == 127 {
         let mut ext = [0u8; 8];
         stream.read_exact(&mut ext)?;
-        len = u64::from_be_bytes(ext) as usize;
+        len = usize::try_from(u64::from_be_bytes(ext)).expect("a test frame fits memory");
     }
     let mut mask = [0u8; 4];
     if masked {
@@ -114,10 +114,14 @@ fn write_ws_frame(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
     let mut frame = Vec::with_capacity(data.len() + 10);
     frame.push(0x81);
     if data.len() < 126 {
-        frame.push(data.len() as u8);
-    } else if data.len() <= u16::MAX as usize {
+        frame.push(u8::try_from(data.len()).expect("checked above"));
+    } else if u16::try_from(data.len()).is_ok() {
         frame.push(126);
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        frame.extend_from_slice(
+            &u16::try_from(data.len())
+                .expect("checked above")
+                .to_be_bytes(),
+        );
     } else {
         frame.push(127);
         frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
@@ -304,7 +308,7 @@ impl Fixture {
         self.command("/usr/bin/python3")
             .args([
                 "-c",
-                r#"
+                r"
 import errno, os, pty, subprocess, sys
 master, slave = pty.openpty()
 child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
@@ -321,7 +325,7 @@ try:
 finally:
     os.close(master)
 sys.exit(child.wait(timeout=10))
-"#,
+",
             ])
             .arg(crate::binary::namedrop_path())
             .arg("--plugin-state")
@@ -593,7 +597,7 @@ fn human_health_and_errors_preserve_failure_status_and_json_can_be_forced() {
     assert!(success(f.terminal(&["space", "pause"])).contains("Messages will wait"));
     let report = f.cli(&["doctor", "--human"]);
     assert_eq!(report.status.code(), Some(1));
-    assert!(report.stdout.is_empty());
+    assert_eq!(report.stdout, [] as [u8; 0]);
     let text = String::from_utf8(report.stderr).unwrap();
     assert!(
         text.contains("Namedrop needs attention") && text.contains("paused"),
@@ -607,7 +611,7 @@ fn human_health_and_errors_preserve_failure_status_and_json_can_be_forced() {
     assert!(success(f.terminal(&["doctor"])).contains("checks passed"));
     let invalid = f.cli(&["--human", "not-a-command"]);
     assert_eq!(invalid.status.code(), Some(64));
-    assert!(invalid.stdout.is_empty());
+    assert_eq!(invalid.stdout, [] as [u8; 0]);
     assert!(
         String::from_utf8(invalid.stderr)
             .unwrap()

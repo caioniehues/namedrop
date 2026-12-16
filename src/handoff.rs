@@ -157,7 +157,7 @@ where
             })
                 .collect::<Result<Vec<_>, crate::StoreError>>()?;
             let adoptable = tx.adoptable_coordinations(&namespace, &author)?;
-            json!({"handoffs":reports, "coordinations":coordinations, "adoptable":adoptable, "has_more":has_more, "next_offset":has_more.then_some(status.offset as u64 + status.limit as u64)})
+            json!({"handoffs":reports, "coordinations":coordinations, "adoptable":adoptable, "has_more":has_more, "next_offset":has_more.then_some(u64::from(status.offset) + u64::from(status.limit))})
         };
         Ok((result, author))
     }).map_err(|e| e.to_string())?;

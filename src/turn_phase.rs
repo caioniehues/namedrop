@@ -47,7 +47,7 @@ impl TurnEdge {
 }
 
 /// Sessions quiet for a week are pruned when new edges are recorded.
-const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const FORGET_AFTER: Duration = Duration::from_hours(168);
 
 /// Maximum bytes read from a single edge file (at most two `u64` timestamps).
 const MAX_EDGE_FILE_BYTES: u64 = 64;
@@ -124,12 +124,7 @@ fn forget_old(directory: &Path) {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if metadata.is_file()
-            && metadata
-                .modified()
-                .ok()
-                .is_some_and(|modified| modified < cutoff)
-        {
+        if metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < cutoff) {
             let _ = fs::remove_file(entry.path());
         }
     }

@@ -4,6 +4,7 @@ use crate::{
 use serde_json::Value;
 
 /// Presentation only: the original response and operation outcome remain intact.
+#[must_use]
 pub fn render_command_result_to_text(result: &CommandResult) -> String {
     render_command_result_to_text_within(result, None)
 }
@@ -526,6 +527,10 @@ fn is_empty(value: &Value) -> bool {
 }
 
 /// A context size as a person reads it: `310k`, or `1.2M` from a million.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "token counts are far below 2^53, and the text rounds to 0.1M"
+)]
 fn token_count(tokens: u64) -> String {
     if tokens >= 999_500 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
