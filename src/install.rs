@@ -347,10 +347,13 @@ fn prepare_integration_package(
                 agy_hooks_manifest(executable, state)?,
                 None,
             ));
+            let prefix = agy_command_prefix(executable, state)?;
+            files.push((AGY_RULES_FILE.to_owned(), agy_rules(&prefix), None));
             files.push((
-                AGY_RULES_FILE.to_owned(),
-                agy_rules(executable, state)?,
-                None,
+                "statusline".to_owned(),
+                include_str!("../integrations/agy-plugin/statusline")
+                    .replace("__NAMEDROP__", &prefix),
+                Some(0o700),
             ));
             files.push((AGY_SKILL_FILE.to_owned(), instructions, None));
             for (name, content) in SKILL_REFERENCES {
@@ -864,7 +867,7 @@ fn agy_hooks_manifest(executable: &Path, state_directory: &Path) -> Result<Strin
     ))
 }
 
-fn agy_rules(executable: &Path, state_directory: &Path) -> Result<String, String> {
+fn agy_command_prefix(executable: &Path, state_directory: &Path) -> Result<String, String> {
     let executable = executable.to_str().ok_or_else(|| {
         format!(
             "collaboration executable path is not valid UTF-8: {}",
@@ -877,15 +880,18 @@ fn agy_rules(executable: &Path, state_directory: &Path) -> Result<String, String
             state_directory.display()
         )
     })?;
-    let prefix = format!(
+    Ok(format!(
         "{} --plugin-state {}",
         shell_single_quote(executable),
         shell_single_quote(state_directory)
-    );
-    let base = include_str!("../integrations/agy-plugin/rules/AGENTS.md").trim_end();
-    Ok(format!(
-        "{base}\n\n## Installed CLI Prefix\n\nWhen invoking the CLI directly instead of MCP tools, use `{prefix}`.\n"
     ))
+}
+
+fn agy_rules(prefix: &str) -> String {
+    let base = include_str!("../integrations/agy-plugin/rules/AGENTS.md").trim_end();
+    format!(
+        "{base}\n\n## Installed CLI Prefix\n\nWhen invoking the CLI directly instead of MCP tools, use `{prefix}`.\n"
+    )
 }
 
 fn pi_manifest() -> String {
@@ -1377,6 +1383,7 @@ mod tests {
                     assert!(dir.join(AGY_MANIFEST_FILE).is_file());
                     assert!(dir.join(AGY_MCP_CONFIG_FILE).is_file());
                     assert!(dir.join(AGY_HOOKS_FILE).is_file());
+                    assert!(dir.join("statusline").is_file());
                     assert!(dir.join(AGY_RULES_FILE).is_file());
                     assert!(dir.join(AGY_SKILL_FILE).is_file());
                     for (name, _) in SKILL_REFERENCES {

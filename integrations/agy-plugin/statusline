@@ -1,0 +1,6 @@
+#!/bin/sh
+[ -n "$REX_BLOCK" ] || exit 0
+exec 2>/dev/null
+NAMEDROP_REX_TIMEOUT_MS=250 __NAMEDROP__ address list </dev/null |
+  jq -jr --arg pane "$REX_BLOCK" '.data[] | select(.pane_id == $pane and .alias != null and .retired != true) | "@" + .alias + " "'
+exit 0

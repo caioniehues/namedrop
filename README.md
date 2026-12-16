@@ -61,6 +61,10 @@ Ask @reviewer to check the retry logic and @build to run cargo test.
 
 ### Native `agy` Plugin (`integrations/agy-plugin/`)
 
+- To show your pane name, install `jq` and run `/statusline ~/.gemini/config/plugins/namedrop/statusline` in agy.
+  If you already use a [status line command](https://antigravity.google/docs/cli/statusline/), put both commands in a shell script instead.
+  Run `~/.gemini/config/plugins/namedrop/statusline` first, then your existing command. Namedrop leaves stdin for the next command.
+  Set `/statusline` to the script path so Usage Monitor does not overwrite the combined command at startup.
 - Exposes the built-in zero-dependency Rust stdio MCP server (`namedrop mcp`, JSON-RPC 2.0, MCP `2024-11-05`) in `mcp_config.json`.
 - Installs strict protojson camelCase hooks (`hooks.json`):
   - **`SessionStart`** — binds `conversationId` + `$REX_BLOCK`, resets shown-roster memory, and injects session policy plus owed-delivery notices via `injectSteps`.
