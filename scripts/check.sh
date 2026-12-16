@@ -6,6 +6,11 @@
 #   sh scripts/check.sh --static-only Fmt, pi typecheck, mirrors, static rules (pre-commit)
 set -eu
 
+# Git hooks export GIT_DIR and friends. Tests that run git in temp repos would
+# inherit them and commit into this repository, so drop them before anything runs.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
 MODE="full"
 case "${1:-}" in
   "") ;;
