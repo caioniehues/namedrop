@@ -1124,11 +1124,6 @@ fn run_context_hook(
     }
     let home::HookHome { location, .. } = home::context_hook(state_directory, &input, inherited);
     namedrop::forget_shown_roster(&input, state_directory);
-    namedrop::record_hook_run(
-        &input,
-        state_directory,
-        env::var_os("PLUGIN_ROOT").as_deref().map(Path::new),
-    );
     let output = with_runtime_at(state_directory, inherited, |runtime| {
         Ok(execute(&input, runtime))
     })

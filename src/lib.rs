@@ -14,7 +14,6 @@ mod groups;
 mod handoff;
 mod health;
 mod hook;
-mod hook_runs;
 mod install;
 mod integration;
 pub mod ipc;
@@ -59,7 +58,6 @@ pub use health::{
     request_doctor_assistance,
 };
 pub use hook::{MESSAGE_SENT, execute_session_start_hook, execute_user_prompt_submit_hook};
-pub use hook_runs::record_hook_run;
 pub use install::{
     AgentConfigDirectories, InheritedDirectories, install_integration_package, package_directory,
 };
