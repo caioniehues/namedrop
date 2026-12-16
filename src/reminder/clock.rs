@@ -46,7 +46,7 @@ fn pending(state: &Path, now: u64, startup: bool) -> Result<Pending, String> {
         .map_err(|e| e.to_string())?;
     let summary = connection.query_row(
         "SELECT count(*),min(CASE WHEN state='scheduled' THEN due_at_ms END),min(session_socket_id) FROM reminders INDEXED BY reminders_pending WHERE state IN ('scheduled','awaiting_delivery')",
-        [], |r| Ok(Pending { count:u64::from(r.get::<_,u32>(0)?), next_due_at_ms:r.get::<_,Option<i64>>(1)?.map(|n|n as u64), socket:r.get(2)?, ..Pending::default() })
+        [], |r| Ok(Pending { count:u64::from(r.get::<_,u32>(0)?), next_due_at_ms:r.get::<_,Option<i64>>(1)?.and_then(|n|u64::try_from(n).ok()), socket:r.get(2)?, ..Pending::default() })
     );
     let mut plan = match summary {
         Ok(plan) => plan,
@@ -60,7 +60,7 @@ fn pending(state: &Path, now: u64, startup: bool) -> Result<Pending, String> {
     if plan.next_due_at_ms.is_some_and(|at| at <= now) {
         let mut statement = connection.prepare("SELECT DISTINCT session_socket_id,worktree_id FROM reminders WHERE state='scheduled' AND due_at_ms<=?1").map_err(|e|e.to_string())?;
         plan.due = statement
-            .query_map([now as i64], |r| {
+            .query_map([i64::try_from(now).unwrap_or(i64::MAX)], |r| {
                 Ok(crate::StateNamespace::for_space(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -91,6 +91,7 @@ fn wait_ms(plan: &Pending, now: u64) -> u64 {
         .map_or(30_000, |at| at.saturating_sub(now).clamp(100, 30_000))
 }
 
+#[must_use]
 pub fn pending_count(state: &Path) -> u64 {
     pending(state, 0, false).map_or(0, |p| p.count)
 }
@@ -98,6 +99,7 @@ pub fn pending_count(state: &Path) -> u64 {
 /// Whether a clock holds the lock. The probe asks for it shared, which only a
 /// clock's exclusive hold refuses, so a clock that starts during a probe can
 /// tell the probe from another clock.
+#[must_use]
 pub fn clock_running(state: &Path) -> bool {
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
@@ -207,7 +209,7 @@ pub fn run_clock(state: &Path, socket: &str) -> Result<(), String> {
                         state,
                         &crate::mux::Endpoint::parse(&ns.session_socket_id),
                         Budget::ADAPTER_DEFAULT,
-                        Default::default(),
+                        std::sync::Arc::default(),
                     )
                 },
                 &mut catch_up,

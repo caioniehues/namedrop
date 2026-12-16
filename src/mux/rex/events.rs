@@ -85,7 +85,7 @@ impl Wake {
             let timeout =
                 libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
             // SAFETY: one live pollfd for a descriptor this owns.
-            unsafe { libc::poll(&mut fd, 1, timeout) };
+            unsafe { libc::poll(&raw mut fd, 1, timeout) };
         }
         self.is_set()
     }
@@ -425,13 +425,13 @@ impl Pending {
     pub(crate) fn note(&mut self, event: MuxEvent, now: Instant) {
         self.stamp(now);
         let space = event.space().clone();
-        let queue = match self.spaces.iter_mut().find(|(known, _)| *known == space) {
-            Some((_, queue)) => queue,
-            None => {
+        let queue =
+            if let Some((_, queue)) = self.spaces.iter_mut().find(|(known, _)| *known == space) {
+                queue
+            } else {
                 self.spaces.push((space, Vec::new()));
                 &mut self.spaces.last_mut().expect("just pushed").1
-            }
-        };
+            };
         if queue
             .iter()
             .any(|queued| matches!(queued, MuxEvent::SpaceClosed(_)))

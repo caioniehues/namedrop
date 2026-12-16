@@ -49,6 +49,7 @@ pub struct DiscoveredPane {
 }
 
 impl DiscoveredPane {
+    #[must_use]
     pub fn agent_session_id(&self) -> Option<&AgentSessionId> {
         self.agent
             .as_ref()
@@ -79,12 +80,14 @@ impl DiscoveredPane {
 
     /// Whether the multiplexer names the agent running here. A pane that
     /// reports only a session is still an agent pane, but it names no agent.
+    #[must_use]
     pub fn reports_kind(&self) -> bool {
         self.agent
             .as_ref()
             .is_some_and(|agent| agent.kind != AgentKind::Unreported)
     }
 
+    #[must_use]
     pub fn occupant_label(&self) -> Option<&str> {
         self.agent.as_ref()?.label.as_deref()
     }
@@ -97,6 +100,7 @@ impl DiscoveredPane {
 
     /// The facts discovery keeps, for an effect that names its pane. It keeps
     /// neither the viewport rows nor whether a session was reported.
+    #[must_use]
     pub fn facts(&self) -> PaneFacts {
         PaneFacts {
             id: PaneId::new(&self.pane_id),
@@ -992,6 +996,10 @@ fn space_closed<M, C, I>(
     }))
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every event handler returns the same Result for the event match"
+)]
 fn pane_appeared<M, C, I>(
     store: &mut StateStore,
     runtime: &LifecycleRuntime<'_, M, C, I>,
@@ -1537,7 +1545,7 @@ fn apply_managed_tab_label(
                 else {
                     return Ok(());
                 };
-                label.managed_label = desired_label.to_owned();
+                desired_label.clone_into(&mut label.managed_label);
                 label.pending_label = None;
                 transaction.put_managed_tab_label(namespace, &label)
             });

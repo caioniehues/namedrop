@@ -175,7 +175,7 @@ impl StateTransaction<'_> {
         self.transaction
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM coordinations WHERE session_socket_id=?1 AND worktree_id=?2 AND owner_address_id=?3 AND owner_session_id=?4 AND request_id=?5)",
-                params![ns.session_socket_id,ns.space_id.as_str(),caller.address_id.as_str(),caller.agent_session_id.as_ref().map(|s|s.as_str()),request_id],
+                params![ns.session_socket_id,ns.space_id.as_str(),caller.address_id.as_str(),caller.agent_session_id.as_ref().map(crate::AgentSessionId::as_str),request_id],
                 |r| r.get::<_, bool>(0),
             )
             .map_err(StoreError::from)
@@ -245,7 +245,10 @@ impl StateTransaction<'_> {
                     ns.session_socket_id,
                     ns.space_id.as_str(),
                     caller.address_id.as_str(),
-                    caller.agent_session_id.as_ref().map(|s| s.as_str())
+                    caller
+                        .agent_session_id
+                        .as_ref()
+                        .map(crate::AgentSessionId::as_str)
                 ],
                 |r| {
                     Ok(json!({

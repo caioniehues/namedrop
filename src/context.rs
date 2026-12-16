@@ -435,18 +435,9 @@ where
             return Err(error);
         }
     };
-    let pane_id = runtime.current_pane_id.ok_or_else(|| {
-        runtime
-            .mux
-            .endpoint()
-            .kind
-            .text(
-                "the current Herdr pane is required for snapshot publication",
-                "the current Rex pane is required for snapshot publication",
-                "the current Herdr app pane is required for snapshot publication",
-            )
-            .to_owned()
-    })?;
+    let pane_id = runtime
+        .current_pane_id
+        .ok_or_else(|| "the current Rex pane is required for snapshot publication".to_owned())?;
     let attribution = MutationAttribution::new(
         ActorKind::AgentSession,
         "current-agent-session",
@@ -741,11 +732,9 @@ where
         .transaction(|transaction| {
             let reader = if invocation == ContextInvocation::AgentSession {
                 let pane_id = runtime.current_pane_id.ok_or_else(|| {
-                    StoreError::invalid_input(runtime.mux.endpoint().kind.text(
-                        "the current Herdr pane is required for context inspection",
+                    StoreError::invalid_input(
                         "the current Rex pane is required for context inspection",
-                        "the current Herdr app pane is required for context inspection",
-                    ))
+                    )
                 })?;
                 Some(registered_current_address(
                     transaction,
@@ -894,11 +883,9 @@ where
         .transaction(|transaction| {
             let reader = if invocation == ContextInvocation::AgentSession {
                 let pane_id = runtime.current_pane_id.ok_or_else(|| {
-                    StoreError::invalid_input(runtime.mux.endpoint().kind.text(
-                        "the current Herdr pane is required for Agent Session context reads",
+                    StoreError::invalid_input(
                         "the current Rex pane is required for Agent Session context reads",
-                        "the current Herdr app pane is required for Agent Session context reads",
-                    ))
+                    )
                 })?;
                 Some(registered_current_address(
                     transaction,
@@ -1782,7 +1769,7 @@ fn sweep_context_pin_refs(worktree: &Path, store: &mut StateStore) {
 /// flight. A pin ref is written before the publish's store transaction
 /// commits, so a fresh ref with no grants is indistinguishable from live work;
 /// sweeping it would leave an active grant pointing at a gc-prunable commit.
-const CONTEXT_PIN_SWEEP_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const CONTEXT_PIN_SWEEP_GRACE: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// True when a pin ref with no stored grants is young enough to belong to an
 /// uncommitted publish. Judged by the loose ref file's age; a missing loose

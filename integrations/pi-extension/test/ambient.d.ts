@@ -62,11 +62,13 @@ declare module "node:path" {
   export function resolve(...paths: string[]): string;
   export function dirname(p: string): string;
   export function basename(p: string, suffix?: string): string;
+  export function isAbsolute(p: string): boolean;
   const pathDefault: {
     join: typeof join;
     resolve: typeof resolve;
     dirname: typeof dirname;
     basename: typeof basename;
+    isAbsolute: typeof isAbsolute;
   };
   export default pathDefault;
 }
@@ -77,6 +79,7 @@ declare module "node:fs" {
   export function writeFileSync(p: string, data: string | Uint8Array, encoding?: string): void;
   export function mkdirSync(p: string, options?: { recursive?: boolean; mode?: number }): string | undefined;
   export function mkdtempSync(prefix: string): string;
+  export function chmodSync(p: string, mode: number): void;
   export function rmSync(p: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function unlinkSync(p: string): void;
   export function statSync(p: string): { mode: number; isFile(): boolean; isDirectory(): boolean; isSocket(): boolean };
@@ -86,6 +89,7 @@ declare module "node:fs" {
     writeFileSync: typeof writeFileSync;
     mkdirSync: typeof mkdirSync;
     mkdtempSync: typeof mkdtempSync;
+    chmodSync: typeof chmodSync;
     rmSync: typeof rmSync;
     unlinkSync: typeof unlinkSync;
     statSync: typeof statSync;
@@ -121,6 +125,16 @@ declare module "node:child_process" {
       detached?: boolean;
     },
   ): ChildProcess;
+  export function execFileSync(
+    file: string,
+    args: readonly string[],
+    options: {
+      env?: NodeJS.ProcessEnv;
+      encoding: "utf8";
+      stdio?: ReadonlyArray<"ignore" | "pipe" | "inherit">;
+      timeout?: number;
+    },
+  ): string;
 }
 
 declare module "node:net" {
@@ -200,6 +214,11 @@ declare module "node:assert/strict" {
       error?: RegExp | ((err: unknown) => boolean) | Record<string, unknown>,
       message?: string | Error,
     ): Promise<void>;
+    throws(
+      block: () => unknown,
+      error?: RegExp | ((err: unknown) => boolean) | Record<string, unknown>,
+      message?: string | Error,
+    ): void;
     fail(message?: string | Error): never;
   };
   export default assertStrict;

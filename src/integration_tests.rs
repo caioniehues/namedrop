@@ -75,7 +75,7 @@ fn delivery_guidance_quotes_shell_sensitive_arguments_and_preserves_safe_tokens(
         "has'apostrophe".to_owned(),
         format!("$(touch '{}')", marker.display()),
         "a;b".to_owned(),
-        "".to_owned(),
+        String::new(),
     ];
     let tool = json!({"executable":executable,"environment":{},"input_flag":"--input-json","operations":[{"token":"send","argv":argv,"input":{}}]});
     let guidance = guidance_of(&json!({"tool": tool})).unwrap();

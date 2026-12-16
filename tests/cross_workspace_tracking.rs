@@ -368,16 +368,14 @@ fn restart(fixture: &Fixture, workspace: &str, alias: &str, pane: &str, session:
     StateStore::open(&fixture.state)
         .unwrap()
         .transaction(|transaction| {
-            transaction
-                .observe_agent_session(
-                    &StateNamespace::for_space("socket-a", workspace),
-                    &format!("observation-{session}"),
-                    &PaneAddressId::new(address_id(workspace, alias)),
-                    &AgentSessionId::new(session),
-                    "idle",
-                    &MutationAttribution::new(ActorKind::Human, "test", 60),
-                )
-                .map(|_| ())
+            transaction.observe_agent_session(
+                &StateNamespace::for_space("socket-a", workspace),
+                &format!("observation-{session}"),
+                &PaneAddressId::new(address_id(workspace, alias)),
+                &AgentSessionId::new(session),
+                "idle",
+                &MutationAttribution::new(ActorKind::Human, "test", 60),
+            )
         })
         .unwrap();
     fixture.register(workspace, alias, pane);
@@ -825,10 +823,10 @@ fn a_remote_worker_whose_turn_ended_without_a_reply_holds_the_nudge_until_it_sta
     };
 
     assert_eq!(lead_drain(&fixture), Some(settled_at + 600_000));
-    assert!(nudges(&fixture).is_empty());
+    assert_eq!(nudges(&fixture), [] as [serde_json::Value; 0]);
     fixture.advance(600_000 - 1);
     assert_eq!(lead_drain(&fixture), Some(settled_at + 600_000));
-    assert!(nudges(&fixture).is_empty());
+    assert_eq!(nudges(&fixture), [] as [serde_json::Value; 0]);
 
     fixture.advance(1);
     assert_eq!(lead_drain(&fixture), None);

@@ -50,7 +50,7 @@ Ask @reviewer to check the retry logic and @build to run cargo test.
 
 ### Native `pi` Extension (`integrations/pi-extension/`)
 
-- Connects over a local Unix-socket NDJSON IPC transport at `<state>/ipc.sock` (mode `0600`), hosted by `namedrop rex bridge`.
+- Connects over a local Unix-socket NDJSON IPC transport at `<state>/ipc-<endpoint>.sock` (mode `0600`), hosted by `namedrop rex bridge`.
 - Pushes incoming deliveries directly via `pi.sendMessage({ triggerTurn: true, deliverAs: "followUp" | "steer" })` — **zero PTY pasting and zero prompt-box scraping**.
 - Intercepts column-0 `@mention` / `#session @mention` prompts in the `input` event before the local model runs.
 - Injects once-per-session collaboration policy and unseen roster deltas via `before_agent_start`.

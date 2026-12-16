@@ -19,7 +19,7 @@ impl Read for Pipe {
         };
         let position = self.from_server.position();
         if position < from {
-            let end = buffer.len().min((from - position) as usize);
+            let end = buffer.len().min(usize::try_from(from - position).unwrap());
             return self.from_server.read(&mut buffer[..end]);
         }
         self.timed_out = !self.timed_out;
@@ -48,10 +48,10 @@ impl Write for Pipe {
 fn frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = vec![u8::from(fin) << 7 | opcode];
     match payload.len() {
-        length @ 0..=125 => frame.push(length as u8),
+        length @ 0..=125 => frame.push(u8::try_from(length).unwrap()),
         length @ 126..=0xFFFF => {
             frame.push(126);
-            frame.extend_from_slice(&(length as u16).to_be_bytes());
+            frame.extend_from_slice(&u16::try_from(length).unwrap().to_be_bytes());
         }
         length => {
             frame.push(127);
@@ -93,7 +93,7 @@ fn client_frames(socket: &WebSocket<Pipe>) -> Vec<(u8, Vec<u8>, u8, [u8; 4])> {
             126 => (4, usize::from(u16::from_be_bytes([rest[2], rest[3]]))),
             127 => (
                 10,
-                u64::from_be_bytes(rest[2..10].try_into().unwrap()) as usize,
+                usize::try_from(u64::from_be_bytes(rest[2..10].try_into().unwrap())).unwrap(),
             ),
             length => (2, usize::from(length)),
         };
@@ -159,7 +159,7 @@ fn an_answer_that_is_not_an_upgrade_to_the_subprotocol_is_refused() {
         match socket.upgrade() {
             Err(WsError::Protocol(error)) => assert_eq!(error, said),
             Err(error) => panic!("{answer:?}: {error:?}"),
-            Ok(_) => panic!("{answer:?} was taken for an upgrade"),
+            Ok(()) => panic!("{answer:?} was taken for an upgrade"),
         }
     }
     let cut = Pipe {

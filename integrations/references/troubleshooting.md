@@ -23,7 +23,7 @@ When assisting on Doctor output:
 | `ND-INTEGRATION-002` | `notice` | `~/.config/namedrop/state-directory` differs from the state dir baked into hooks/MCP config. | Activate Namedrop or rerun `sh scripts/install.sh` to rewrite them together. |
 | `ND-INTEGRATION-003` | `blocked` | Installed hook wrapper lacks `NAMEDROP_HOOK_RUNTIME`. | Activate Namedrop or rerun `sh scripts/install.sh`, then restart the agent. |
 | `ND-SESSION-001` | `blocked` | `@alias` disconnected (agent restarted or unregistered). | Reconnect with `namedrop name @alias` in its pane. |
-| `ND-SESSION-002` | `blocked` | No session identity recorded yet in `<state>/rex/sessions/` for a `pi`/`agy` pane. | For `pi`, verify `ipc.sock` + live bridge (re-sends `hello` on reconnect). For `agy`, submit one prompt; if still missing, verify flat `hooks.json` via `namedrop install --yes` and restart `agy`. |
+| `ND-SESSION-002` | `blocked` | No session identity recorded yet in `<state>/rex/sessions/` for a `pi`/`agy` pane. | For `pi`, verify `ipc-<endpoint>.sock` + live bridge (re-sends `hello` on reconnect). For `agy`, submit one prompt; if still missing, verify flat `hooks.json` via `namedrop install --yes` and restart `agy`. |
 | `ND-SESSION-004` | `blocked` | Refused to bind agent session in a Rex block (see refusal causes below). | Launch `pi` or `agy` directly as the block's foreground program, then submit one prompt. |
 | `ND-ADDRESS-001` | `notice` | `@alias` collaboration is disabled. | Enable via `Ctrl+Alt+N m` or `namedrop address enable --input-json '{"address_id":"<id>"}'`. |
 | `ND-ADDRESS-002` | `blocked` | Mention name's pane binding is ambiguous. | Human decision: rebind the mention name (`address.bind`). |
@@ -83,8 +83,8 @@ Additional thread controls: `namedrop thread pause`, `namedrop thread resume`, a
 ## IPC Socket, Bridge, and Systemd Socket Checks
 
 1. **`pi` shows `disconnected` in `/namedrop status`:**
-   - Run `/namedrop doctor` inside `pi` to verify `REX_BLOCK`, `<state>/ipc.sock` presence, and IPC round-trip latency.
-   - Verify the socket exists at `<state>/ipc.sock` (default `~/.local/state/namedrop/ipc.sock`, mode `0600`).
+   - Run `/namedrop doctor` inside `pi` to verify `REX_BLOCK`, `<state>/ipc-<endpoint>.sock` presence, and IPC round-trip latency.
+   - Verify the socket exists at `<state>/ipc-<endpoint>.sock` (mode `0600`; `namedrop rex ipc-socket` prints the exact path for this pane's Rex server).
    - `namedrop rex bridge` starts automatically when Rex loads `namedrop.lua` (`namedrop rex ensure --from-server`) or from inside a Rex pane (`namedrop rex ensure`), and exits after 2 minutes if the Rex server disappears or `<state>/rex-bridge/<sha256>.lock` is removed.
    - On Linux, verify the running bridge is not pinned to a `(deleted)` executable (`readlink -f /proc/<pid>/exe`) with undrained `pending-*` files under `<state>/agent-status-reconciliation/`. Running `namedrop install --yes` (or `sh scripts/install.sh`) restarts a stale bridge automatically.
 2. **Linux systemd socket activation (`ND-INSPECT-001`):**

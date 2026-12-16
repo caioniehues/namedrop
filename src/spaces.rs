@@ -23,6 +23,7 @@ impl WorkspaceLabel {
         (label.0 != "all").then_some(label)
     }
 
+    #[must_use]
     pub fn from_herdr(label: &str) -> Self {
         let mut folded = String::new();
         let mut separator = false;
@@ -40,6 +41,7 @@ impl WorkspaceLabel {
         Self(folded.chars().take(MAX_LABEL_CHARS).collect())
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -68,12 +70,12 @@ fn is_label_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
-pub(crate) struct HerdrWorkspaces<'a, E> {
+pub(crate) struct RexWorkspaces<'a, E> {
     mux: &'a E,
     listed: std::cell::OnceCell<Vec<crate::lifecycle::ListedWorkspace>>,
 }
 
-impl<'a, E: crate::mux::MuxRead> HerdrWorkspaces<'a, E> {
+impl<'a, E: crate::mux::MuxRead> RexWorkspaces<'a, E> {
     pub(crate) fn new(mux: &'a E) -> Self {
         Self {
             mux,
@@ -140,7 +142,7 @@ impl SpaceEntry {
 impl SpaceDirectory {
     pub(crate) fn load<E: crate::mux::MuxRead>(
         store: &mut crate::StateStore,
-        workspaces: &HerdrWorkspaces<'_, E>,
+        workspaces: &RexWorkspaces<'_, E>,
         socket: &str,
         here: &SpaceId,
         run: &RecipientRun,
@@ -479,7 +481,7 @@ impl RoutePlan {
 
 pub(crate) fn route<E: crate::mux::MuxRead>(
     store: &mut crate::StateStore,
-    workspaces: &HerdrWorkspaces<'_, E>,
+    workspaces: &RexWorkspaces<'_, E>,
     namespace: &StateNamespace,
     (author, in_reply_to): (&crate::PaneAddressId, Option<&crate::MessageId>),
     run: &RecipientRun,

@@ -96,10 +96,14 @@ fn send_ws_frame(stream: &mut UnixStream, opcode: u8, payload: &[u8]) -> io::Res
     let mut frame = Vec::with_capacity(10 + payload.len());
     frame.push(0x80 | opcode);
     if payload.len() < 126 {
-        frame.push(payload.len() as u8);
-    } else if payload.len() <= usize::from(u16::MAX) {
+        frame.push(u8::try_from(payload.len()).expect("checked above"));
+    } else if u16::try_from(payload.len()).is_ok() {
         frame.push(126);
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(
+            &u16::try_from(payload.len())
+                .expect("checked above")
+                .to_be_bytes(),
+        );
     } else {
         frame.push(127);
         frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());

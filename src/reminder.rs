@@ -59,7 +59,6 @@ pub(crate) enum Repeat {
 impl Repeat {
     pub(crate) fn next(&self, ordinal: u32, delivered_at_ms: u64) -> Option<u64> {
         match *self {
-            Self::Once => None,
             Self::Count { interval_ms, total } if ordinal < total => {
                 delivered_at_ms.checked_add(interval_ms)
             }
@@ -104,7 +103,11 @@ pub(crate) fn validate_input(input: Value) -> Result<SetInput, String> {
     if input.delay.is_some() == input.at.is_some() {
         return Err("provide exactly one of in or at".into());
     }
-    if input.request_id.as_ref().is_some_and(|s| s.is_empty()) {
+    if input
+        .request_id
+        .as_ref()
+        .is_some_and(std::string::String::is_empty)
+    {
         return Err("request_id must not be empty".into());
     }
     Ok(input)
@@ -225,7 +228,7 @@ fn timestamp_ms(value: &str) -> Result<u64, String> {
         31,
     ];
     if !(1..=12).contains(&month)
-        || !(1..=days[(month - 1) as usize]).contains(&day)
+        || !(1..=days[usize::try_from(month - 1).expect("month is 1..=12 here")]).contains(&day)
         || hour > 23
         || minute > 59
         || second > 59
@@ -273,7 +276,7 @@ fn timestamp_ms(value: &str) -> Result<u64, String> {
     let yoe = y - era * 400;
     let mp = month + if month > 2 { -3 } else { 9 };
     let days =
-        era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719468;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719_468;
     u64::try_from((days * 86400 + hour * 3600 + minute * 60 + second - offset) * 1000 + fraction)
         .map_err(|_| invalid())
 }

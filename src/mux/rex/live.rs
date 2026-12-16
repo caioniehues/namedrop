@@ -334,7 +334,7 @@ fn mux_connect_surveys_a_scratch_server_through_a_rex_endpoint() {
         &state,
         &endpoint,
         Budget::ADAPTER_DEFAULT,
-        Default::default(),
+        std::sync::Arc::default(),
     )
     .unwrap();
     assert_eq!(mux.endpoint(), &endpoint);

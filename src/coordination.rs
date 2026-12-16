@@ -118,11 +118,7 @@ fn execute_inner<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGenerator>(
     let ns = discovered.namespace(runtime.session_socket_id);
     let pane = runtime
         .current_pane_id
-        .ok_or(runtime.mux.endpoint().kind.text(
-            "the current Herdr pane is required",
-            "the current Rex pane is required",
-            "the current Herdr app pane is required",
-        ))?;
+        .ok_or("the current Rex pane is required")?;
     let mut store = StateStore::open(runtime.state_directory).map_err(|e| e.to_string())?;
     let response = store
         .transaction(|tx| {
@@ -197,7 +193,7 @@ fn execute_inner<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGenerator>(
     Ok(response)
 }
 
-/// Validate and persist alongside append_message, in the same transaction. No
+/// Validate and persist alongside `append_message`, in the same transaction. No
 /// transport acknowledgement changes work state; only these explicit actions do.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track_message<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGenerator>(
@@ -294,7 +290,7 @@ pub(crate) fn track_message<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGen
                     if a["coordination_id"].as_str() != Some(coordination.as_str())
                         || a["recipient_address_id"].as_str() != Some(recipient.address_id.as_str())
                         || a["recipient_session_id"].as_str()
-                            != session.as_ref().map(|s| s.as_str())
+                            != session.as_ref().map(super::domain::AgentSessionId::as_str)
                     {
                         return Err(StoreError::invalid_input(
                             "assignment continuation must retain its coordination and exact recipient session",
@@ -372,7 +368,7 @@ pub(crate) fn track_message<M: crate::mux::Mux, C: crate::Clock, I: crate::IdGen
 
 /// A worker's tracked reply as the lead's workspace judges it. A reply in the
 /// lead's workspace and one from another workspace are built differently and
-/// judged by the one record_worker_reply, so the rules and their errors exist
+/// judged by the one `record_worker_reply`, so the rules and their errors exist
 /// once.
 struct WorkerReply {
     home: StateNamespace,
@@ -470,7 +466,11 @@ fn record_worker_reply(
     let assignment = tx.coordination_assignment(home, &reply.link.assignment_id)?;
     if assignment["recipient_address_id"].as_str()
         != reply.worker.as_ref().map(crate::PaneAddressId::as_str)
-        || assignment["recipient_session_id"].as_str() != reply.session.as_ref().map(|s| s.as_str())
+        || assignment["recipient_session_id"].as_str()
+            != reply
+                .session
+                .as_ref()
+                .map(super::domain::AgentSessionId::as_str)
     {
         return Err(StoreError::invalid_input(
             "work outcome requires the assignment's exact recipient session",
@@ -530,14 +530,7 @@ fn require_live_recipient(
     let discovered = live.of(&ns.space_id).ok_or_else(|| {
         StoreError::invalid_input(format!(
             "Namedrop could not read the panes of @{}'s {}; retry the send",
-            address.alias,
-            crate::mux::Endpoint::parse(&ns.session_socket_id)
-                .kind
-                .text(
-                    "workspace from Herdr",
-                    "session from Rex",
-                    "space from Herdr app"
-                )
+            address.alias, "session from Rex"
         ))
     })?;
     let current = crate::context::registered_current_address(tx, ns, &binding.pane_id, discovered)?;

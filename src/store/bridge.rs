@@ -7,7 +7,7 @@
 use super::*;
 use crate::{SpaceId, WorkspaceLabel};
 
-pub(super) const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r"
 CREATE TABLE space_envoys (
     session_socket_id TEXT NOT NULL,
     worktree_id TEXT NOT NULL,
@@ -46,9 +46,9 @@ CREATE TABLE bridged_threads (
     FOREIGN KEY (session_socket_id, worktree_id, thread_id)
         REFERENCES collaboration_threads (session_socket_id, worktree_id, thread_id)
 );
-"#;
+";
 
-pub(super) const DELIVERY_SEATS_SCHEMA: &str = r#"
+pub(super) const DELIVERY_SEATS_SCHEMA: &str = r"
 -- An envoy delivery settles when its copy is forwarded; the copy's own
 -- delivery carries the real progress. Every other delivery is its own seat.
 CREATE VIEW delivery_seats AS
@@ -64,7 +64,7 @@ LEFT JOIN bridged_messages b
 LEFT JOIN mailbox_deliveries c
   ON c.session_socket_id = b.session_socket_id AND c.worktree_id = b.worktree_id
  AND c.message_id = b.message_id AND c.address_id = e.origin_address_id;
-"#;
+";
 
 const ENVOY_ROLE_ID: &str = "role-envoy";
 
@@ -139,7 +139,7 @@ impl StateTransaction<'_> {
         self.transaction.execute(
             "INSERT OR IGNORE INTO pane_roles (session_socket_id, worktree_id, role_id, name, description)
              VALUES (?1, ?2, 'role-envoy', 'envoy',
-                     'Stands in for a named agent in another Herdr workspace.')",
+                     'Stands in for a named agent in another Rex session.')",
             params,
         )?;
         let created = self.transaction.execute(
@@ -794,7 +794,7 @@ impl StateTransaction<'_> {
 
     /// Named agents bound to a live pane in this session's other activated
     /// workspaces, and how many workspaces hold them. Read from durable state
-    /// only, so a roster costs no Herdr command.
+    /// only, so a roster costs no Rex command.
     pub(crate) fn other_space_agents(
         &self,
         socket: &str,

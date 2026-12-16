@@ -589,8 +589,8 @@ impl Edit {
                 .map_err(|e| e.to_string())?;
             let written = file
                 .write_all(before)
-                .and_then(|_| file.set_permissions(fs::Permissions::from_mode(mode & 0o777)))
-                .and_then(|_| file.sync_all());
+                .and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode & 0o777)))
+                .and_then(|()| file.sync_all());
             if let Err(error) = written {
                 let _ = fs::remove_file(backup);
                 return Err(error.to_string());
@@ -610,13 +610,13 @@ impl Edit {
             .and_then(|mut file| {
                 let written = file
                     .write_all(&after)
-                    .and_then(|_| {
+                    .and_then(|()| {
                         file.set_permissions(fs::Permissions::from_mode(
                             mode.unwrap_or(0o600) & 0o777,
                         ))
                     })
-                    .and_then(|_| file.sync_all())
-                    .and_then(|_| fs::rename(&temporary, path));
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| fs::rename(&temporary, path));
                 let _ = fs::remove_file(&temporary);
                 written
             });
@@ -655,7 +655,11 @@ impl Edit {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let file = entry.file_name();
             if file.to_str().is_some_and(|file| {
-                file.starts_with(&prefix) && file.ends_with(".bak") && file < name
+                file.starts_with(&prefix)
+                    && std::path::Path::new(file)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bak"))
+                    && file < name
             }) && entry.file_type().is_ok_and(|t| t.is_file())
             {
                 let _ = fs::remove_file(entry.path());

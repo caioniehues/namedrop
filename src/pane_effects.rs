@@ -110,9 +110,11 @@ impl AcquireError {
     pub(crate) fn with_alias(self, alias: Option<&str>) -> Self {
         match (self, alias) {
             (Self::Fault(error), Some(alias))
-                if error
-                    .get_ref()
-                    .is_some_and(|error| error.is::<PrivateLockError>()) =>
+                if error.get_ref().is_some_and(
+                    <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
+                        PrivateLockError,
+                    >,
+                ) =>
             {
                 Self::Fault(io::Error::other(PrivateLockError(format!("@{alias}"))))
             }
@@ -184,10 +186,12 @@ impl<'lock> PaneInput<'lock> {
         }
     }
 
+    #[must_use]
     pub fn pane(&self) -> &PaneId {
         self.pane
     }
 
+    #[must_use]
     pub fn kind(&self) -> InputKind<'lock> {
         self.kind
     }
@@ -573,6 +577,10 @@ fn acquire_flock(fd: RawFd, timeout: Duration) -> Result<(), AcquireError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "tests reach the lock a gate holds only so it drops with the gate"
+)]
 mod tests {
     use super::*;
     use std::{
@@ -729,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "runs only as the child process its parent test spawns"]
     fn child_fixture() {
         let state = std::env::var_os("NAMEDROP_PANE_EFFECTS_TEST_STATE").expect("fixture state");
         let state = Path::new(&state);
@@ -872,9 +880,8 @@ mod tests {
             .join(gate.marker.to_str().unwrap().replace(".json", ".lock"));
         drop(gate);
         fs::hard_link(&lock, state.0.join("extra-link")).unwrap();
-        let error = match PaneEffects::acquire(&state.0, "socket", "w1:p3") {
-            Err(error) => error,
-            Ok(_) => panic!("hard-linked lock must be refused"),
+        let Err(error) = PaneEffects::acquire(&state.0, "socket", "w1:p3") else {
+            panic!("hard-linked lock must be refused")
         };
         assert_eq!(
             error.to_string(),

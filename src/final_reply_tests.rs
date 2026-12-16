@@ -45,7 +45,7 @@ fn tracked_template() -> Value {
     template
 }
 
-fn facts<'a>(kind: DeliveryKind, reply: Option<&'a Value>) -> DeliveryFacts<'a> {
+fn facts(kind: DeliveryKind, reply: Option<&Value>) -> DeliveryFacts<'_> {
     DeliveryFacts {
         kind,
         reply,
@@ -377,12 +377,7 @@ fn a_stop_settles_only_its_own_open_claim_and_explicit_settles_win() {
         ),
     ];
     for (claim, stop, settle, expected) in cases {
-        assert_eq!(
-            decide(claim, &stop, &settle),
-            expected,
-            "{}",
-            stop.text.text
-        );
+        assert_eq!(decide(claim, &stop, settle), expected, "{}", stop.text.text);
     }
     for state in [
         ClaimState::Left(LeaveReason::Held),
@@ -391,7 +386,7 @@ fn a_stop_settles_only_its_own_open_claim_and_explicit_settles_win() {
     ] {
         let claim = claim(reply_plan(), state);
         assert_eq!(
-            decide(&claim, &stop("prompt-1", "pong"), &none),
+            decide(&claim, &stop("prompt-1", "pong"), none),
             Verdict::Ignore
         );
     }
@@ -450,7 +445,7 @@ fn a_stop_settles_only_its_own_open_claim_and_explicit_settles_win() {
             Verdict::Leave(LeaveReason::Interrupted),
         ),
     ] {
-        assert_eq!(decide(&relayed, &stop, &settle), expected, "{settle:?}");
+        assert_eq!(decide(&relayed, &stop, settle), expected, "{settle:?}");
     }
     let waiting = SettleFacts {
         waiting: true,
@@ -468,7 +463,7 @@ fn a_stop_settles_only_its_own_open_claim_and_explicit_settles_win() {
             (stop("prompt-1", "Asked @claude."), waiting),
         ] {
             assert_eq!(
-                decide(&no_reply, &stop, &settle),
+                decide(&no_reply, &stop, settle),
                 Verdict::Settle(Settlement::NoReply),
                 "{case:?}"
             );
@@ -495,7 +490,7 @@ fn a_long_final_message_is_cut_with_a_visible_notice() {
             text,
             ..stop("prompt-1", "")
         },
-        &SettleFacts::default(),
+        SettleFacts::default(),
     ) else {
         panic!("a long message did not settle");
     };
@@ -556,7 +551,7 @@ fn a_tracked_worker_states_its_outcome_on_one_strict_closing_line() {
         },
         ClaimState::Open,
     );
-    let settled = |text: &str| decide(&tracked, &stop("prompt-1", text), &SettleFacts::default());
+    let settled = |text: &str| decide(&tracked, &stop("prompt-1", text), SettleFacts::default());
     let Verdict::Settle(Settlement::Reply(input)) =
         settled("Stuck.\nwork_outcome: blocked: no token")
     else {
@@ -1107,11 +1102,11 @@ fn only_running_work_the_claims_own_turn_started_holds_its_answer() {
         ..stop("prompt-1", "Hi, doing well.")
     };
     assert_eq!(
-        decide(&relayed, &earlier_work, &none),
+        decide(&relayed, &earlier_work, none),
         Verdict::Settle(Settlement::Relay("Hi, doing well.".into()))
     );
     assert_eq!(
-        decide(&claim(reply_plan(), ClaimState::Open), &earlier_work, &none),
+        decide(&claim(reply_plan(), ClaimState::Open), &earlier_work, none),
         replied("@codex Hi, doing well.")
     );
     let ended = StopFacts {
@@ -1119,7 +1114,7 @@ fn only_running_work_the_claims_own_turn_started_holds_its_answer() {
         ..stop("prompt-1", "Done already.")
     };
     assert_eq!(
-        decide(&relayed, &ended, &none),
+        decide(&relayed, &ended, none),
         Verdict::Settle(Settlement::Relay("Done already.".into()))
     );
     let woken = Claim {
@@ -1131,11 +1126,11 @@ fn only_running_work_the_claims_own_turn_started_holds_its_answer() {
         ..stop("prompt-1", "One of two finished.")
     };
     assert_eq!(
-        decide(&woken, &one_left, &none),
+        decide(&woken, &one_left, none),
         Verdict::Leave(LeaveReason::Held)
     );
     assert_eq!(
-        decide(&woken, &stop("prompt-1", "Both finished."), &none),
+        decide(&woken, &stop("prompt-1", "Both finished."), none),
         Verdict::Settle(Settlement::Relay("Both finished.".into()))
     );
 }
@@ -1456,7 +1451,7 @@ fn only_a_few_recent_turns_are_recorded_and_none_once_nothing_is_live() {
     );
     let turns = || {
         fs::read_dir(session_directory(&state.0, "socket", "session").join("turns"))
-            .map_or(0, |entries| entries.count())
+            .map_or(0, std::iter::Iterator::count)
     };
     for index in 0..20 {
         observe_prompt(

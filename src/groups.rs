@@ -47,7 +47,7 @@ where
     };
     let namespace = discovered.namespace(runtime.session_socket_id);
     let mut store = if operation == "group.list" {
-        if !input.as_object().is_some_and(|o| o.is_empty()) {
+        if !input.as_object().is_some_and(serde_json::Map::is_empty) {
             return Err("group.list takes no input fields".to_owned());
         }
         let Some(store) =

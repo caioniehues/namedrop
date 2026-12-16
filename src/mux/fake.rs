@@ -78,6 +78,7 @@ impl Surveyed {
         }
     }
 
+    #[must_use]
     pub fn kind(&self) -> ScopeKind {
         match self {
             Self::Space(_) => ScopeKind::Space,
@@ -133,6 +134,7 @@ impl Command<'_> {
     /// `within` flag, or else the connection's. Every wider flag was checked
     /// before the command started, as the Herdr adapter checks it, so a hook
     /// that models a command stopped mid-way polls this.
+    #[must_use]
     pub fn cancelled(&self) -> bool {
         self.watched.is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
@@ -574,6 +576,7 @@ fn unpoisoned<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl FakeMux {
     /// `FakeMux::world().space("workspace-1").pane("pane-author").pi().session("session-author").idle().build()`
+    #[must_use]
     pub fn world() -> WorldBuilder {
         WorldBuilder {
             endpoint: Endpoint {
@@ -589,6 +592,7 @@ impl FakeMux {
     /// Herdr: it declines a blocked agent, or a pane that reports no agent
     /// kind, a session alone included, before typing, types to a working
     /// one, and checks no identity.
+    #[must_use]
     pub fn emulated(mut self) -> Self {
         self.emulated = true;
         self
@@ -596,6 +600,7 @@ impl FakeMux {
 
     /// A prompted agent keeps its status instead of starting a turn, so an
     /// emulated delivery cannot be confirmed.
+    #[must_use]
     pub fn prompts_stay_settled(self) -> Self {
         self.lock().prompts_stay_settled = true;
         self
@@ -605,6 +610,7 @@ impl FakeMux {
     /// give the world fails to read, as a Herdr fake fails a command it was
     /// not given an answer for. A screen answers only the reads its pane's
     /// `screen_shape` names. Nothing turns strict reads off again.
+    #[must_use]
     pub fn strict_reads(self) -> Self {
         self.lock().strict_reads = true;
         self
@@ -618,6 +624,7 @@ impl FakeMux {
     ///
     /// When the world already answers only some surveys, so that a clone
     /// cannot widen what a `StrictSpace` answers.
+    #[must_use]
     pub fn strict_surveys(self, answered: &[(ScopeKind, Depth)]) -> Self {
         {
             let mut world = self.lock();
@@ -699,10 +706,12 @@ impl FakeMux {
     }
 
     /// The input that was typed, in the order typing started.
+    #[must_use]
     pub fn sent(&self) -> Vec<Sent> {
         self.lock().sent.clone()
     }
 
+    #[must_use]
     pub fn sent_to(&self, pane: &str) -> Vec<Sent> {
         let pane = PaneId::new(pane);
         self.lock()
@@ -717,6 +726,7 @@ impl FakeMux {
     /// ones that were declined or refused before anything was typed. They
     /// are in the order their deliveries finished, which differs from
     /// `sent()`'s order only when inputs overlap on several threads.
+    #[must_use]
     pub fn attempts(&self) -> Vec<Attempt> {
         self.lock().attempts.clone()
     }
@@ -724,11 +734,13 @@ impl FakeMux {
     /// Every read, input, and effect the code tried, in one log, in the order
     /// each was made. A fixture that cleared an old fake's command log
     /// remembers `calls().len()` and reads the calls after it.
+    #[must_use]
     pub fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
     }
 
     /// Every read the code made, in order, including the ones that failed.
+    #[must_use]
     pub fn reads(&self) -> Vec<Read> {
         self.lock()
             .reads
@@ -743,6 +755,7 @@ impl FakeMux {
     /// `within`, each budget is asked just before its command, as the Herdr
     /// adapter asks, and a read that stopped early lists only the budgets it
     /// asked for.
+    #[must_use]
     pub fn budgeted_reads(&self) -> Vec<(Read, Vec<Budget>)> {
         self.lock().reads.clone()
     }
@@ -750,6 +763,7 @@ impl FakeMux {
     /// The budget `connect` gave this handle, or `None` for a handle the
     /// builder made. A read hook is handed the connection that reads, so it
     /// can check the budget the read runs under.
+    #[must_use]
     pub fn budget(&self) -> Option<Budget> {
         self.connection.as_ref().map(|connection| connection.budget)
     }
@@ -759,6 +773,7 @@ impl FakeMux {
     /// are checked before the hook runs. A hook that models a command which
     /// watches its flag while it runs uses `on_command`, whose
     /// `Command::cancelled` reads the flag the command watches.
+    #[must_use]
     pub fn cancelled(&self) -> bool {
         self.connection
             .as_ref()
@@ -772,11 +787,13 @@ impl FakeMux {
     /// # Panics
     ///
     /// When the world has no such pane.
+    #[must_use]
     pub fn facts(&self, pane: &str) -> PaneFacts {
         self.lock().known_pane(pane).facts.clone()
     }
 
     /// How many times the code read `pane`'s screen, in any shape.
+    #[must_use]
     pub fn screen_reads(&self, pane: &str) -> usize {
         let pane = PaneId::new(pane);
         self.reads()
@@ -788,6 +805,7 @@ impl FakeMux {
     }
 
     /// How many surveys of this scope kind and depth the code made.
+    #[must_use]
     pub fn surveys_made(&self, kind: ScopeKind, depth: Depth) -> usize {
         self.reads()
             .iter()
@@ -799,11 +817,13 @@ impl FakeMux {
     }
 
     /// The effects that applied.
+    #[must_use]
     pub fn effects(&self) -> Vec<Effect> {
         self.lock().effects.clone()
     }
 
     /// Every effect the code tried to apply, including the ones that failed.
+    #[must_use]
     pub fn attempted_effects(&self) -> Vec<Effect> {
         self.lock().attempted_effects.clone()
     }
@@ -1086,19 +1106,16 @@ impl FakeMux {
     pub fn set_agent(&self, pane: &str, kind: Option<AgentKind>) {
         let mut world = self.lock();
         let facts = &mut world.known_pane(pane).facts;
-        match kind {
-            Some(kind) => {
-                let agent = unreported_agent(facts);
-                agent.label = agent_word(&kind);
-                agent.kind = kind;
+        if let Some(kind) = kind {
+            let agent = unreported_agent(facts);
+            agent.label = agent_word(&kind);
+            agent.kind = kind;
+        } else {
+            if let Some(agent) = &mut facts.agent {
+                agent.kind = AgentKind::Unreported;
+                agent.label = None;
             }
-            None => {
-                if let Some(agent) = &mut facts.agent {
-                    agent.kind = AgentKind::Unreported;
-                    agent.label = None;
-                }
-                drop_empty_agent(facts);
-            }
+            drop_empty_agent(facts);
         }
     }
 
@@ -1823,11 +1840,13 @@ pub struct WorldBuilder {
 impl WorldBuilder {
     /// The `session_socket_id` the fake answers to, whose kind its value
     /// names, as `Endpoint::parse` reads every endpoint.
+    #[must_use]
     pub fn endpoint(mut self, key: &str) -> Self {
         self.endpoint = Endpoint::parse(key);
         self
     }
 
+    #[must_use]
     pub fn space(mut self, id: &str) -> Self {
         let number = u32::try_from(self.world.spaces.len() + 1).ok();
         self.world.spaces.push(FakeSpace {
@@ -1844,6 +1863,7 @@ impl WorldBuilder {
 
     /// `workspace list` leaves the space out. A lookup by its id still
     /// answers.
+    #[must_use]
     pub fn unlisted(mut self) -> Self {
         self.current_space().listed = false;
         self
@@ -1851,6 +1871,7 @@ impl WorldBuilder {
 
     /// The space listing names `path`, of the repository `repo_name`, as the
     /// space's checkout, whatever `worktree list --workspace` answers.
+    #[must_use]
     pub fn stamped(mut self, path: impl AsRef<Path>, repo_name: Option<&str>) -> Self {
         self.current_space().stamp = Stamp::Other(Some(Checkout {
             repo_name: repo_name.map(str::to_owned),
@@ -1860,26 +1881,31 @@ impl WorldBuilder {
     }
 
     /// The space listing names no checkout for the space.
+    #[must_use]
     pub fn unstamped(mut self) -> Self {
         self.current_space().stamp = Stamp::Other(None);
         self
     }
 
+    #[must_use]
     pub fn label(mut self, label: &str) -> Self {
         self.current_space().label = Some(label.to_owned());
         self
     }
 
+    #[must_use]
     pub fn checkout(mut self, path: impl AsRef<Path>) -> Self {
         self.current_space().checkout = Some(bare_checkout(path.as_ref()));
         self
     }
 
+    #[must_use]
     pub fn branch(mut self, branch: &str) -> Self {
         self.current_checkout().branch = Some(branch.to_owned());
         self
     }
 
+    #[must_use]
     pub fn repo(mut self, key: &str, name: &str) -> Self {
         let checkout = self.current_checkout();
         checkout.repo_key = Some(key.to_owned());
@@ -1888,6 +1914,7 @@ impl WorldBuilder {
     }
 
     /// A free terminal pane in the current space, in the space's first tab.
+    #[must_use]
     pub fn pane(mut self, id: &str) -> Self {
         let space = self.current_space();
         let tab = TabId::new(format!("{}:tab-1", space.id.as_str()));
@@ -1916,6 +1943,7 @@ impl WorldBuilder {
     }
 
     /// No pane listing names the pane until `FakeMux::show_pane`.
+    #[must_use]
     pub fn hidden(mut self) -> Self {
         self.current_pane().hidden = true;
         self
@@ -1923,16 +1951,19 @@ impl WorldBuilder {
 
     /// With `false`, a pane listing leaves out the pane's `agent_session`
     /// field. By default it reports the field, null when there is no session.
+    #[must_use]
     pub fn reports_session(mut self, reports: bool) -> Self {
         self.current_pane().facts.reports_session = reports;
         self
     }
 
+    #[must_use]
     pub fn tab(mut self, tab: &str) -> Self {
         self.current_pane().facts.tab = TabId::new(tab);
         self
     }
 
+    #[must_use]
     pub fn tab_label(mut self, tab: &str, label: &str) -> Self {
         self.world
             .tab_labels
@@ -1940,35 +1971,42 @@ impl WorldBuilder {
         self
     }
 
+    #[must_use]
     pub fn terminal(mut self, terminal: &str) -> Self {
         self.current_pane().facts.terminal = TerminalId::new(terminal);
         self
     }
 
+    #[must_use]
     pub fn viewport_rows(mut self, rows: u64) -> Self {
         self.current_pane().facts.viewport_rows = Some(rows);
         self
     }
 
+    #[must_use]
     pub fn cwd(mut self, cwd: &str) -> Self {
         self.current_pane().facts.cwd = Some(cwd.to_owned());
         self
     }
 
+    #[must_use]
     pub fn title(mut self, title: &str) -> Self {
         self.current_pane().facts.title = Some(title.to_owned());
         self
     }
 
+    #[must_use]
     pub fn pi(self) -> Self {
         self.agent(AgentKind::Known(AgentRuntime::Pi))
     }
 
+    #[must_use]
     pub fn agy(self) -> Self {
         self.agent(AgentKind::Known(AgentRuntime::Agy))
     }
 
     /// An agent the port does not recognize, named as the multiplexer names it.
+    #[must_use]
     pub fn other_agent(self, name: &str) -> Self {
         self.agent(AgentKind::Other(name.to_owned()))
     }
@@ -1980,6 +2018,7 @@ impl WorldBuilder {
         self
     }
 
+    #[must_use]
     pub fn session(mut self, session: &str) -> Self {
         self.current_agent().session = SessionClaim::Reported(AgentSessionId::new(session));
         self
@@ -1987,6 +2026,7 @@ impl WorldBuilder {
 
     /// The agent reports no session, and its program is `incarnation`, as a
     /// Rex block's foreground `<pid>@<start>` whose hook did not bind.
+    #[must_use]
     pub fn unreported(mut self, incarnation: &str) -> Self {
         self.current_agent().session = SessionClaim::Unreported {
             incarnation: Incarnation(incarnation.to_owned()),
@@ -1994,22 +2034,27 @@ impl WorldBuilder {
         self
     }
 
+    #[must_use]
     pub fn idle(self) -> Self {
         self.state(AgentState::Idle)
     }
 
+    #[must_use]
     pub fn working(self) -> Self {
         self.state(AgentState::Working)
     }
 
+    #[must_use]
     pub fn done(self) -> Self {
         self.state(AgentState::Done)
     }
 
+    #[must_use]
     pub fn blocked(self) -> Self {
         self.state(AgentState::Blocked)
     }
 
+    #[must_use]
     pub fn state(mut self, state: AgentState) -> Self {
         self.current_pane().facts.state = Some(state);
         self
@@ -2017,16 +2062,19 @@ impl WorldBuilder {
 
     /// The label Herdr shows for the pane's agent (`display_agent`), in place
     /// of the word its kind is named by. Call it after the agent's kind.
+    #[must_use]
     pub fn agent_label(mut self, label: &str) -> Self {
         self.current_agent().label = Some(label.to_owned());
         self
     }
 
+    #[must_use]
     pub fn idle_label(mut self, label: &str) -> Self {
         self.current_pane().facts.idle_label = Some(label.to_owned());
         self
     }
 
+    #[must_use]
     pub fn screen(mut self, text: &str) -> Self {
         self.current_pane().screen = Some(text.to_owned());
         self
@@ -2034,21 +2082,25 @@ impl WorldBuilder {
 
     /// The pane's screen answers only reads of this shape. Without strict
     /// reads, a read of another shape answers an empty screen.
+    #[must_use]
     pub fn screen_shape(mut self, shape: ScreenShape) -> Self {
         self.current_pane().screen_shape = Some(shape);
         self
     }
 
+    #[must_use]
     pub fn process(mut self, process: PaneProcess) -> Self {
         self.current_pane().process = Some(process);
         self
     }
 
+    #[must_use]
     pub fn integration_root(mut self, root: impl AsRef<Path>) -> Self {
         self.world.integration_root = Some(root.as_ref().to_path_buf());
         self
     }
 
+    #[must_use]
     pub fn build(self) -> FakeMux {
         FakeMux {
             shared: Arc::new(Shared {

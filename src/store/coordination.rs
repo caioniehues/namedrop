@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 /// Proof that an exact worker session holds the undisposed attempt on the
 /// request it answers, in the worker's own workspace. Only
-/// require_assignment_attempt makes one, and record_assignment_outcome takes
+/// `require_assignment_attempt` makes one, and `record_assignment_outcome` takes
 /// one, so no path writes an outcome without that check.
 pub(crate) struct AssignmentAttempt {
     ns: StateNamespace,
@@ -45,7 +45,7 @@ pub(crate) enum WakeReadiness {
 
 const NOT_ACKNOWLEDGEABLE: &str = "only a human may acknowledge a blocked or cancelled coordination, an open one whose lead address is retired, or a completed one whose report delivery was cancelled";
 
-pub(super) const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r"
 CREATE TABLE coordinations (
     session_socket_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
     coordination_id TEXT NOT NULL, request_id TEXT NOT NULL,
@@ -87,7 +87,7 @@ CREATE TABLE coordination_links (
     FOREIGN KEY (session_socket_id, worktree_id, assignment_id)
         REFERENCES coordination_assignments(session_socket_id, worktree_id, assignment_id)
 );
-"#;
+";
 
 impl StateTransaction<'_> {
     pub(crate) fn coordination_delivery_allowed(
@@ -137,7 +137,7 @@ impl StateTransaction<'_> {
         message: &MessageId,
         author: &RoutingAddressSnapshot,
     ) -> Result<AssignmentAttempt, StoreError> {
-        let matches=self.transaction.query_row("SELECT EXISTS(SELECT 1 FROM delivery_attempts a JOIN mailbox_deliveries d USING(session_socket_id,worktree_id,delivery_id,address_id) WHERE a.session_socket_id=?1 AND a.worktree_id=?2 AND a.attempt_id=?3 AND d.message_id=?4 AND a.address_id=?5 AND a.agent_session_id=?6 AND NOT EXISTS(SELECT 1 FROM delivery_dispositions p WHERE p.session_socket_id=a.session_socket_id AND p.worktree_id=a.worktree_id AND p.attempt_id=a.attempt_id))",params![ns.session_socket_id,ns.space_id.as_str(),attempt.as_str(),message.as_str(),author.address_id.as_str(),author.agent_session_id.as_ref().map(|s|s.as_str())],|r|r.get::<_,bool>(0))?;
+        let matches=self.transaction.query_row("SELECT EXISTS(SELECT 1 FROM delivery_attempts a JOIN mailbox_deliveries d USING(session_socket_id,worktree_id,delivery_id,address_id) WHERE a.session_socket_id=?1 AND a.worktree_id=?2 AND a.attempt_id=?3 AND d.message_id=?4 AND a.address_id=?5 AND a.agent_session_id=?6 AND NOT EXISTS(SELECT 1 FROM delivery_dispositions p WHERE p.session_socket_id=a.session_socket_id AND p.worktree_id=a.worktree_id AND p.attempt_id=a.attempt_id))",params![ns.session_socket_id,ns.space_id.as_str(),attempt.as_str(),message.as_str(),author.address_id.as_str(),author.agent_session_id.as_ref().map(crate::AgentSessionId::as_str)],|r|r.get::<_,bool>(0))?;
         if !matches {
             return Err(StoreError::invalid_input(
                 "work outcome attempt must match its exact assignment message, address, and session",
@@ -598,7 +598,7 @@ impl StateTransaction<'_> {
                     let owner_live = owner_binding.as_ref().is_some_and(|b| {
                         discovered.panes.iter().any(|p| {
                             p.pane_id == b.pane_id
-                                && p.agent_session_id().map(|s| s.as_str())
+                                && p.agent_session_id().map(crate::AgentSessionId::as_str)
                                     == Some(owner_session.as_str())
                         })
                     });
@@ -645,7 +645,8 @@ impl StateTransaction<'_> {
             if !binding.as_ref().is_some_and(|b| {
                 discovered.panes.iter().any(|p| {
                     p.pane_id == b.pane_id
-                        && p.agent_session_id().map(|s| s.as_str()) == Some(owner_session.as_str())
+                        && p.agent_session_id().map(crate::AgentSessionId::as_str)
+                            == Some(owner_session.as_str())
                 })
             }) {
                 self.coordination_attention(ns,&id,"The original lead Agent Session is absent from its live pane. Review the saved coordination; a replacement session cannot mutate it.",by)?;
@@ -800,7 +801,11 @@ impl StateTransaction<'_> {
         };
         let disabled: bool = self.transaction.query_row("SELECT collaboration_disabled FROM pane_addresses WHERE session_socket_id=?1 AND worktree_id=?2 AND address_id=?3",params![ns.session_socket_id,ns.space_id.as_str(),owner.address_id.as_str()],|r|r.get(0))?;
         if disabled
-            || owner.agent_session_id.as_ref().map(|s| s.as_str()) != Some(session.as_str())
+            || owner
+                .agent_session_id
+                .as_ref()
+                .map(crate::AgentSessionId::as_str)
+                != Some(session.as_str())
             || self.require_coordination_capability(ns, &owner).is_err()
         {
             return Ok(NotNow);
@@ -814,7 +819,7 @@ impl StateTransaction<'_> {
         };
         if !discovered.panes.iter().any(|p| {
             p.pane_id == binding.pane_id
-                && p.agent_session_id().map(|s| s.as_str()) == Some(session.as_str())
+                && p.agent_session_id().map(crate::AgentSessionId::as_str) == Some(session.as_str())
                 && p.accepts_prompt()
         }) {
             return Ok(NotNow);
@@ -872,7 +877,7 @@ impl StateTransaction<'_> {
                 .as_ref()
                 .and_then(|b| discovered.panes.iter().find(|p| p.pane_id == b.pane_id));
             let worker_working = pane.is_some_and(|p| {
-                p.agent_session_id().map(|s| s.as_str()) == Some(session.as_str())
+                p.agent_session_id().map(crate::AgentSessionId::as_str) == Some(session.as_str())
                     && p.agent_status == Some(AgentState::Working)
             });
             if matches!(
@@ -894,7 +899,8 @@ impl StateTransaction<'_> {
             }
             if delivery == DeliveryState::Queued
                 && pane.is_some_and(|p| {
-                    p.agent_session_id().map(|s| s.as_str()) == Some(session.as_str())
+                    p.agent_session_id().map(crate::AgentSessionId::as_str)
+                        == Some(session.as_str())
                         && (p.agent_status == Some(AgentState::Working) || p.accepts_prompt())
                 })
             {
@@ -1131,7 +1137,10 @@ impl StateTransaction<'_> {
                     ns.session_socket_id,
                     ns.space_id.as_str(),
                     owner.address_id.as_str(),
-                    owner.agent_session_id.as_ref().map(|s| s.as_str()),
+                    owner
+                        .agent_session_id
+                        .as_ref()
+                        .map(crate::AgentSessionId::as_str),
                     include_completed,
                     limit,
                     offset
@@ -1154,7 +1163,12 @@ impl StateTransaction<'_> {
         if self.tracked_message(ns, message)?.is_some() {
             self.require_coordination_capability(ns, author)?;
             let session=self.transaction.query_row("SELECT author_session_snapshot FROM collaboration_messages WHERE session_socket_id=?1 AND worktree_id=?2 AND message_id=?3",params![ns.session_socket_id,ns.space_id.as_str(),message.as_str()],|r|r.get::<_,Option<String>>(0))?;
-            if session.as_deref() != author.agent_session_id.as_ref().map(|s| s.as_str()) {
+            if session.as_deref()
+                != author
+                    .agent_session_id
+                    .as_ref()
+                    .map(crate::AgentSessionId::as_str)
+            {
                 return Err(StoreError::invalid_input(
                     "tracked replay requires the original exact author session",
                 ));
@@ -1239,7 +1253,7 @@ impl StateTransaction<'_> {
         let assignment = self.coordination_assignment(ns, &link.assignment_id)?;
         let worker = self.counterpart_address(&attempt.ns, &attempt.address_id, ns)?;
         if worker.as_ref().map(PaneAddressId::as_str) != assignment["recipient_address_id"].as_str()
-            || attempt.session.as_ref().map(|s| s.as_str())
+            || attempt.session.as_ref().map(crate::AgentSessionId::as_str)
                 != assignment["recipient_session_id"].as_str()
         {
             return Err(StoreError::invalid_input(
@@ -1256,7 +1270,7 @@ impl StateTransaction<'_> {
                 .unwrap_or(json!("unclassified"));
             self.transaction.execute("UPDATE coordination_assignments SET work_outcome=?4,blocked_reason=?5,waiting_on_assignment_id=?6,last_reply_message_id=?7
                 WHERE session_socket_id=?1 AND worktree_id=?2 AND assignment_id=?3 AND revision=?8",
-                params![ns.session_socket_id,ns.space_id.as_str(),link.assignment_id.as_str(),outcome.as_str(),input.blocked_reason,input.waiting_on_assignment_id.as_ref().map(|v|v.as_str()),reply.as_str(),to_i64(link.revision)?])?;
+                params![ns.session_socket_id,ns.space_id.as_str(),link.assignment_id.as_str(),outcome.as_str(),input.blocked_reason,input.waiting_on_assignment_id.as_ref().map(crate::AssignmentId::as_str),reply.as_str(),to_i64(link.revision)?])?;
             self.advance_coordination(ns, &link.coordination_id, now)?;
         }
         self.link_coordination_message(ns, reply, link, "reply", &input.fingerprint())

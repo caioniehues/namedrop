@@ -52,7 +52,7 @@ fn an_empty_no_color_keeps_status_error_colour_and_any_key_closes_it() {
     let output = binary::command("/usr/bin/python3")
         .env("NO_COLOR", "")
         .env_remove("NAMEDROP_TARGET_WORKSPACE")
-        .args(["-c", r#"
+        .args(["-c", r"
 import os, pty, re, select, subprocess, sys, time
 master, slave = pty.openpty()
 child = subprocess.Popen([sys.argv[1], 'ui', 'run', 'status'], stdin=slave, stdout=slave, stderr=slave)
@@ -75,7 +75,7 @@ finally:
         child.wait()
     os.close(master)
     os.close(slave)
-"#])
+"])
         .arg(binary::namedrop_path())
         .output()
         .unwrap();

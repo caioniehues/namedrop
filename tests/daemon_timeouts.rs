@@ -207,7 +207,7 @@ fn peer_pid(stream: &UnixStream) -> Option<i32> {
         uid: 0,
         gid: 0,
     };
-    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of_val(&cred)).expect("fits socklen_t");
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),

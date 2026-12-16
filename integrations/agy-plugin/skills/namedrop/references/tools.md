@@ -1,6 +1,6 @@
 # Unified Tools and `/namedrop` Commands
 
-Authoritative parameter schemas, return shapes, runtime differences, and `pi` slash commands for the 8 unified `namedrop_*` tools exposed via `namedrop mcp` (`agy`) and `<state>/ipc.sock` (`pi`).
+Authoritative parameter schemas, return shapes, runtime differences, and `pi` slash commands for the 8 unified `namedrop_*` tools exposed via `namedrop mcp` (`agy`) and `<state>/ipc-<endpoint>.sock` (`pi`).
 
 ## `namedrop_roster`
 
@@ -172,7 +172,7 @@ Inside `pi`, both `/namedrop` and `/nd` expose the same 5 subcommands:
 
 | Command | Action |
 | :--- | :--- |
-| `/namedrop` or `/namedrop status` | Shows bridge connection state, `@alias`, pending count, `REX_BLOCK`, `REX_SESSION`, space ID, and `<state>/ipc.sock` path. |
+| `/namedrop` or `/namedrop status` | Shows bridge connection state, `@alias`, pending count, `REX_BLOCK`, `REX_SESSION`, space ID, and `<state>/ipc-<endpoint>.sock` path. |
 | `/namedrop roster` | Calls `namedrop_roster` and prints named panes in this Rex session. |
 | `/namedrop name <alias> [persona]` | Calls `namedrop_name` for the current pane and updates the `@alias` footer badge. |
 | `/namedrop inbox [--all \| --settled]` | Calls `namedrop_inbox` (`--all` or `--settled` sets `include_settled: true`). |

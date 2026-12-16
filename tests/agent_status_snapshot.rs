@@ -937,7 +937,7 @@ fn outstanding_requests_report_delivery_truth_and_never_pane_text() {
             .unwrap()
             .starts_with("@reviewer · please check the timeout handling")
     );
-    assert!(!waits[1]["request_id"].as_str().unwrap().is_empty());
+    assert_ne!(waits[1]["request_id"].as_str().unwrap(), "");
 
     // @docs is auto-registered on reconcile (zero-turn agy onboarding), but its
     // pane is still working, so delivery waits with that structured reason.

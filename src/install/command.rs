@@ -95,8 +95,7 @@ pub(crate) fn shell_startup_files(home: &Path) -> Vec<PathBuf> {
         Some("zsh") => {
             let directory = env::var_os("ZDOTDIR")
                 .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.to_path_buf());
+                .map_or_else(|| home.to_path_buf(), PathBuf::from);
             // A custom startup directory outside HOME needs manual PATH setup.
             // Never write into another profile from an isolated activation.
             if directory.is_absolute() && directory.starts_with(home) {

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-pub(super) const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r"
 CREATE TABLE mention_groups (
     session_socket_id TEXT NOT NULL,
     worktree_id TEXT NOT NULL,
@@ -26,7 +26,7 @@ BEGIN SELECT RAISE(ABORT, 'group alias is already reserved by an agent'); END;
 CREATE TRIGGER agent_alias_group_conflict BEFORE INSERT ON alias_claims
 WHEN EXISTS (SELECT 1 FROM mention_groups WHERE session_socket_id=NEW.session_socket_id AND worktree_id=NEW.worktree_id AND alias=NEW.alias)
 BEGIN SELECT RAISE(ABORT, 'agent alias is already reserved by a group'); END;
-"#;
+";
 
 impl StateTransaction<'_> {
     fn mention_group_members(
@@ -152,7 +152,7 @@ impl StateTransaction<'_> {
         self.transaction.execute("INSERT INTO mention_groups(session_socket_id,worktree_id,alias) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",params![namespace.session_socket_id,namespace.space_id.as_str(),alias])?;
         self.transaction.execute("DELETE FROM mention_group_members WHERE session_socket_id=?1 AND worktree_id=?2 AND alias=?3",params![namespace.session_socket_id,namespace.space_id.as_str(),alias])?;
         for (order, member) in resolved.iter().enumerate() {
-            self.transaction.execute("INSERT OR IGNORE INTO mention_group_members(session_socket_id,worktree_id,alias,member_order,address_id) VALUES(?1,?2,?3,?4,?5)",params![namespace.session_socket_id,namespace.space_id.as_str(),alias,order as i64,member.address_id.as_str()])?;
+            self.transaction.execute("INSERT OR IGNORE INTO mention_group_members(session_socket_id,worktree_id,alias,member_order,address_id) VALUES(?1,?2,?3,?4,?5)",params![namespace.session_socket_id,namespace.space_id.as_str(),alias,i64::try_from(order).map_err(|_| StoreError::invalid_input("group is too large"))?,member.address_id.as_str()])?;
         }
         self.mention_group_json(namespace, alias)
     }

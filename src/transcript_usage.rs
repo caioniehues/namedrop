@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(read.get(), near.len(), "a byte was read twice");
 
         let mut far = lines(&[planner_response(3, 300_000, "gemini-3-pro")]);
-        far.extend(vec![b' '; LAST_WINDOW as usize]);
+        far.extend(vec![b' '; usize::try_from(LAST_WINDOW).unwrap()]);
         far.push(b'\n');
         fs::write(&path, &far).unwrap();
         assert_eq!(latest_from_end(&open_transcript(&path).unwrap()), None);

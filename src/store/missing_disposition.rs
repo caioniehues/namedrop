@@ -5,7 +5,7 @@ pub(super) const ITEM_ID_PREFIX: &str = "attention-agent-disposition-";
 
 /// How long an address may have no pane before its session counts as ended.
 /// Nothing binds a pane again on its own once reconcile has unbound it: the
-/// person or the agent names the pane again, after Herdr restarts and the
+/// person or the agent names the pane again, after Rex restarts and the
 /// agent is resumed. That takes minutes, not seconds, so this is long enough
 /// for it and still short next to waiting for ever.
 pub(crate) const UNBOUND_GRACE_MS: u64 = 10 * 60 * 1_000;

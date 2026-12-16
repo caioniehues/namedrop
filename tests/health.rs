@@ -508,7 +508,10 @@ fn doctor_names_a_refused_bind_only_for_an_unbound_rex_blocks_foreground() {
 fn doctor_names_a_wrapper_without_its_runtime() {
     let f = Fixture::at(REX);
     f.register();
-    assert!(issues_named(&diagnose_collaboration(&f.runtime()), "ND-INTEGRATION-003").is_empty());
+    assert_eq!(
+        issues_named(&diagnose_collaboration(&f.runtime()), "ND-INTEGRATION-003"),
+        [] as [&namedrop::HealthIssue; 0]
+    );
     let wrapper = package_directory(&f.home, AgentRuntime::Pi, AgentConfigDirectories::default())
         .join("scripts/session-start");
     let current = fs::read_to_string(&wrapper).unwrap();
@@ -914,7 +917,7 @@ fn name_and_activate_preserve_live_dispatch_leases_but_explicit_reconcile_recove
                         retry_of_attempt_id: None,
                         owner: "live-worker".into(),
                         acquired_at_ms: 100,
-                        expires_at_ms: 100000,
+                        expires_at_ms: 100_000,
                     },
                     &attr,
                 )?;

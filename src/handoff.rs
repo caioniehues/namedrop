@@ -110,11 +110,7 @@ where
     let namespace = discovered.namespace(runtime.session_socket_id);
     let pane = runtime
         .current_pane_id
-        .ok_or(runtime.mux.endpoint().kind.text(
-            "the current Herdr pane is required",
-            "the current Rex pane is required",
-            "the current Herdr app pane is required",
-        ))?;
+        .ok_or("the current Rex pane is required")?;
     let mut store = StateStore::open_read_only(runtime.state_directory)
         .map_err(|e| e.to_string())?
         .ok_or("Namedrop has no saved state")?;
@@ -161,7 +157,7 @@ where
             })
                 .collect::<Result<Vec<_>, crate::StoreError>>()?;
             let adoptable = tx.adoptable_coordinations(&namespace, &author)?;
-            json!({"handoffs":reports, "coordinations":coordinations, "adoptable":adoptable, "has_more":has_more, "next_offset":has_more.then_some(status.offset as u64 + status.limit as u64)})
+            json!({"handoffs":reports, "coordinations":coordinations, "adoptable":adoptable, "has_more":has_more, "next_offset":has_more.then_some(u64::from(status.offset) + u64::from(status.limit))})
         };
         Ok((result, author))
     }).map_err(|e| e.to_string())?;
@@ -238,17 +234,13 @@ where
     let namespace = discovered.namespace(runtime.session_socket_id);
     let pane = runtime
         .current_pane_id
-        .ok_or(runtime.mux.endpoint().kind.text(
-            "the current Herdr pane is required",
-            "the current Rex pane is required",
-            "the current Herdr app pane is required",
-        ))?;
+        .ok_or("the current Rex pane is required")?;
     let mut store = StateStore::open_read_only(runtime.state_directory)
         .map_err(|e| e.to_string())?
         .ok_or("Namedrop has no saved state")?;
     let reference_aliases = crate::message::body_reference_aliases(
         &parsed,
-        &crate::spaces::HerdrWorkspaces::new(runtime.mux),
+        &crate::spaces::RexWorkspaces::new(runtime.mux),
     );
     store.transaction(|tx| {
         let author = crate::context::registered_current_address(tx,&namespace,pane,&discovered)?;

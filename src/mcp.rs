@@ -445,6 +445,7 @@ pub fn handle_message(line: &str, ctx: &McpContext) -> Option<Value> {
 }
 
 /// Return the exact 8 unified Namedrop MCP tool definitions with JSON Schemas.
+#[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({

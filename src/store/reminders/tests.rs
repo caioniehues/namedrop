@@ -146,6 +146,7 @@ impl Fixture {
             .transaction(f)
             .unwrap()
     }
+    #[expect(clippy::unused_self, reason = "fixture helpers read alike as methods")]
     fn spec(&self, reply: Option<MessageId>, repeat: crate::reminder::Repeat) -> ReminderSpec {
         ReminderSpec {
             body: "check the job".into(),
@@ -521,7 +522,7 @@ fn reminder_fire_is_atomic_and_survives_restart_without_duplicate() {
         let envelope = tx.delivery_envelope(
             &ns(),
             &lease.attempt_id,
-            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+            crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
         )?;
         assert_eq!(
             envelope.control.reply_mode,
@@ -568,7 +569,7 @@ fn assert_fresh_reminder_reply(grammar: &str, nested: bool) {
             let envelope = tx.delivery_envelope(
                 &ns(),
                 &first.attempt_id,
-                crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+                crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
             )?;
             let set = envelope
                 .control
@@ -607,7 +608,7 @@ fn assert_fresh_reminder_reply(grammar: &str, nested: bool) {
         let envelope = tx.delivery_envelope(
             &ns(),
             &wake.attempt_id,
-            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+            crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
         )?;
         assert_ne!(envelope.control.message_id, original);
         assert_eq!(envelope.control.thread_id, ThreadId::new("original-thread"));
@@ -653,7 +654,7 @@ fn assert_fresh_reminder_reply(grammar: &str, nested: bool) {
     let runtime = crate::LifecycleRuntime {
         state_directory: &f.state,
         home_directory: None,
-        agent_config: Default::default(),
+        agent_config: crate::AgentConfigDirectories::default(),
         cwd: Path::new("/test-repo"),
         workspace_id: Some("test-space"),
         current_pane_id: Some("pane"),
@@ -959,7 +960,7 @@ fn reminder_reply_keeps_historical_alias_refusal() {
         let envelope = tx.delivery_envelope(
             &ns(),
             &wake.attempt_id,
-            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+            crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
         )?;
         let mut reply = envelope
             .control
@@ -992,7 +993,7 @@ fn reminder_reply_keeps_historical_alias_refusal() {
     let runtime = crate::LifecycleRuntime {
         state_directory: &f.state,
         home_directory: None,
-        agent_config: Default::default(),
+        agent_config: crate::AgentConfigDirectories::default(),
         cwd: Path::new("/test-repo"),
         workspace_id: Some("test-space"),
         current_pane_id: Some("pane"),
@@ -1068,7 +1069,7 @@ fn reminder_fixed_delay_starts_after_a_slow_successful_prompt() {
     let runtime = crate::LifecycleRuntime {
         state_directory: &f.state,
         home_directory: None,
-        agent_config: Default::default(),
+        agent_config: crate::AgentConfigDirectories::default(),
         cwd: Path::new("/test-repo"),
         workspace_id: Some("test-space"),
         current_pane_id: None,
@@ -1101,7 +1102,7 @@ fn reminder_nested_pane_wake_stays_report_to_human() {
         let envelope = tx.delivery_envelope(
             &ns(),
             &first.attempt_id,
-            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+            crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
         )?;
         let set = envelope
             .control
@@ -1141,7 +1142,7 @@ fn reminder_nested_pane_wake_stays_report_to_human() {
         let envelope = tx.delivery_envelope(
             &ns(),
             &nested.attempt_id,
-            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+            crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
         )?;
         assert_eq!(
             envelope.control.reply_mode,
@@ -1337,7 +1338,7 @@ fn reminder_busy_clock_work_measurement() {
     let runtime = crate::LifecycleRuntime {
         state_directory: &f.state,
         home_directory: Some(&home),
-        agent_config: Default::default(),
+        agent_config: crate::AgentConfigDirectories::default(),
         cwd: Path::new("/test-repo"),
         workspace_id: Some("test-space"),
         current_pane_id: Some("pane"),
@@ -1495,7 +1496,7 @@ fn reminder_terminal_mailbox_cleanup_remains_hook_visible() {
     let runtime = crate::LifecycleRuntime {
         state_directory: &f.state,
         home_directory: None,
-        agent_config: Default::default(),
+        agent_config: crate::AgentConfigDirectories::default(),
         cwd: Path::new("/test-repo"),
         workspace_id: Some("test-space"),
         current_pane_id: None,
@@ -1678,7 +1679,7 @@ fn reminder_dispatch_failure_finalizes_in_the_same_drain_but_ambiguity_waits() {
         let runtime = crate::LifecycleRuntime {
             state_directory: &f.state,
             home_directory: None,
-            agent_config: Default::default(),
+            agent_config: crate::AgentConfigDirectories::default(),
             cwd: Path::new("/test-repo"),
             workspace_id: Some("test-space"),
             current_pane_id: None,
@@ -1818,7 +1819,7 @@ fn reminder_operator_wakes_keep_channel_reply_route() {
         let envelope = tx.delivery_envelope(
             &ns(),
             &wake.attempt_id,
-            crate::IntegrationToolInvocation::new("/test/namedrop", Default::default()),
+            crate::IntegrationToolInvocation::new("/test/namedrop", BTreeMap::default()),
         )?;
         assert_eq!(
             envelope.control.reply_mode,
@@ -1859,7 +1860,7 @@ fn reminder_operator_wakes_keep_channel_reply_route() {
     let runtime = crate::LifecycleRuntime {
         state_directory: &f.state,
         home_directory: None,
-        agent_config: Default::default(),
+        agent_config: crate::AgentConfigDirectories::default(),
         cwd: Path::new("/test-repo"),
         workspace_id: Some("test-space"),
         current_pane_id: Some("pane"),

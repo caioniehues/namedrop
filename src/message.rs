@@ -51,7 +51,7 @@ impl ParsedMessage {
 
 pub(crate) fn body_reference_aliases<E: crate::mux::MuxRead>(
     parsed: &ParsedMessage,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, E>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, E>,
 ) -> Vec<String> {
     let mut live = Vec::new();
     for label in parsed
@@ -238,6 +238,7 @@ pub(crate) fn workspace_prompt_scope(source: &str) -> Option<SpaceScope> {
 /// otherwise malformed", and the prompt hook needs it: text that addresses
 /// nobody is literal and must be left alone, while a Mention whose message is
 /// malformed is a real handoff whose failure the person should hear about.
+#[must_use]
 pub fn carries_leading_mentions(source: &str) -> bool {
     starts_at_column_zero(source)
         && parse_mentions(source).map_or_else(
@@ -652,7 +653,7 @@ where
     I: crate::IdGenerator,
 {
     let input = parse_operation_input(operation, input).map_err(SendError::Input)?;
-    let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
+    let workspaces = crate::spaces::RexWorkspaces::new(runtime.mux);
     if operation == "send"
         && let Some(scope) = scope_without_mention(&input.source)
     {
@@ -827,7 +828,7 @@ where
             "a prompt Mention cannot carry a context block".to_owned(),
         ));
     }
-    let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
+    let workspaces = crate::spaces::RexWorkspaces::new(runtime.mux);
     if let Some(scope) = workspace_prompt_scope(&input.source) {
         return Err(workspace_prompt_refusal(scope, runtime, &workspaces));
     }
@@ -857,7 +858,7 @@ where
 fn workspace_prompt_refusal<M, C, I>(
     scope: SpaceScope,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, M>,
 ) -> SendError
 where
     M: crate::mux::Mux,
@@ -873,7 +874,7 @@ where
 fn names_in_prompt_scope<M, C, I>(
     scope: &SpaceScope,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, M>,
 ) -> Result<Vec<ScopedName>, SendError>
 where
     M: crate::mux::Mux,
@@ -904,7 +905,7 @@ where
 
 fn names_workspaces<E: crate::mux::MuxRead>(
     scope: &SpaceScope,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, E>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, E>,
 ) -> bool {
     match scope {
         SpaceScope::Named(labels) => labels
@@ -952,7 +953,7 @@ fn persist_prepared_message_operation<M, C, I>(
     input: PreparedMessageOperation,
     author_pane: &str,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, M>,
 ) -> Result<PersistedMessage, SendError>
 where
     M: crate::mux::Mux,
@@ -1032,7 +1033,7 @@ where
             committed,
             &mut store,
             &namespace,
-            &disposition_attempt_id,
+            disposition_attempt_id.as_ref(),
             runtime,
         );
     }
@@ -1122,18 +1123,15 @@ where
                      exact context_request is fulfilled or declined",
             ));
         }
-        let thread_id = match &reply_route {
-            Some(route) => route.thread_id.clone(),
-            None => {
-                let thread_id = ThreadId::new(runtime.ids.next_id("thread"));
-                transaction.create_thread(
-                    &namespace,
-                    &thread_id,
-                    thread_title(&parsed.body),
-                    &attribution,
-                )?;
-                thread_id
-            }
+        let thread_id = if let Some(route) = &reply_route { route.thread_id.clone() } else {
+            let thread_id = ThreadId::new(runtime.ids.next_id("thread"));
+            transaction.create_thread(
+                &namespace,
+                &thread_id,
+                thread_title(&parsed.body),
+                &attribution,
+            )?;
+            thread_id
         };
         let recipients = routing.resolve(
             transaction,
@@ -1469,7 +1467,7 @@ where
             committed,
             &mut store,
             &namespace,
-            &disposition_attempt_id,
+            disposition_attempt_id.as_ref(),
             runtime,
         ),
         Err(error) => {
@@ -1602,7 +1600,7 @@ fn present_committed<M, C, I>(
     committed: Committed,
     store: &mut StateStore,
     namespace: &StateNamespace,
-    disposition_attempt_id: &Option<crate::DeliveryAttemptId>,
+    disposition_attempt_id: Option<&crate::DeliveryAttemptId>,
     runtime: &LifecycleRuntime<'_, M, C, I>,
 ) -> Result<PersistedMessage, SendError>
 where
@@ -1623,7 +1621,6 @@ where
                 .unwrap_or_default(),
             tx.forwarded_copies(namespace, &routed.receipt.message_id)?,
             disposition_attempt_id
-                .as_ref()
                 .map(|attempt| tx.delivery_disposition(namespace, attempt))
                 .transpose()?
                 .flatten(),
@@ -1841,8 +1838,7 @@ fn thread_title(body: &str) -> &str {
     let first_line = body
         .lines()
         .find(|line| !line.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or_else(|| body.trim());
+        .map_or_else(|| body.trim(), str::trim);
     let end = first_line
         .char_indices()
         .nth(80)

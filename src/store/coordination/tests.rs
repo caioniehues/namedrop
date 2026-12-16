@@ -12,7 +12,7 @@ fn fixture(coordinations: usize, facts: usize) -> Connection {
 }
 
 fn populate(connection: &Connection, socket: &str, space: &str, count: usize, facts: usize) {
-    connection.execute_batch(&format!(r#"
+    connection.execute_batch(&format!(r"
         BEGIN;
         INSERT INTO worktrees VALUES ('{socket}','{space}',1,0,0,0);
         INSERT INTO pane_roles VALUES ('{socket}','{space}','role','worker','');
@@ -50,7 +50,7 @@ fn populate(connection: &Connection, socket: &str, space: &str, count: usize, fa
                 CASE WHEN i>{facts}-{count} THEN 'ac'||(i-({facts}-{count})-1) ELSE 'd'||i END,
                 CASE WHEN i>{facts}-{count} THEN 'acknowledged' ELSE 'settled' END,'human','test',0 FROM n;
         COMMIT;
-    "#)).unwrap();
+    ")).unwrap();
 }
 
 #[test]

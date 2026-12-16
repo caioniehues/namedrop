@@ -82,13 +82,13 @@ impl StateTransaction<'_> {
             match live.and_then(|p| p.agent_session_id()) {
                 None => constraints.push("recipient_disconnected"),
                 Some(session) if address.agent_session_id.as_ref() != Some(session) => {
-                    constraints.push("session_changed")
+                    constraints.push("session_changed");
                 }
                 Some(session) => {
                     match self.active_integration_registration(namespace, address_id, session)? {
                         None => constraints.push("registration_required"),
                         Some(r) if self.integration_package_failed(namespace, r.runtime)? => {
-                            constraints.push("integration_repair_required")
+                            constraints.push("integration_repair_required");
                         }
                         Some(_) => (),
                     }
@@ -196,7 +196,10 @@ impl StateTransaction<'_> {
                     namespace.session_socket_id,
                     namespace.space_id.as_str(),
                     author.address_id.as_str(),
-                    author.agent_session_id.as_ref().map(|s| s.as_str()),
+                    author
+                        .agent_session_id
+                        .as_ref()
+                        .map(crate::AgentSessionId::as_str),
                     include_completed,
                     limit,
                     offset
@@ -227,7 +230,10 @@ impl StateTransaction<'_> {
                     namespace.space_id.as_str(),
                     message_id.as_str(),
                     author.address_id.as_str(),
-                    author.agent_session_id.as_ref().map(|s| s.as_str())
+                    author
+                        .agent_session_id
+                        .as_ref()
+                        .map(crate::AgentSessionId::as_str)
                 ],
                 |row| {
                     Ok((

@@ -452,7 +452,11 @@ fn has_parent_agent_message(brain: &Path, cid: &str) -> bool {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if name == "read.json" || !name.ends_with(".json") {
+        if name == "read.json"
+            || !std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
             continue;
         }
         inspected += 1;
@@ -523,6 +527,10 @@ fn is_subagent_in_summaries_db(app_data_dir: &Path, cid: &str) -> bool {
 /// `runtime`, resets shown-roster memory for this session, and injects
 /// Namedrop's session policy plus any owed deliveries notice in strict
 /// camelCase protojson format.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "a hook runs for its side effects; tests may drop the reply"
+)]
 pub fn run_session_start<M, C, I>(input: &str, runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
 where
     M: crate::mux::Mux,
@@ -819,6 +827,7 @@ impl StopRun {
 ///      interaction!), arms final-reply settlement for the continuation turn,
 ///      and returns `{"decision": "continue", "reason": "<trusted envelope>"}`.
 ///   3. Otherwise returns `{}`.
+#[must_use]
 pub fn run_stop<M, C, I>(input: &str, runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
 where
     M: crate::mux::Mux,
@@ -900,27 +909,24 @@ where
 
     // Step 2: pick up queued mail natively via `decision: "continue"`.
     let now_ms = runtime.clock.now_unix_ms();
-    let output = match pickup_queued_mail_for_continue(conversation_id, runtime) {
-        Some(reason) => {
-            crate::turn_phase::record(
-                runtime.state_directory,
-                runtime.session_socket_id,
-                conversation_id,
-                crate::turn_phase::TurnEdge::Prompt,
-                now_ms,
-            );
-            stop_continue(&reason)
-        }
-        None => {
-            crate::turn_phase::record(
-                runtime.state_directory,
-                runtime.session_socket_id,
-                conversation_id,
-                crate::turn_phase::TurnEdge::Stop,
-                now_ms,
-            );
-            json!({})
-        }
+    let output = if let Some(reason) = pickup_queued_mail_for_continue(conversation_id, runtime) {
+        crate::turn_phase::record(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            conversation_id,
+            crate::turn_phase::TurnEdge::Prompt,
+            now_ms,
+        );
+        stop_continue(&reason)
+    } else {
+        crate::turn_phase::record(
+            runtime.state_directory,
+            runtime.session_socket_id,
+            conversation_id,
+            crate::turn_phase::TurnEdge::Stop,
+            now_ms,
+        );
+        json!({})
     };
     StopRun {
         output,
@@ -936,6 +942,7 @@ where
 /// refuses symlinks/FIFOs/relative paths, stops at a `USER_INPUT` boundary so
 /// an earlier turn's answer is never leaked into a text-less turn, and handles
 /// both string and array-of-parts `"content"` fields.
+#[must_use]
 pub fn extract_last_planner_response(transcript_path: &Path) -> Option<String> {
     if !transcript_path.is_absolute() {
         return None;

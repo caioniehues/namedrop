@@ -51,11 +51,7 @@ pub fn execute_terminal<M: MuxRead, C: Clock, I: IdGenerator>(
         .panes
         .iter()
         .find(|p| Some(p.pane_id.as_str()) == runtime.current_pane_id)
-        .ok_or(runtime.mux.endpoint().kind.text(
-            "terminal runner requires its current Herdr pane",
-            "terminal runner requires its current Rex pane",
-            "terminal runner requires its current Herdr app pane",
-        ))?;
+        .ok_or("terminal runner requires its current Rex pane")?;
     if pane.agent.is_some() {
         return Err("terminal pane now contains an agent; command was not executed".to_owned());
     }
@@ -180,11 +176,11 @@ fn process_info(mux: &impl MuxRead, pane_id: &str) -> Option<ShellProcess> {
 
 /// A pane ID inherited from the environment only identifies this process when
 /// the process runs inside that pane, under its shell, or its agent session is
-/// the one Herdr says runs in that pane (Claude Code's Bash can sit outside the
+/// the one Rex says runs in that pane (an agent's shell tool can sit outside the
 /// shell's process tree). A daemon keeps the variables of the pane it was first
 /// started from, so the inherited value can name a pane the caller left long
 /// ago. Acting as that pane is a silent identity error, so the check refuses
-/// instead of falling back. When Herdr does not answer, nothing was learned
+/// instead of falling back. When Rex does not answer, nothing was learned
 /// about the pane, so its own error is the reason given. `name` says which
 /// variable held the pane ID.
 pub fn verify_inherited_pane(
@@ -292,18 +288,7 @@ pub fn detect_pane_type<M: MuxRead, C, I>(
         .panes
         .iter()
         .find(|p| Some(p.pane_id.as_str()) == runtime.current_pane_id)
-        .ok_or_else(|| {
-            runtime
-                .mux
-                .endpoint()
-                .kind
-                .text(
-                    "name must run from the Herdr pane being named",
-                    "name must run from the Rex pane being named",
-                    "name must run from the Herdr app pane being named",
-                )
-                .to_owned()
-        })?;
+        .ok_or_else(|| "name must run from the Rex pane being named".to_owned())?;
     if pane.agent.is_some() {
         return Ok(Some(PaneType::Agent));
     }
@@ -348,9 +333,7 @@ mod tests {
     use crate::{ProcessIds, SystemClock, mux::fake::FakeMux};
     use std::path::Path;
 
-    /// The line a terminal attempt types names its location with the flags of
-    /// the endpoint's kind: Herdr's for Herdr, as before, and the neutral
-    /// ones for Rex.
+    /// The line a terminal attempt types names its location with Rex's flags.
     #[test]
     fn a_runner_line_passes_its_location_with_the_flags_of_the_endpoint_s_kind() {
         let mux = FakeMux::world().build();
@@ -359,7 +342,7 @@ mod tests {
             let runtime = LifecycleRuntime {
                 state_directory: Path::new("/state"),
                 home_directory: None,
-                agent_config: Default::default(),
+                agent_config: crate::AgentConfigDirectories::default(),
                 cwd: Path::new("/repo"),
                 workspace_id: None,
                 current_pane_id: None,

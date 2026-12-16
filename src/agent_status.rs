@@ -144,7 +144,8 @@ where
     });
 
     let ordered = wait_first_order(&visible, origin, &waits);
-    let live_ipc = crate::ipc::query_live_sessions(runtime.state_directory);
+    let live_ipc =
+        crate::ipc::query_live_sessions(runtime.state_directory, runtime.session_socket_id);
     let row_context = PaneRowContext {
         addresses: &addresses,
         live_ipc: &live_ipc,
@@ -188,7 +189,7 @@ where
             "workspace_id": discovered.workspace_id,
             "pane_id": origin.pane_id,
             "terminal_id": origin.terminal_id,
-            "session_id": origin.agent_session_id().map(|session| session.as_str()),
+            "session_id": origin.agent_session_id().map(super::domain::AgentSessionId::as_str),
             "host": host(origin),
             "cwd": origin.cwd,
             "label": label(origin, &addresses),
@@ -274,7 +275,9 @@ fn bound_origin<'a>(
         );
     }
     let expected_session = expected_session.filter(|session| !session.is_empty());
-    let observed_session = origin.agent_session_id().map(|session| session.as_str());
+    let observed_session = origin
+        .agent_session_id()
+        .map(super::domain::AgentSessionId::as_str);
     if observed_session != expected_session {
         return Err(
             "The invoking pane is running a different agent session. Close this panel and open it \
@@ -664,7 +667,7 @@ where
         let mut row = json!({
             "pane_id": pane.pane_id,
             "terminal_id": pane.terminal_id,
-            "session_id": pane.agent_session_id().map(|session| session.as_str()),
+            "session_id": pane.agent_session_id().map(super::domain::AgentSessionId::as_str),
             "label": label(pane, context.addresses),
             "persona": persona(pane, context.addresses),
             "host": host(pane),
@@ -719,7 +722,10 @@ fn verified_rows(
                 pane.workspace_id == verified.workspace_id
                     && Some(pane.pane_id.as_str()) == row["pane_id"].as_str()
                     && Some(pane.terminal_id.as_str()) == row["terminal_id"].as_str()
-                    && pane.agent_session_id().map(|s| s.as_str()) == row["session_id"].as_str()
+                    && pane
+                        .agent_session_id()
+                        .map(super::domain::AgentSessionId::as_str)
+                        == row["session_id"].as_str()
             });
             if !held {
                 changed += 1;

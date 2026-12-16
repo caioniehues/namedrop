@@ -1,10 +1,13 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createConnection, type Socket } from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 export const ENSURE_BRIDGE_ARGS = ["rex", "ensure"] as const;
+export const IPC_SOCKET_ARGS = ["rex", "ipc-socket"] as const;
+
+/** Arbitrary: `namedrop rex ipc-socket` only asks the local Rex server who it is. */
+const IPC_SOCKET_TIMEOUT_MS = 3_000;
 
 /** @see MAX_LINE_BYTES in src/ipc.rs — caps incoming NDJSON frames to prevent unbounded memory growth. */
 export const MAX_LINE_BYTES = 1024 * 1024;
@@ -157,9 +160,36 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function resolveNamedropSocketPath(env: NodeJS.ProcessEnv = process.env): string {
-  const stateDir = env.NAMEDROP_STATE_DIR?.trim() || path.join(os.homedir(), ".local", "state", "namedrop");
-  return path.join(stateDir, "ipc.sock");
+/**
+ * Asks `namedrop rex ipc-socket` for this Rex server's bridge socket. Each
+ * server has its own, so only the binary, which proves which server this pane
+ * runs on and reads the full state-directory settings, can name it.
+ */
+export function resolveNamedropSocketPath(
+  env: NodeJS.ProcessEnv = process.env,
+  namedropBin: string = resolveNamedropBin(env),
+): string {
+  let printed: string;
+  try {
+    printed = execFileSync(namedropBin, [...IPC_SOCKET_ARGS], {
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: IPC_SOCKET_TIMEOUT_MS,
+    }).trim();
+  } catch (err) {
+    const stderr = isRecord(err) && typeof err.stderr === "string" ? err.stderr.trim() : "";
+    const detail = stderr || (err instanceof Error ? err.message : String(err));
+    throw new NamedropIpcError(`Could not resolve the Namedrop bridge socket: ${detail}`, "unreachable", {
+      transmitted: false,
+    });
+  }
+  if (!path.isAbsolute(printed)) {
+    throw new NamedropIpcError(`\`namedrop rex ipc-socket\` printed no absolute path: ${printed}`, "protocol", {
+      transmitted: false,
+    });
+  }
+  return printed;
 }
 
 export function resolveNamedropBin(env: NodeJS.ProcessEnv = process.env): string {
@@ -364,8 +394,8 @@ function parseAliasChangedEvent(frame: Record<string, unknown>): AliasChangedEve
  * auto-ensuring the bridge, bounded exponential backoff reconnect, and automatic `hello` replay.
  */
 export class NamedropIpcClient {
-  readonly socketPath: string;
   readonly namedropBin: string;
+  #socketPath: string | undefined;
 
   readonly #env: NodeJS.ProcessEnv;
   readonly #requestTimeoutMs: number;
@@ -406,8 +436,8 @@ export class NamedropIpcClient {
 
   constructor(options: NamedropIpcClientOptions = {}) {
     this.#env = options.env ?? process.env;
-    this.socketPath = options.socketPath ?? resolveNamedropSocketPath(this.#env);
     this.namedropBin = options.namedropBin ?? resolveNamedropBin(this.#env);
+    this.#socketPath = options.socketPath;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.#connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.#initialBackoffMs = options.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
@@ -667,10 +697,16 @@ export class NamedropIpcClient {
       throw lastError;
     }
     const detail = lastError instanceof Error ? lastError.message : String(lastError ?? "unknown error");
-    throw new NamedropIpcError(`Failed to connect to Namedrop bridge at ${this.socketPath}: ${detail}`, "unreachable", {
+    throw new NamedropIpcError(`Failed to connect to Namedrop bridge at ${this.#socketPath ?? "(unresolved socket)"}: ${detail}`, "unreachable", {
       transmitted: false,
       ...(lastError !== undefined ? { cause: lastError } : {}),
     });
+  }
+
+  /** Resolved on first use, so a pi outside Rex never runs the binary. Throws when it cannot be named. */
+  get socketPath(): string {
+    this.#socketPath ??= resolveNamedropSocketPath(this.#env, this.namedropBin);
+    return this.#socketPath;
   }
 
   #dialOnce(): Promise<void> {

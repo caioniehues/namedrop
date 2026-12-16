@@ -362,7 +362,7 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     fn fill(&mut self) -> Result<(), WsError> {
-        let mut chunk = [0; 64 * 1024];
+        let mut chunk = vec![0; 64 * 1024];
         let read = self.stream.read(&mut chunk)?;
         if read == 0 {
             return Err(WsError::Closed {
@@ -380,13 +380,14 @@ impl<S: Read + Write> WebSocket<S> {
         frame.reserve(payload.len() + 14);
         frame.push(0x80 | opcode);
         match payload.len() {
-            length @ 0..=125 => frame.push(0x80 | length as u8),
+            length @ 0..=125 => frame.push(0x80 | u8::try_from(length).expect("the arm bounds it")),
             length @ 126..=0xFFFF => {
-                frame.push(0x80 | 126);
-                frame.extend_from_slice(&(length as u16).to_be_bytes());
+                frame.push(0x80 | 0x7E);
+                let length = u16::try_from(length).expect("the arm bounds it");
+                frame.extend_from_slice(&length.to_be_bytes());
             }
             length => {
-                frame.push(0x80 | 127);
+                frame.push(0x80 | 0x7F);
                 frame.extend_from_slice(&(length as u64).to_be_bytes());
             }
         }

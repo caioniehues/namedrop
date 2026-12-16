@@ -4,6 +4,7 @@ use crate::{
 use serde_json::Value;
 
 /// Presentation only: the original response and operation outcome remain intact.
+#[must_use]
 pub fn render_command_result_to_text(result: &CommandResult) -> String {
     render_command_result_to_text_within(result, None)
 }
@@ -12,15 +13,6 @@ pub fn render_command_result_to_text(result: &CommandResult) -> String {
 pub fn render_command_result_to_text_within(
     result: &CommandResult,
     columns: Option<usize>,
-) -> String {
-    render_command_result_to_text_for(result, columns, crate::mux::MuxKind::Rex)
-}
-
-/// Render authored prose for the endpoint without changing response data.
-pub fn render_command_result_to_text_for(
-    result: &CommandResult,
-    columns: Option<usize>,
-    kind: crate::mux::MuxKind,
 ) -> String {
     if let Some(error) = &result.error {
         // Preserve useful line breaks from Clap, but never emit terminal controls.
@@ -115,7 +107,10 @@ pub fn render_command_result_to_text_for(
             lines.push("\nNext steps — for the runtimes you use".into());
             hook_steps(&data["agent_integration_hook_activation"], &mut lines);
             lines.push("  Check Namedrop setup with `namedrop doctor`.".into());
-            lines.push("  Start pi or agy sessions in Rex panes and name them with Ctrl+Alt+N then i.".into());
+            lines.push(
+                "  Start pi or agy sessions in Rex panes and name them with Ctrl+Alt+N then i."
+                    .into(),
+            );
             field("Shell", &data["shell_command"]["next_step"], 1, &mut lines);
             field(
                 "For this terminal",
@@ -128,7 +123,8 @@ pub fn render_command_result_to_text_for(
             field("Command", &data["shell_command"]["path"], 1, &mut lines);
         }
         "deactivate" => lines.push(
-            kind.text("Namedrop deactivated in this space. Names and message history are preserved.", "Namedrop deactivated in this Rex session. Names and message history are preserved.", "Namedrop deactivated in this Herdr app space. Names and message history are preserved.").into(),
+            "Namedrop deactivated in this Rex session. Names and message history are preserved."
+                .into(),
         ),
         "doctor" => {
             if let Ok(report) = serde_json::from_value::<HealthReport>(data.clone()) {
@@ -140,7 +136,8 @@ pub fn render_command_result_to_text_for(
             if let Some(addresses) = data.as_array() {
                 if addresses.is_empty() {
                     lines.push(
-                        kind.text("No names in this space. Use namedrop name @name to name this pane.", "No names in this Rex session. Use namedrop name @name to name this pane.", "No names in this Herdr app space. Use namedrop name @name to name this pane.").into(),
+                        "No names in this Rex session. Use namedrop name @name to name this pane."
+                            .into(),
                     );
                 } else {
                     lines.push(format!(
@@ -190,7 +187,7 @@ pub fn render_command_result_to_text_for(
         "group.list" => {
             if let Some(groups) = data["groups"].as_array() {
                 if groups.is_empty() {
-                    lines.push(kind.text("No saved groups in this space.", "No saved groups in this Rex session.", "No saved groups in this Herdr app space.").into());
+                    lines.push("No saved groups in this Rex session.".into());
                 }
                 for group in groups {
                     group_line(group, &mut lines);
@@ -212,8 +209,8 @@ pub fn render_command_result_to_text_for(
                 "address.unbind" => "Unbound",
                 "address.rename" => "Renamed to",
                 "address.enable" => "Enabled",
-                "address.allow-remote" => kind.text("Allowed commands from other workspaces for", "Allowed commands from other Rex sessions for", "Allowed commands from other Herdr app spaces for"),
-                "address.deny-remote" => kind.text("Turned off commands from other workspaces for", "Turned off commands from other Rex sessions for", "Turned off commands from other Herdr app spaces for"),
+                "address.allow-remote" => "Allowed commands from other Rex sessions for",
+                "address.deny-remote" => "Turned off commands from other Rex sessions for",
                 "address.persona" => {
                     if data["persona"].is_string() {
                         "Set the persona for"
@@ -248,10 +245,10 @@ pub fn render_command_result_to_text_for(
                 alias(&data["alias"])
             )
         }),
-        "worktree.pause" => {
-            lines.push(kind.text("Namedrop paused in this space. Messages will wait until you resume.", "Namedrop paused in this Rex session. Messages will wait until you resume.", "Namedrop paused in this Herdr app space. Messages will wait until you resume.").into())
-        }
-        "worktree.resume" => lines.push(kind.text("Namedrop resumed in this space.", "Namedrop resumed in this Rex session.", "Namedrop resumed in this Herdr app space.").into()),
+        "worktree.pause" => lines.push(
+            "Namedrop paused in this Rex session. Messages will wait until you resume.".into(),
+        ),
+        "worktree.resume" => lines.push("Namedrop resumed in this Rex session.".into()),
         "reconcile" => lines.push("Namedrop reconciliation completed.".into()),
         operation => {
             // Less common operations retain their complete data as labeled text,
@@ -530,6 +527,10 @@ fn is_empty(value: &Value) -> bool {
 }
 
 /// A context size as a person reads it: `310k`, or `1.2M` from a million.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "token counts are far below 2^53, and the text rounds to 0.1M"
+)]
 fn token_count(tokens: u64) -> String {
     if tokens >= 999_500 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)

@@ -12,7 +12,7 @@ use support::TestDirectory;
 const RECORD: &str = "pane-effects: retrying directory open after ENOENT for pane source=runtime\n";
 
 #[test]
-#[ignore]
+#[ignore = "runs only as the child process its parent test spawns"]
 fn fixture_cleanup_child() {
     assert!(std::env::var_os("NAMEDROP_RETRY_DIAGNOSTIC_CHILD").is_some());
     let directory = TestDirectory::new();

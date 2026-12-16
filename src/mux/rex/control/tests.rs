@@ -48,7 +48,7 @@ impl Server {
         };
         let mut mask = [0; 4];
         self.stream.read_exact(&mut mask).unwrap();
-        let mut payload = vec![0; length as usize];
+        let mut payload = vec![0; usize::try_from(length).unwrap()];
         self.stream.read_exact(&mut payload).unwrap();
         for (byte, key) in payload.iter_mut().zip(mask.iter().cycle()) {
             *byte ^= key;
@@ -72,10 +72,10 @@ impl Server {
     fn try_send_frame(&mut self, opcode: u8, payload: &[u8]) -> bool {
         let mut frame = vec![0x80 | opcode];
         match payload.len() {
-            length @ 0..=125 => frame.push(length as u8),
+            length @ 0..=125 => frame.push(u8::try_from(length).unwrap()),
             length @ 126..=0xFFFF => {
                 frame.push(126);
-                frame.extend_from_slice(&(length as u16).to_be_bytes());
+                frame.extend_from_slice(&u16::try_from(length).unwrap().to_be_bytes());
             }
             length => {
                 frame.push(127);
@@ -681,9 +681,9 @@ fn a_read_interrupted_by_a_signal_is_retried() {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = interrupt as *const () as libc::sighandler_t;
-        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigemptyset(&raw mut action.sa_mask);
         assert_eq!(
-            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+            libc::sigaction(libc::SIGUSR2, &raw const action, std::ptr::null_mut()),
             0
         );
     }
@@ -702,7 +702,7 @@ fn a_read_interrupted_by_a_signal_is_retried() {
         let mut connection = open(client, DEFAULT, &cancelled).unwrap();
         // SAFETY: pthread_self has no preconditions.
         thread_id
-            .send(unsafe { libc::pthread_self() } as usize)
+            .send(usize::try_from(unsafe { libc::pthread_self() }).unwrap())
             .unwrap();
         connection
             .request("server.status", None)
@@ -727,6 +727,10 @@ fn cancel_after(cancelled: &Arc<AtomicBool>, after: Duration) -> JoinHandle<Inst
     })
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it fills a slot of optional replies"
+)]
 fn paste(bytes: usize) -> Option<Value> {
     Some(json!({"type": "paste", "text": "p".repeat(bytes)}))
 }
@@ -746,7 +750,7 @@ fn response_frame(id: &str, padding: usize) -> Vec<u8> {
         json!({"type": "response", "id": id, "seq": 0, "payload": {"pad": "x".repeat(padding)}})
             .to_string();
     let mut frame = vec![0x81, 126];
-    frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
     frame.extend_from_slice(text.as_bytes());
     frame
 }
@@ -770,7 +774,7 @@ fn a_stalled_write_times_out_at_its_budget_and_the_drop_adds_no_wait() {
     );
     let waited = started.elapsed();
     drop(connection);
-    let dropped = started.elapsed() - waited;
+    let dropped = started.elapsed().checked_sub(waited).unwrap();
     assert!(
         (Duration::from_millis(300)..Duration::from_millis(450)).contains(&waited),
         "{waited:?}"

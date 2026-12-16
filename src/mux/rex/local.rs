@@ -41,7 +41,8 @@ pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
             gid: 0,
         },
     );
-    let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
+    let mut length =
+        libc::socklen_t::try_from(std::mem::size_of_val(&pid)).expect("fits socklen_t");
     // SAFETY: `pid` is a writable value of `length` bytes, the type this
     // option fills, and the descriptor stays open while `stream` is borrowed.
     let read = unsafe {
@@ -83,9 +84,10 @@ pub(super) fn connect_within(socket: &Path, within: std::time::Duration) -> io::
             format!("{} cannot name a Unix socket", socket.display()),
         ));
     }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    address.sun_family =
+        libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX fits sa_family_t");
     for (slot, byte) in address.sun_path.iter_mut().zip(path) {
-        *slot = *byte as libc::c_char;
+        *slot = libc::c_char::from_ne_bytes([*byte]);
     }
     // SAFETY: socket takes no pointers, and a non-negative result is a new
     // descriptor that `OwnedFd` then closes.
@@ -110,7 +112,8 @@ pub(super) fn connect_within(socket: &Path, within: std::time::Duration) -> io::
         libc::connect(
             fd,
             (&raw const address).cast(),
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>())
+                .expect("fits socklen_t"),
         )
     };
     if connected != 0 {
@@ -131,7 +134,8 @@ pub(super) fn connect_within(socket: &Path, within: std::time::Duration) -> io::
             _ => {}
         }
         let mut pending: libc::c_int = 0;
-        let mut length = std::mem::size_of_val(&pending) as libc::socklen_t;
+        let mut length =
+            libc::socklen_t::try_from(std::mem::size_of_val(&pending)).expect("fits socklen_t");
         // SAFETY: SO_ERROR fills one c_int of `length` bytes.
         let read = unsafe {
             libc::getsockopt(

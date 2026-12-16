@@ -208,7 +208,10 @@ fn four_component_install_is_idempotent_and_remove_preserves_state() {
         .flatten()
         .filter(|entry| {
             entry.file_name().to_str().is_some_and(|name| {
-                name.starts_with("init.lua.namedrop-") && name.ends_with(".bak")
+                name.starts_with("init.lua.namedrop-")
+                    && std::path::Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bak"))
             })
         })
         .collect();

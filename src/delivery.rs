@@ -88,10 +88,12 @@ impl Default for DrainReport {
 }
 
 impl DrainReport {
+    #[must_use]
     pub fn awaits_retry(&self) -> bool {
         !self.pane_lock_deferred.is_empty() || !self.requeued.is_empty() || self.awaits_terminal()
     }
 
+    #[must_use]
     pub fn needs_mailbox_worker(&self) -> bool {
         !self.pane_lock_deferred.is_empty()
             || self.retry_without_event
@@ -100,12 +102,14 @@ impl DrainReport {
             || !self.draft_held.is_empty()
     }
 
+    #[must_use]
     pub fn awaits_terminal(&self) -> bool {
         !self.terminal_waiting.is_empty() || !self.terminal_running.is_empty()
     }
 
     /// When the drain must run again with no other event: the end of an
     /// acknowledgement grace or of a held check-in.
+    #[must_use]
     pub fn next_due_ms(&self) -> Option<u64> {
         self.pending_grace
             .iter()
@@ -152,6 +156,7 @@ pub fn drain_reports(result: &Value) -> impl Iterator<Item = (Option<&str>, Drai
 /// space of the Rex server holding a queued forwarded copy, and every space
 /// whose open coordination has an assignee here, so a worker going idle
 /// reaches its lead's nudge. State that cannot be read still wakes this space.
+#[must_use]
 pub fn spaces_to_wake(
     state_directory: &std::path::Path,
     session_socket_id: &str,
@@ -184,6 +189,7 @@ pub fn spaces_to_wake(
 }
 
 /// Whether mail queued in `space` waits for the Agent Session `session`.
+#[must_use]
 pub fn mail_waits_for_session(
     state: &std::path::Path,
     socket: &str,
@@ -213,6 +219,7 @@ pub fn mail_waits_for_session(
         .unwrap_or(false)
 }
 
+#[must_use]
 pub fn drain_receipt<M, C, I>(runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
 where
     M: crate::mux::Mux,
@@ -526,21 +533,27 @@ where
     let now = runtime.clock.now_unix_ms();
     // An interrupted helper has no exit result. Once its shell is available
     // again, retain the ambiguity instead of treating shell idleness as success.
-    let inflight = store
-        .transaction(|tx| tx.inflight_delivery_attempts(&namespace))
+    let interrupted = store
+        .transaction(|tx| {
+            let mut interrupted = Vec::new();
+            for attempt in tx.inflight_delivery_attempts(&namespace)? {
+                if now.saturating_sub(attempt.created_at_ms) >= ACKNOWLEDGEMENT_GRACE_MS
+                    && tx
+                        .terminal_execution(&namespace, &attempt.attempt_id)?
+                        .is_some_and(|(_, started)| started.is_some())
+                    && tx
+                        .terminal_result(&namespace, &attempt.attempt_id)?
+                        .is_none()
+                {
+                    interrupted.push(attempt);
+                }
+            }
+            Ok(interrupted)
+        })
         .map_err(|e| e.to_string())?;
-    for attempt in inflight {
-        let terminal = store
-            .transaction(|tx| tx.terminal_execution(&namespace, &attempt.attempt_id))
-            .map_err(|e| e.to_string())?;
-        if terminal.is_some_and(|(_, started)| started.is_some())
-            && now.saturating_sub(attempt.created_at_ms) >= ACKNOWLEDGEMENT_GRACE_MS
-            && store
-                .transaction(|tx| tx.terminal_result(&namespace, &attempt.attempt_id))
-                .map_err(|e| e.to_string())?
-                .is_none()
-            && crate::terminal::shell_is_available(runtime.mux, &attempt.pane_id)
-        {
+    // Ask Rex outside the transaction, so no write lock waits on the server.
+    for attempt in interrupted {
+        if crate::terminal::shell_is_available(runtime.mux, &attempt.pane_id) {
             store
                 .transaction(|tx| {
                     tx.hold_delivery_attempt(
@@ -853,29 +866,36 @@ where
                             envelope: payload.envelope,
                             urgent,
                         };
-                        crate::ipc::try_dispatch_to_pi(runtime.state_directory, &req).map(|res| {
-                            match res {
-                                Ok(_mode) => InputOutcome::Delivered,
-                                Err(why) => InputOutcome::Declined(Retry::AfterDelay, why),
+                        match crate::ipc::try_dispatch_to_pi(
+                            runtime.state_directory,
+                            runtime.session_socket_id,
+                            &req,
+                        ) {
+                            crate::ipc::PiDispatch::NotConnected => None,
+                            crate::ipc::PiDispatch::Delivered(_) => Some(InputOutcome::Delivered),
+                            crate::ipc::PiDispatch::Declined(why) => {
+                                Some(InputOutcome::Declined(Retry::AfterDelay, why))
                             }
-                        })
+                            crate::ipc::PiDispatch::Ambiguous(why) => {
+                                Some(InputOutcome::Ambiguous(why))
+                            }
+                        }
                     })
                 } else {
                     None
                 };
-            match ipc_outcome {
-                Some(outcome) => outcome,
-                None => {
-                    let expect = pane.agent.as_ref().expect("live candidate checked");
-                    effects.prompt(
-                        runtime.mux,
-                        &owner,
-                        crate::mux::PromptRequest {
-                            expect,
-                            text: &prompt,
-                        },
-                    )
-                }
+            if let Some(outcome) = ipc_outcome {
+                outcome
+            } else {
+                let expect = pane.agent.as_ref().expect("live candidate checked");
+                effects.prompt(
+                    runtime.mux,
+                    &owner,
+                    crate::mux::PromptRequest {
+                        expect,
+                        text: &prompt,
+                    },
+                )
             }
         };
         let attribution = MutationAttribution::new(
@@ -1178,14 +1198,15 @@ where
         if pane.accepts_prompt() {
             return None;
         }
-        let connected = crate::ipc::query_live_sessions(runtime.state_directory)
-            .into_iter()
-            .any(|live| {
-                live.pane_id == pane.pane_id
-                    || pane
-                        .agent_session_id()
-                        .is_some_and(|session| live.session_id == session.as_str())
-            });
+        let connected =
+            crate::ipc::query_live_sessions(runtime.state_directory, runtime.session_socket_id)
+                .into_iter()
+                .any(|live| {
+                    live.pane_id == pane.pane_id
+                        || pane
+                            .agent_session_id()
+                            .is_some_and(|session| live.session_id == session.as_str())
+                });
         return if connected {
             None
         } else {
@@ -1338,7 +1359,7 @@ fn typed<'a>(held: &'a [&'a Cell]) -> impl Iterator<Item = char> + 'a {
     let hinted = held.iter().any(|cell| cell.faint);
     held.iter()
         .filter(move |cell| {
-            !cell.character.is_whitespace() && !cell.faint && !(cell.cursor && hinted)
+            !(cell.character.is_whitespace() || cell.faint || cell.cursor && hinted)
         })
         .map(|cell| cell.character)
 }

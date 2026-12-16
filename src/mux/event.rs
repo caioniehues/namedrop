@@ -35,6 +35,7 @@ pub enum MuxEvent {
 
 impl MuxEvent {
     /// The space the event happened in: a moved pane's former one.
+    #[must_use]
     pub fn space(&self) -> &SpaceId {
         match self {
             Self::PaneAppeared(slot)

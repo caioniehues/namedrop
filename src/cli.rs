@@ -60,6 +60,7 @@ pub struct RuntimeOptions {
 
 impl RuntimeOptions {
     /// The location flags, for choosing the home.
+    #[must_use]
     pub fn flags(&self) -> crate::mux::home::Flags<'_> {
         crate::mux::home::Flags {
             endpoint: self.endpoint.as_deref(),
@@ -79,6 +80,7 @@ pub struct InstallOptions {
 }
 
 impl Cli {
+    #[must_use]
     pub fn command_for(_kind: crate::mux::MuxKind) -> clap::Command {
         Self::command()
     }
@@ -104,6 +106,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn explicit_state(&self) -> Option<&Path> {
         self.stop_hook_state_directory()
             .or_else(|| self.stop_worker_state_directory())
@@ -125,10 +128,12 @@ impl Cli {
         )
     }
 
+    #[must_use]
     pub fn is_mcp(&self) -> bool {
         matches!(self.command, Command::Mcp)
     }
 
+    #[must_use]
     pub fn agy_hook(&self) -> Option<(AgyHookEvent, Option<&Path>)> {
         match &self.command {
             Command::Hook {
@@ -146,6 +151,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn result_format(&self, terminal: bool) -> ResultFormat {
         if self.json {
             ResultFormat::Full
@@ -185,10 +191,12 @@ impl Cli {
         )
     }
 
+    #[must_use]
     pub fn operation(&self) -> &'static str {
         self.command.operation()
     }
 
+    #[must_use]
     pub fn input_is_file(&self) -> bool {
         self.input_json_file.is_some()
     }
@@ -209,6 +217,7 @@ impl Cli {
         Ok(value)
     }
 
+    #[must_use]
     pub fn described_operation(&self) -> Option<&str> {
         match &self.command {
             Command::Describe(args) => args.operation.as_deref(),
@@ -216,6 +225,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn user_prompt_submit_hook_state_directory(&self) -> Option<&Path> {
         match &self.command {
             Command::Hook {
@@ -225,6 +235,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn stop_hook_state_directory(&self) -> Option<&Path> {
         match &self.command {
             Command::Hook {
@@ -234,6 +245,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn stop_worker_state_directory(&self) -> Option<&Path> {
         match &self.command {
             Command::Hook {
@@ -243,6 +255,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn mailbox_wake_hook_state_directory(&self) -> Option<&Path> {
         match &self.command {
             Command::Hook {
@@ -252,6 +265,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn session_start_hook_state_directory(&self) -> Option<&Path> {
         match &self.command {
             Command::Hook {
@@ -261,6 +275,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn is_rex_bridge(&self) -> bool {
         matches!(
             self.command,
@@ -270,6 +285,7 @@ impl Cli {
         )
     }
 
+    #[must_use]
     pub fn is_rex_sessions(&self) -> bool {
         matches!(
             self.command,
@@ -279,6 +295,7 @@ impl Cli {
         )
     }
 
+    #[must_use]
     pub fn rex_action(&self) -> Option<&str> {
         match &self.command {
             Command::Rex {
@@ -299,6 +316,17 @@ impl Cli {
         )
     }
 
+    /// Return `true` when the subcommand is `namedrop rex ipc-socket`.
+    #[must_use]
+    pub fn is_rex_ipc_socket(&self) -> bool {
+        matches!(
+            self.command,
+            Command::Rex {
+                command: RexCommand::IpcSocket
+            }
+        )
+    }
+
     /// Return `true` when the subcommand is `namedrop rex ensure` without `--from-server`.
     #[must_use]
     pub fn is_rex_ensure(&self) -> bool {
@@ -310,6 +338,7 @@ impl Cli {
         )
     }
 
+    #[must_use]
     pub fn is_agent_status_worker_hook(&self) -> bool {
         matches!(
             self.command,
@@ -321,6 +350,7 @@ impl Cli {
 
     /// The name supplied by the one-step setup command. Both `reviewer` and
     /// `@reviewer` are accepted; the stored name never includes the at-sign.
+    #[must_use]
     pub fn agent_name(&self) -> Option<&str> {
         match &self.command {
             Command::Name(args) => Some(&args.alias),
@@ -328,6 +358,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn name_pane_type(&self) -> Option<crate::PaneType> {
         match &self.command {
             Command::Name(args) => args.pane_type,
@@ -337,6 +368,7 @@ impl Cli {
 
     /// The persona to save while naming. `None` keeps the saved one; `--generic`
     /// is the empty description that clears it.
+    #[must_use]
     pub fn name_persona(&self) -> Option<&str> {
         match &self.command {
             Command::Name(args) if args.generic => Some(""),
@@ -345,6 +377,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn terminal_attempt(&self) -> Option<&str> {
         match &self.command {
             Command::TerminalExecute { attempt_id } => Some(attempt_id),
@@ -352,6 +385,7 @@ impl Cli {
         }
     }
 
+    #[must_use]
     pub fn naming_ui(&self) -> Option<(bool, UiMode)> {
         match self.command {
             Command::Ui {
@@ -485,6 +519,8 @@ enum RexCommand {
     Bridge,
     /// Run a Namedrop palette action in this process.
     Action { name: String },
+    /// Print the path of the bridge socket `pi` uses for the current Rex server.
+    IpcSocket,
     /// Start the bridge for the current Rex server.
     Ensure {
         /// Require the parent process to be the Rex server itself (load-time start).
@@ -545,6 +581,9 @@ impl Command {
             Self::Rex {
                 command: RexCommand::Ensure { .. },
             } => "rex.ensure",
+            Self::Rex {
+                command: RexCommand::IpcSocket,
+            } => "rex.ipc-socket",
         }
     }
 }
@@ -871,7 +910,7 @@ struct HookArgs {
 
 #[derive(Debug, Args)]
 struct AgyHookArgs {
-    /// Optional explicit state directory; falls back to NAMEDROP_STATE_DIR or default Rex state dir.
+    /// Optional explicit state directory; falls back to `NAMEDROP_STATE_DIR` or default Rex state dir.
     #[arg(long, value_name = "PATH")]
     state_directory: Option<PathBuf>,
 }

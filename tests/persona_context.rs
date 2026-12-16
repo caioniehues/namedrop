@@ -1754,7 +1754,7 @@ fn the_installed_session_start_hooks_keep_their_runtime_commands() {
 }
 
 /// The rendered reply line binds only what its recipient authors plus the
-/// attempt id; the CLI derives request_id, author_kind and in_reply_to from
+/// attempt id; the CLI derives `request_id`, `author_kind` and `in_reply_to` from
 /// that id. Older sessions and `control.tool` keep sending the full form, so
 /// the two must be one input: one message, and the second is a replay of the
 /// first whichever ran first.
@@ -1896,7 +1896,7 @@ fn a_session_is_shown_the_rows_again_only_when_a_peer_changed() {
     assert_eq!(context(&whole), changed);
 }
 
-/// Every SessionStart may hand the host a context without the roster, so the
+/// Every `SessionStart` may hand the host a context without the roster, so the
 /// next turn carries all of it. The hook resets without a pane runtime, which
 /// under Codex's shared app-server it usually cannot build.
 #[test]
@@ -2165,7 +2165,7 @@ fn a_roster_that_could_not_be_read_is_never_said_to_be_gone() {
 }
 
 /// Two panes can resume one session id. Each is shown what its own turns
-/// carried, and a SessionStart of that session, which cannot tell which pane
+/// carried, and a `SessionStart` of that session, which cannot tell which pane
 /// it runs in, shows both the whole roster again.
 #[test]
 fn two_panes_of_one_session_keep_separate_memories_and_one_start_resets_both() {

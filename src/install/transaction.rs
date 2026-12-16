@@ -224,7 +224,7 @@ pub(crate) fn first<T>(
     targets.extend(command::shell_startup_files(home));
     targets.extend([
         home.join(".local/bin/namedrop"),
-        config.install_record(home),
+        crate::locator::install_record(home),
         crate::locator::install_record(home),
         record.to_owned(),
     ]);

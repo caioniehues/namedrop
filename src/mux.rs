@@ -54,6 +54,7 @@ pub struct Connector {
 }
 
 impl Connector {
+    #[must_use]
     pub fn new(state: &Path) -> Self {
         Self {
             state: state.to_owned(),

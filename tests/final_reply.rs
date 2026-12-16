@@ -164,10 +164,14 @@ fn send_ws_frame(stream: &mut UnixStream, opcode: u8, payload: &[u8]) -> io::Res
     let mut frame = Vec::with_capacity(10 + payload.len());
     frame.push(0x80 | opcode);
     if payload.len() < 126 {
-        frame.push(payload.len() as u8);
-    } else if payload.len() <= usize::from(u16::MAX) {
+        frame.push(u8::try_from(payload.len()).expect("checked above"));
+    } else if u16::try_from(payload.len()).is_ok() {
         frame.push(126);
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(
+            &u16::try_from(payload.len())
+                .expect("checked above")
+                .to_be_bytes(),
+        );
     } else {
         frame.push(127);
         frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
@@ -1054,7 +1058,10 @@ fn a_prompt_from_another_session_or_a_later_turn_never_settles_the_delivery() {
     space.forget_presentation();
     space.prompt(REVIEWER_PANE, "session-reviewer", CLAUDE, &ask);
     space.stop("session-reviewer", ("prompt_id", "a-later-turn"), "pong");
-    assert!(space.dispositions().is_empty());
+    assert_eq!(
+        space.dispositions(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
     assert_eq!(space.herdr.prompt_count(LEAD_PANE), 0);
     assert_eq!(space.claims()[0]["state"], json!({"left":"interrupted"}));
 }
@@ -1134,7 +1141,10 @@ fn background_work_at_the_stop_leaves_the_reply_for_the_agent_to_settle() {
         &space.runtime(REVIEWER_PANE),
     );
     space.stop("session-reviewer", continuation, "The build passed.");
-    assert!(space.dispositions().is_empty());
+    assert_eq!(
+        space.dispositions(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
     assert_eq!(space.herdr.prompt_count(LEAD_PANE), 0);
     let inbox =
         execute_integration_operation("delivery.inbox", json!({}), &space.runtime(REVIEWER_PANE))
@@ -1694,7 +1704,7 @@ fn a_reply_recorded_before_the_stop_worker_died_is_delivered_once_after_a_restar
         space.dispositions(),
         [vec![attempt.clone(), "reply".to_owned()]]
     );
-    assert!(space.answers(LEAD_PANE).is_empty());
+    assert_eq!(space.answers(LEAD_PANE), [] as [std::string::String; 0]);
 
     let restart = || {
         execute_lifecycle_operation("reconcile", json!({}), &space.runtime(LEAD_PANE)).unwrap();
@@ -1780,10 +1790,16 @@ fn a_delivery_whose_stop_never_ran_stays_in_the_inbox_until_settled_once() {
         &space.runtime(REVIEWER_PANE),
     );
     space.installed_stop("session-reviewer", "later-turn", "Let me check my inbox.");
-    assert!(space.dispositions().is_empty());
-    assert!(space.answers(LEAD_PANE).is_empty());
+    assert_eq!(
+        space.dispositions(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
+    assert_eq!(space.answers(LEAD_PANE), [] as [std::string::String; 0]);
     assert_eq!(space.claims()[0]["state"], json!({"left":"interrupted"}));
-    assert!(attempts(&space.inbox(LEAD_PANE)).is_empty());
+    assert_eq!(
+        attempts(&space.inbox(LEAD_PANE)),
+        [] as [std::string::String; 0]
+    );
     let recovered = space.inbox(REVIEWER_PANE);
     assert_eq!(attempts(&recovered), [attempt.as_str()]);
 
@@ -1798,7 +1814,10 @@ fn a_delivery_whose_stop_never_ran_stays_in_the_inbox_until_settled_once() {
     assert_eq!(space.dispositions(), [vec![attempt, "reply".to_owned()]]);
     assert_eq!(space.bodies(), ["Reply with the single word pong.", "pong"]);
     assert_eq!(space.answers(LEAD_PANE), ["pong"]);
-    assert!(attempts(&space.inbox(REVIEWER_PANE)).is_empty());
+    assert_eq!(
+        attempts(&space.inbox(REVIEWER_PANE)),
+        [] as [std::string::String; 0]
+    );
 }
 
 /// Every way a claim can end without settling leaves the delivery open after
@@ -2261,7 +2280,10 @@ fn a_settle_that_fails_says_why_and_keeps_the_way_back() {
             &space.runtime(REVIEWER_PANE),
         )
         .unwrap();
-        assert!(space.unresolved_disposition_warnings().is_empty());
+        assert_eq!(
+            space.unresolved_disposition_warnings(),
+            [] as [std::vec::Vec<std::string::String>; 0]
+        );
     }
 }
 
@@ -2290,7 +2312,10 @@ fn a_tracked_settle_that_fails_warns_the_person_until_the_agent_answers() {
     let mut reply = bound_reply(&space, &ask, "@lead pong");
     reply["work_outcome"] = json!("completed");
     dispatch::message("reply", reply, &space.runtime(REVIEWER_PANE)).unwrap();
-    assert!(space.unresolved_disposition_warnings().is_empty());
+    assert_eq!(
+        space.unresolved_disposition_warnings(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 }
 
 /// When the reviewer's pane is first seen idle past the acknowledgement grace
@@ -2500,7 +2525,10 @@ fn a_failed_settle_does_not_reopen_an_acknowledged_warning() {
         42,
         &mut |_| Err("the router is out of cheese".to_owned()),
     );
-    assert!(space.unresolved_disposition_warnings().is_empty());
+    assert_eq!(
+        space.unresolved_disposition_warnings(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 }
 
 /// The person reads the name, not the escape that keeps it from waking anyone.
@@ -3237,7 +3265,7 @@ fn a_stop_no_held_delivery_can_wake_on_starts_no_worker() {
     let before = saved();
     space.reviewer_stop("typed-turn", "src/main.rs.", &[], &space.transcript());
     assert_eq!(saved(), before, "the Stop handed its turn to a worker");
-    assert!(space.answers(LEAD_PANE).is_empty());
+    assert_eq!(space.answers(LEAD_PANE), [] as [std::string::String; 0]);
     assert_eq!(space.claims()[0]["state"], json!({"left":"held"}));
 }
 
@@ -3475,7 +3503,10 @@ fn a_held_answer_whose_pane_is_closed_warns_once_until_acknowledged() {
     let space = Space::new();
     let ask = space.held_on_first_task();
     space.settle_attempt(&ask);
-    assert!(space.disposition_warnings_ever().is_empty());
+    assert_eq!(
+        space.disposition_warnings_ever(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
     space.close_reviewer_pane();
     let warnings = space.unresolved_disposition_warnings();
     assert_eq!(warnings.len(), 1, "closing the pane warned nothing");
@@ -3486,7 +3517,10 @@ fn a_held_answer_whose_pane_is_closed_warns_once_until_acknowledged() {
     space
         .acknowledge(&ask)
         .expect("a closed pane leaves nobody to answer");
-    assert!(space.unresolved_disposition_warnings().is_empty());
+    assert_eq!(
+        space.unresolved_disposition_warnings(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
     space.observe_settled();
     assert!(
         space.unresolved_disposition_warnings().is_empty(),
@@ -3555,7 +3589,10 @@ fn a_held_answer_whose_woken_turn_says_nothing_warns_as_unanswered() {
     let space = Space::new();
     let ask = space.held_on_first_task();
     space.settle_attempt(&ask);
-    assert!(space.disposition_warnings_ever().is_empty());
+    assert_eq!(
+        space.disposition_warnings_ever(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
     space.woken_by_first_task("");
     assert_eq!(space.claims()[0]["state"], json!({"left":"no_final_text"}));
     let warnings = space.unresolved_disposition_warnings();
@@ -3991,7 +4028,10 @@ fn a_pane_that_never_comes_back_loses_its_held_answer_after_the_grace() {
         "{warnings:?}"
     );
     space.acknowledge_at(&ask, lost_at).unwrap();
-    assert!(space.unresolved_disposition_warnings().is_empty());
+    assert_eq!(
+        space.unresolved_disposition_warnings(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 }
 
 /// The warning a pane gone past the grace raised goes once the same session
@@ -4055,7 +4095,10 @@ fn a_turn_that_ends_with_no_stop_warns_while_its_pane_sits_idle() {
         "nothing wakes the drain to judge the turn again"
     );
     assert_eq!(space.observe_at(IDLE + STOP_ARRIVAL_GRACE_MS - 1), due);
-    assert!(space.disposition_warnings_ever().is_empty());
+    assert_eq!(
+        space.disposition_warnings_ever(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
     assert_eq!(space.observe_at(IDLE + STOP_ARRIVAL_GRACE_MS), None);
     let warnings = space.unresolved_disposition_warnings();
     assert_eq!(warnings.len(), 1, "an unanswered request warned nothing");
@@ -4216,7 +4259,10 @@ fn a_held_answer_to_an_agent_posts_no_note() {
     let space = Space::new();
     space.held_on_first_task();
     assert!(space.notes().is_empty(), "{:?}", space.notes());
-    assert!(space.relayed().is_empty());
+    assert_eq!(
+        space.relayed(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 }
 
 /// The recorded busy turn's typed prompt and the notice Claude Code queued
@@ -4626,7 +4672,10 @@ fn a_held_pointer_turn_leaves_the_delivery_open_and_shows_the_way_back() {
     let attempt = ask["control"]["attempt_id"].as_str().unwrap().to_owned();
     space.stop_with("session-reviewer", CLAUDE, "Still running the tests.", true);
     assert_eq!(space.claims()[0]["state"], json!({"left":"held"}));
-    assert!(space.dispositions().is_empty());
+    assert_eq!(
+        space.dispositions(),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 
     let later = space.prompt(
         REVIEWER_PANE,
@@ -4967,10 +5016,10 @@ fn the_prompt_hook_s_wake_keeps_a_space_named_without_a_socket() {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
+    let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
+        .unwrap();
+    u64::try_from(since_epoch.as_millis()).unwrap()
 }
 
 impl Space {

@@ -23,7 +23,7 @@ const DIRECTORY: &str = "roster-shown";
 
 /// A session quiet this long is shown its whole roster again. Pruning by age
 /// bounds how many files the directory holds.
-const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const KEPT_FOR: Duration = Duration::from_hours(168);
 
 const MAX_BYTES: u64 = 4096;
 
@@ -123,7 +123,7 @@ struct SessionStartInput {
     session_id: Option<String>,
 }
 
-/// Any SessionStart (startup, resume, clear, compaction, fork) gives the host
+/// Any `SessionStart` (startup, resume, clear, compaction, fork) gives the host
 /// a context that may no longer hold the roster, so the session's next turn
 /// shows all of it. It needs only the state directory; without a pane runtime
 /// no inherited pane id can be trusted, so every pane's memory of the session

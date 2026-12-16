@@ -295,7 +295,7 @@ fn bound_without_listening(path: &Path) {
     let bytes = path.as_os_str().as_bytes();
     assert!(bytes.len() < address.sun_path.len());
     for (to, from) in address.sun_path.iter_mut().zip(bytes) {
-        *to = *from as libc::c_char;
+        *to = libc::c_char::from_ne_bytes([*from]);
     }
     let length = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>()).unwrap();
     // SAFETY: `address` is a valid sockaddr_un of `length` bytes.

@@ -122,7 +122,7 @@ mod tests {
     fn a_pointer_matches_its_own_envelope_after_a_draft_and_rewrapping() {
         let prompt = prompt(&envelope("Reply with pong. \n\nThanks"), &pointer()).unwrap();
         assert!(prompt.starts_with("Namedrop message 0a1b2c3d from @codex."));
-        let typed = format!("draft text\n{}", prompt.replacen("\n", " \n  ", 1));
+        let typed = format!("draft text\n{}", prompt.replacen('\n', " \n  ", 1));
         assert_eq!(strip_matching(&typed, &prompt), Some("draft text\n"));
         let other = super::prompt(&envelope("Reply with ping."), &pointer()).unwrap();
         assert_eq!(strip_matching(&typed, &other), None);

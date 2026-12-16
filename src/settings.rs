@@ -24,6 +24,7 @@ pub struct Settings {
 }
 
 impl Settings {
+    #[must_use]
     pub fn pi_argv(&self) -> Vec<String> {
         self.pi_command
             .as_ref()
@@ -32,6 +33,7 @@ impl Settings {
             .unwrap_or_else(|| vec!["pi".to_owned()])
     }
 
+    #[must_use]
     pub fn agy_argv(&self) -> Vec<String> {
         self.agy_command
             .as_ref()
@@ -41,16 +43,46 @@ impl Settings {
     }
 }
 
+#[must_use]
 pub fn config_dir(home: &Path) -> PathBuf {
     home.join(".config/namedrop")
 }
 
+#[must_use]
 pub fn settings_path(home: &Path) -> PathBuf {
     config_dir(home).join("settings.json")
 }
 
-pub fn ipc_socket_path(state: &Path) -> PathBuf {
-    state.join("ipc.sock")
+/// The bridge socket `pi` uses for the Rex server `endpoint_key`. Each server
+/// gets its own, so two servers sharing a state directory never take over each
+/// other's socket. Long paths need a private directory outside the state tree.
+pub fn ipc_socket_path(state: &Path, endpoint_key: &str) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::SocketAddr,
+    };
+
+    let hash = crate::lower_hex(&Sha256::digest(endpoint_key.as_bytes()));
+    let path = state.join(format!("ipc-{}.sock", &hash[..16]));
+    if SocketAddr::from_pathname(&path).is_ok() {
+        return Ok(path);
+    }
+
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/namedrop-ipc-{uid}"));
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(&dir)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err);
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other("unsafe Namedrop IPC directory"));
+    }
+    let state_hash = crate::lower_hex(&Sha256::digest(state.as_os_str().as_encoded_bytes()));
+    Ok(dir.join(format!("{}-{}.sock", &state_hash[..16], &hash[..16])))
 }
 
 pub fn load_settings(home: &Path) -> Result<Settings, String> {
@@ -64,6 +96,7 @@ pub fn load_settings(home: &Path) -> Result<Settings, String> {
 }
 
 /// Whether the process is running inside an agent session (`pi` or `agy`).
+#[must_use]
 pub fn runs_in_agent_session() -> bool {
     AGENT_SESSION_MARKERS
         .iter()

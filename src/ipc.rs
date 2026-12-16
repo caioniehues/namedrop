@@ -1,6 +1,6 @@
 //! Local Unix-socket NDJSON IPC server hosted by `namedrop rex bridge`.
 //!
-//! Live `pi` extensions connect to `<state>/ipc.sock` so the bridge can track
+//! Live `pi` extensions connect to `<state>/ipc-<endpoint>.sock` so the bridge can track
 //! active sessions, push deliveries directly without terminal keystroke
 //! emulation, intercept leading `@mentions`, inject once-per-session policy and
 //! unseen roster deltas, auto-settle final replies, and dispatch the 8 unified
@@ -56,6 +56,9 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 const DELIVERY_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_DISPATCH_READ_TIMEOUT: Duration = Duration::from_secs(4);
+/// Dispatch reasons sent after the push was written, when `pi` may hold it.
+const ACK_TIMEOUT: &str = "ack_timeout";
+const CLIENT_DISCONNECTED: &str = "client_disconnected";
 const CLIENT_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Metadata for a live agent session connected to the bridge IPC socket.
@@ -299,7 +302,7 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Starts the Unix-socket NDJSON IPC server at `<state>/ipc.sock` with mode `0o600`.
+/// Starts the Unix-socket NDJSON IPC server at `<state>/ipc-<endpoint>.sock` with mode `0o600`.
 pub fn start(state: &Path, endpoint: &Endpoint) -> io::Result<ServerHandle> {
     start_inner(state, endpoint, None, None)
 }
@@ -310,7 +313,7 @@ fn start_inner(
     mux: Option<Arc<dyn Mux>>,
     home_directory: Option<PathBuf>,
 ) -> io::Result<ServerHandle> {
-    let socket_path = ipc_socket_path(state);
+    let socket_path = ipc_socket_path(state, &endpoint.key)?;
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -351,13 +354,22 @@ fn start_inner(
     })
 }
 
-/// Attempts to push a delivery directly to a live `pi` session via the bridge IPC socket.
-///
-/// Returns:
-/// - `None` if the IPC socket is unavailable or the target pane/session is not connected.
-/// - `Some(Ok(mode))` if pushed and acknowledged (`"steer"` or `"followUp"`).
-/// - `Some(Err(reason))` if the client rejected the delivery or failed to acknowledge.
-pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> Option<Result<String, String>> {
+/// What happened to a delivery pushed to a live `pi` session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PiDispatch {
+    /// No bridge or no live `pi` session for the pane: nothing was sent.
+    NotConnected,
+    /// `pi` took the delivery in this mode (`"steer"` or `"followUp"`).
+    Delivered(String),
+    /// `pi` did not take the delivery, so it can be queued again.
+    Declined(String),
+    /// `pi` may hold the delivery already, so it must never be sent again.
+    Ambiguous(String),
+}
+
+/// Pushes a delivery directly to a live `pi` session via the bridge IPC socket.
+#[must_use]
+pub fn try_dispatch_to_pi(state: &Path, endpoint_key: &str, req: &PiDeliveryRequest) -> PiDispatch {
     let payload = json!({
         "id": "dispatch-to-pi",
         "type": "dispatch_to_pi",
@@ -372,35 +384,42 @@ pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> Option<Resul
         "envelope": req.envelope,
         "urgent": req.urgent,
     });
-    let response = client_rpc(state, &payload, CLIENT_DISPATCH_READ_TIMEOUT).ok()?;
+    let Ok(stream) = client_connect(state, endpoint_key) else {
+        return PiDispatch::NotConnected;
+    };
+    // Once the request is written, the bridge may have pushed it to `pi`.
+    let response = match client_exchange(stream, &payload, CLIENT_DISPATCH_READ_TIMEOUT) {
+        Ok(response) => response,
+        Err(error) => return PiDispatch::Ambiguous(format!("bridge did not answer: {error}")),
+    };
     if response["ok"] != true {
         let message = response["error"]
             .as_str()
             .unwrap_or("IPC dispatch_to_pi failed")
             .to_owned();
-        return Some(Err(message));
+        return PiDispatch::Declined(message);
     }
     let result = &response["result"];
     if result["delivered"] == true {
         let mode = result["mode"].as_str().unwrap_or("followUp").to_owned();
-        return Some(Ok(mode));
+        return PiDispatch::Delivered(mode);
     }
-    let reason = result["reason"].as_str().unwrap_or("not_delivered");
-    if reason == "not_connected" {
-        None
-    } else {
-        Some(Err(reason.to_owned()))
+    match result["reason"].as_str().unwrap_or("not_delivered") {
+        "not_connected" => PiDispatch::NotConnected,
+        reason @ (ACK_TIMEOUT | CLIENT_DISCONNECTED) => PiDispatch::Ambiguous(reason.to_owned()),
+        reason => PiDispatch::Declined(reason.to_owned()),
     }
 }
 
 /// Queries live sessions currently connected to the bridge IPC socket.
 /// Returns an empty list if the bridge is not running or unreachable.
-pub fn query_live_sessions(state: &Path) -> Vec<LiveSessionInfo> {
+#[must_use]
+pub fn query_live_sessions(state: &Path, endpoint_key: &str) -> Vec<LiveSessionInfo> {
     let payload = json!({
         "id": "live-sessions",
         "type": "live_sessions",
     });
-    let Ok(response) = client_rpc(state, &payload, CLIENT_QUERY_TIMEOUT) else {
+    let Ok(response) = client_rpc(state, endpoint_key, &payload, CLIENT_QUERY_TIMEOUT) else {
         return Vec::new();
     };
     if response["ok"] != true {
@@ -409,9 +428,24 @@ pub fn query_live_sessions(state: &Path) -> Vec<LiveSessionInfo> {
     serde_json::from_value(response["result"]["sessions"].clone()).unwrap_or_default()
 }
 
-fn client_rpc(state: &Path, request: &Value, read_timeout: Duration) -> io::Result<Value> {
-    let socket_path = ipc_socket_path(state);
-    let mut stream = UnixStream::connect(socket_path)?;
+fn client_rpc(
+    state: &Path,
+    endpoint_key: &str,
+    request: &Value,
+    read_timeout: Duration,
+) -> io::Result<Value> {
+    client_exchange(client_connect(state, endpoint_key)?, request, read_timeout)
+}
+
+fn client_connect(state: &Path, endpoint_key: &str) -> io::Result<UnixStream> {
+    UnixStream::connect(ipc_socket_path(state, endpoint_key)?)
+}
+
+fn client_exchange(
+    mut stream: UnixStream,
+    request: &Value,
+    read_timeout: Duration,
+) -> io::Result<Value> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_read_timeout(Some(read_timeout))?;
     let mut line = serde_json::to_string(request).map_err(io::Error::other)?;
@@ -478,7 +512,7 @@ fn accept_loop(
                         .spawn(move || handle_connection(stream, ctx));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
@@ -997,6 +1031,10 @@ fn summarize_send_receipt(receipt: &Value) -> String {
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every IPC handler returns the same Result for dispatch_request"
+)]
 fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String> {
     let Some(session) = session_snapshot(ctx, conn_id) else {
         return Ok(json!({
@@ -1421,19 +1459,23 @@ fn handle_dispatch_to_pi(ctx: &ServerContext, request: Value) -> Result<Value, S
             lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
             Ok(json!({
                 "delivered": false,
-                "reason": "ack_timeout",
+                "reason": ACK_TIMEOUT,
             }))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
             Ok(json!({
                 "delivered": false,
-                "reason": "client_disconnected",
+                "reason": CLIENT_DISCONNECTED,
             }))
         }
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every IPC handler returns the same Result for dispatch_request"
+)]
 fn handle_live_sessions(ctx: &ServerContext) -> Result<Value, String> {
     let mut sessions: Vec<LiveSessionInfo> = lock_mutex(&ctx.hub)
         .sessions

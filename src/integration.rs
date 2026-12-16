@@ -18,7 +18,7 @@ pub(crate) const DELIVERY_ENVELOPE_KIND: &str = "delivery";
 pub const DELIVERY_PERMITTED_OPERATIONS: [&str; 3] = ["reply", "complete.no-reply", "reminder.set"];
 
 /// Context actions are carried for durable agent threads and for the one
-/// return_to_source continuation that has attached context. Ordinary one-shot
+/// `return_to_source` continuation that has attached context. Ordinary one-shot
 /// human relays do not pay their prompt cost. This token list is advertisement
 /// only: authorization rides the reply gate and each Context Grant's own state.
 pub const CONTEXT_DELIVERY_OPERATIONS: [&str; 2] = ["context.inspect", "context.read"];
@@ -72,6 +72,7 @@ const ARMED_DIRECT_MESSAGE_RULE: &str = "Private direct message. Address the per
 /// the installed skill states in full is applied here, once, by the plugin. It
 /// names the control ids each step uses and stays prose — the runnable command,
 /// input schema, and bound examples live in `control.tool` and are not repeated.
+#[must_use]
 pub fn trusted_delivery_instruction(control: &DeliveryControl) -> String {
     let mut instruction = DELIVERY_INSTRUCTION_HEADER.to_owned();
     if control.untrusted_channel_recap.is_some() {
@@ -251,6 +252,7 @@ pub struct OperationCatalog {
 }
 
 impl OperationCatalog {
+    #[must_use]
     pub fn operation(&self, token: &str) -> Option<&CatalogOperation> {
         self.operations
             .iter()
@@ -310,12 +312,14 @@ fn packaged_catalog() -> &'static PackagedCatalog {
     })
 }
 
+#[must_use]
 pub fn operation_catalog() -> &'static OperationCatalog {
     &packaged_catalog().catalog
 }
 
 /// The complete capability profile a registering Agent Session must claim,
 /// derived from the packaged catalog in catalog order.
+#[must_use]
 pub fn complete_capability_profile() -> &'static [String] {
     &packaged_catalog().capability_profile
 }
@@ -445,6 +449,7 @@ pub enum AgentRuntime {
 }
 
 impl AgentRuntime {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pi => "pi",
@@ -471,6 +476,7 @@ pub struct IntegrationPackage {
     pub instructions: &'static str,
 }
 
+#[must_use]
 pub fn integration_package(runtime: AgentRuntime) -> IntegrationPackage {
     IntegrationPackage {
         runtime,
@@ -748,7 +754,6 @@ where
                 )
                 .map(|_| ())
         })
-        .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
@@ -2741,7 +2746,10 @@ pub fn collaboration_executable() -> Result<String, String> {
 
 fn resolve_executable_path(raw: std::path::PathBuf) -> Result<String, String> {
     let executable = raw.into_os_string().into_string().map_err(|executable| {
-        format!("collaboration executable path is not valid UTF-8: {executable:?}")
+        format!(
+            "collaboration executable path is not valid UTF-8: {}",
+            executable.display()
+        )
     })?;
     #[cfg(target_os = "linux")]
     if let Some(stripped) = executable.strip_suffix(" (deleted)")

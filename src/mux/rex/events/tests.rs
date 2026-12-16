@@ -336,7 +336,7 @@ fn a_missing_pong_ends_the_stream_and_a_pong_keeps_it() {
 fn a_wake_ends_a_wait_at_once() {
     let state = State::new();
     let wake = Wake::new().unwrap();
-    let (client, _server) = serve("host-a", |server| server.close_code());
+    let (client, _server) = serve("host-a", super::super::control::tests::Server::close_code);
     let mut stream = events(client, &state, &wake, Liveness::REX);
     let woken = thread::scope(|scope| {
         let waker = scope.spawn(|| {
@@ -726,7 +726,7 @@ fn the_wait_for_the_rest_of_a_frame_sleeps_in_poll() {
             tv_nsec: 0,
         };
         // SAFETY: `clock_gettime` writes one timespec this owns.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
         Duration::new(
             u64::try_from(now.tv_sec).unwrap(),
             u32::try_from(now.tv_nsec).unwrap(),
@@ -742,7 +742,7 @@ fn the_wait_for_the_rest_of_a_frame_sleeps_in_poll() {
     let mut stream = events(client, &state, &wake, Liveness::REX);
     let before = cpu();
     assert_eq!(stream.next(Duration::from_millis(800)), Next::Quiet);
-    let used = cpu() - before;
+    let used = cpu().checked_sub(before).unwrap();
     assert!(used < Duration::from_micros(400), "{used:?}");
     drop(stream);
     server.join().unwrap();

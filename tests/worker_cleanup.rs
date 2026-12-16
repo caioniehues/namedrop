@@ -46,7 +46,7 @@ fn peer_pid(stream: &UnixStream) -> Option<i32> {
         uid: 0,
         gid: 0,
     };
-    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of_val(&cred)).expect("fits socklen_t");
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -151,7 +151,7 @@ fn dropping_a_fixture_stops_its_mailbox_and_status_workers() {
 
     let owned_pids: Vec<_> = status_pids
         .into_iter()
-        .chain(workers.iter().map(|worker| worker.0.id() as i32))
+        .chain(workers.iter().map(|worker| worker.0.id().cast_signed()))
         .collect();
     drop(f);
     let live: Vec<_> = owned_pids

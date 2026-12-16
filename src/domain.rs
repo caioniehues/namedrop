@@ -91,6 +91,7 @@ impl PaneRolePreset {
         Self::Researcher,
     ];
 
+    #[must_use]
     pub fn role(self) -> PaneRoleDefinition {
         match self {
             Self::Planner => PaneRoleDefinition {
@@ -306,6 +307,7 @@ pub enum PaneType {
 }
 
 impl PaneType {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Agent => "agent",
@@ -521,6 +523,7 @@ pub enum DeliveryReplyMode {
 }
 
 impl DeliveryReplyMode {
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DirectMessage => "direct_message",
@@ -633,6 +636,7 @@ impl DeliveryState {
     /// The states specification section 11 classifies as Awaiting Progress rather than
     /// Attention Items: automatic progress is still expected, so no human choice is offered
     /// and no retry or cancel action is valid.
+    #[must_use]
     pub fn awaits_progress(self) -> bool {
         matches!(
             self,
@@ -644,46 +648,45 @@ impl DeliveryState {
     /// the recipient's Agent Session, so nothing has been delivered and the wait is not on an
     /// answer. The complement inside `awaits_progress` is the delivered case. This splits
     /// section 11's Awaiting Progress classification for presentation and changes none of it.
+    #[must_use]
     pub fn awaits_submission(self) -> bool {
         self.awaits_progress() && matches!(self, Self::Queued | Self::Dispatching)
     }
 
+    #[must_use]
     pub fn can_attempt_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Dispatching, Self::Submitted)
-                | (Self::Dispatching, Self::Held)
-                | (Self::Dispatching, Self::Failed)
-                | (Self::Dispatching, Self::Cancelled)
-                | (Self::Submitted, Self::Acknowledged)
-                | (Self::Submitted, Self::Held)
-                | (Self::Submitted, Self::Cancelled)
-                | (Self::Acknowledged, Self::Settled)
-                | (Self::Acknowledged, Self::Held)
-                | (Self::Acknowledged, Self::Cancelled)
-                | (Self::Held, Self::Cancelled)
+            (
+                Self::Dispatching,
+                Self::Submitted | Self::Held | Self::Failed | Self::Cancelled
+            ) | (
+                Self::Submitted,
+                Self::Acknowledged | Self::Held | Self::Cancelled
+            ) | (
+                Self::Acknowledged,
+                Self::Settled | Self::Held | Self::Cancelled
+            ) | (Self::Held, Self::Cancelled)
         )
     }
 
+    #[must_use]
     pub fn can_mailbox_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Queued, Self::Dispatching)
-                | (Self::Queued, Self::Held)
-                | (Self::Queued, Self::Failed)
-                | (Self::Queued, Self::Cancelled)
-                | (Self::Dispatching, Self::Queued)
-                | (Self::Dispatching, Self::Submitted)
-                | (Self::Dispatching, Self::Held)
-                | (Self::Dispatching, Self::Failed)
-                | (Self::Dispatching, Self::Cancelled)
-                | (Self::Submitted, Self::Acknowledged)
-                | (Self::Submitted, Self::Held)
-                | (Self::Submitted, Self::Cancelled)
-                | (Self::Acknowledged, Self::Settled)
-                | (Self::Acknowledged, Self::Held)
-                | (Self::Acknowledged, Self::Cancelled)
-                | (Self::Held, Self::Cancelled)
+            (
+                Self::Queued,
+                Self::Dispatching | Self::Held | Self::Failed | Self::Cancelled
+            ) | (
+                Self::Dispatching,
+                Self::Queued | Self::Submitted | Self::Held | Self::Failed | Self::Cancelled
+            ) | (
+                Self::Submitted,
+                Self::Acknowledged | Self::Held | Self::Cancelled
+            ) | (
+                Self::Acknowledged,
+                Self::Settled | Self::Held | Self::Cancelled
+            ) | (Self::Held, Self::Cancelled)
         )
     }
 }

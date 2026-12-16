@@ -260,7 +260,7 @@ pub(crate) fn popup<R: Read, W: Write>(
             while running && !screen.interactive {
                 match receiver.recv_timeout(BATCH_WAIT) {
                     Ok(update) if update.pass() == pass => apply(update, &mut state, &mut running),
-                    Ok(_) => continue,
+                    Ok(_) => {}
                     Err(_) => break,
                 }
             }
@@ -673,9 +673,10 @@ fn sections(state: &State, width: usize) -> Vec<Row> {
             identity.extend(styled_lines(Tone::Info, wrap(&sanitize(warning), inner)));
         }
     }
-    let title = origin
-        .map(|origin| mention(field(origin, "label")))
-        .unwrap_or_else(|| "now".to_owned());
+    let title = origin.map_or_else(
+        || "now".to_owned(),
+        |origin| mention(field(origin, "label")),
+    );
     let mut lines = chrome::card(&title, identity, Color::Cyan, "", width, None);
     let awaiting = dependency_section(state, &waits, &panes, inner);
     lines.extend(chrome::card(

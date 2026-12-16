@@ -72,7 +72,7 @@ fn a_module_the_refresh_cannot_write_is_reported_alone_and_leaves_both_packages(
                 &registration,
                 json!({"module":module,"config":config,"line":"inserted"}).to_string(),
             )
-            .unwrap()
+            .unwrap();
         };
         let linked = f.0.join("cfg/namedrop.lua");
         match shape {
@@ -218,7 +218,7 @@ fn read_ws_frame(stream: &mut UnixStream) -> io::Result<Option<Value>> {
     } else if len == 127 {
         let mut ext = [0u8; 8];
         stream.read_exact(&mut ext)?;
-        len = u64::from_be_bytes(ext) as usize;
+        len = usize::try_from(u64::from_be_bytes(ext)).expect("a test frame fits memory");
     }
     let mut mask = [0u8; 4];
     if masked {
@@ -245,10 +245,14 @@ fn write_ws_frame(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
     let mut frame = Vec::with_capacity(data.len() + 10);
     frame.push(0x81);
     if data.len() < 126 {
-        frame.push(data.len() as u8);
-    } else if data.len() <= u16::MAX as usize {
+        frame.push(u8::try_from(data.len()).expect("checked above"));
+    } else if u16::try_from(data.len()).is_ok() {
         frame.push(126);
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        frame.extend_from_slice(
+            &u16::try_from(data.len())
+                .expect("checked above")
+                .to_be_bytes(),
+        );
     } else {
         frame.push(127);
         frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
@@ -370,9 +374,7 @@ fn serve_install(
             }
             "client.action" => {
                 let wrong = state.lock().unwrap().wrong;
-                let result = if !config_loaded(config) {
-                    Value::Null
-                } else {
+                let result = if config_loaded(config) {
                     let record: Value = serde_json::from_slice(
                         &fs::read(root.join("home/.config/namedrop/rex.json")).unwrap(),
                     )
@@ -386,6 +388,8 @@ fn serve_install(
                         about[field] = json!("/another/install");
                     }
                     about
+                } else {
+                    Value::Null
                 };
                 json!({"result": result, "client_actions": []})
             }
@@ -436,7 +440,12 @@ fn backups_for(config: &Path) -> Vec<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".bak"))
+                .is_some_and(|name| {
+                    name.starts_with(&prefix)
+                        && std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("bak"))
+                })
         })
         .collect();
     found.sort();
@@ -669,7 +678,7 @@ fn installer_round_trips_guarded_config_and_rolls_back_rpc_errors() {
                 fs::read_to_string(&config).unwrap(),
                 "-- edited by person\n"
             );
-            assert!(!backups_for(&config).is_empty());
+            assert_ne!(backups_for(&config), [] as [std::path::PathBuf; 0]);
         }
     }
 
@@ -798,7 +807,7 @@ fn installer_round_trips_guarded_config_and_rolls_back_rpc_errors() {
         fs::set_permissions(config.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
         let data = &serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"];
         assert_eq!(fs::read(&config).unwrap(), before);
-        assert!(backups_for(&config).is_empty());
+        assert_eq!(backups_for(&config), [] as [std::path::PathBuf; 0]);
         assert_eq!(data["line"], "printed");
         assert_eq!(data["manual_config"], true);
         assert!(data["reason"].as_str().unwrap().contains("could not edit"));
@@ -956,7 +965,7 @@ fn installer_round_trips_guarded_config_and_rolls_back_rpc_errors() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(69), "{out:?}");
-        assert!(out.stdout.is_empty());
+        assert_eq!(out.stdout, [] as [u8; 0]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("Start Rex")

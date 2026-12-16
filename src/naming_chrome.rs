@@ -34,11 +34,10 @@ fn identity(address: &PaneAddressRecord) -> String {
     if address.pane_type == PaneType::Terminal {
         "Runs shell commands.".into()
     } else {
-        address
-            .persona
-            .as_deref()
-            .map(sanitize)
-            .unwrap_or_else(|| "Generic. No specialization; still takes ordinary work.".into())
+        address.persona.as_deref().map_or_else(
+            || "Generic. No specialization; still takes ordinary work.".into(),
+            sanitize,
+        )
     }
 }
 
@@ -421,7 +420,7 @@ pub(crate) fn name(
         Color::Magenta,
         "",
         width,
-        kind.map(|kind| if kind == PaneType::Agent { 0 } else { 1 }),
+        kind.map(|kind| usize::from(kind != PaneType::Agent)),
     ));
     if !notice.is_empty() {
         rows.extend(chrome::card(
