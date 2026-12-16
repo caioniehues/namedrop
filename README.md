@@ -51,11 +51,11 @@ Ask @reviewer to check the retry logic and @build to run cargo test.
 ### Native `pi` Extension (`integrations/pi-extension/`)
 
 - Connects over a local Unix-socket NDJSON IPC transport at `<state>/ipc-<endpoint>.sock` (mode `0600`), hosted by `namedrop rex bridge`.
-- Pushes incoming deliveries directly via `pi.sendMessage({ triggerTurn: true, deliverAs: "followUp" | "steer" })` — **zero PTY pasting and zero prompt-box scraping**.
+- Active Pi sessions receive all messages through `deliverAs: "steer"` after the current response and tool calls. No terminal paste is necessary.
 - Shows the sender, urgency, and message in Pi. Use Pi’s **Expand tools** shortcut (default: **Ctrl+O**) to toggle delivery IDs and routing instructions. The agent always receives the full message.
 - Intercepts column-0 `@mention` / `#session @mention` prompts in the `input` event before the local model runs.
 - Injects once-per-session collaboration policy and unseen roster deltas via `before_agent_start`.
-- Auto-settles unambiguous deliveries on `agent_before_settle` (skipping cleanly when the agent already settled explicitly via `namedrop_reply`).
+- At `agent_before_settle`, Pi sends the final answer only to the sender who started the task, unless the agent already replied. Use `namedrop_reply` for messages that arrive during a task.
 - Reports exact live `contextTokens` (`ctx.getContextUsage()?.tokens`) and active model ID to the bridge, and surfaces a `/namedrop` (alias `/nd`) slash command (`status`, `roster`, `name <alias> [persona]`, `inbox`, `doctor`) plus a live footer badge (`@alias` or `@alias (N)`).
 
 ### Native `agy` Plugin (`integrations/agy-plugin/`)
@@ -63,7 +63,7 @@ Ask @reviewer to check the retry logic and @build to run cargo test.
 - Exposes the built-in zero-dependency Rust stdio MCP server (`namedrop mcp`, JSON-RPC 2.0, MCP `2024-11-05`) in `mcp_config.json`.
 - Installs strict protojson camelCase hooks (`hooks.json`):
   - **`SessionStart`** — binds `conversationId` + `$REX_BLOCK`, resets shown-roster memory, and injects session policy plus owed-delivery notices via `injectSteps`.
-  - **`PreInvocation`** — on `invocationNum == 0`, intercepts column-0 `@mentions` with `terminationBehavior: "terminate"` + `metadata.user_markdown` confirmation, attaches trusted delivery context, and injects unseen roster deltas; on `invocationNum > 0`, injects mid-turn urgent steers from `<state>/urgent/<session>.jsonl` without touching `lastUserInput`.
+  - **`PreInvocation`** — intercepts column-0 mentions at turn start. Later planner steps receive ready messages without intercepting the original prompt.
   - **`Stop`** — when `fullyIdle: true`, reads the last `PLANNER_RESPONSE` from `transcriptPath` to auto-settle armed deliveries, then picks up ready queued mail natively via `{"decision": "continue", "reason": "..."}` with zero PTY interaction.
 - Uses draft-safe idle wakes over Rex API rev 41 atomic `com.superlogical.terminal.input` when waking an idle `agy` pane from outside a turn, and reads exact `agy` context usage (`input_tokens + cache_read_tokens`) from `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl`.
 

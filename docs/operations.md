@@ -79,9 +79,11 @@ You can also edit personas in **Manage names** (`Ctrl+Alt+N m`), via `/namedrop 
 
 | Recipient | Normal delivery | Urgent (`urgent: true`) |
 | :--- | :--- | :--- |
-| **`pi`** | Pushed directly over `<state>/ipc-<endpoint>.sock` via `pi.sendMessage({ triggerTurn: true, deliverAs: "followUp" })` | Pushed immediately via `pi.sendMessage({ triggerTurn: true, deliverAs: "steer" })` |
-| **`agy`** | Picked up natively at turn end by `Stop` (`fullyIdle: true`) via `{"decision": "continue", "reason": "..."}` (zero PTY); when idle outside a turn, woken via draft-safe Rex rev 20–41 atomic `com.superlogical.terminal.input` | Written to `<state>/urgent/<session>.jsonl` and injected at the next `PreInvocation` (`invocationNum > 0`) step via `injectSteps` |
+| **`pi`** | The bridge steers the next model step after the current response and tool calls. | Same timing, with an **URGENT** label. |
+| **`agy`** | The next planner step checks for ready mail. `Stop` and draft-safe idle wakes cover inactive turns. | The hook combines the urgent marker with its matching delivery. |
 | **`@terminal`** | Executed via `/bin/sh -c` when the pane's foreground shell is idle | Queued in FIFO order behind active commands |
+
+Namedrop keeps delivery order. A paused workspace, a disconnected agent, or an earlier unresolved delivery can delay new mail. A receipt confirms delivery to the host, not that the model has read the message.
 
 ### Draft safety (`agy` idle wake)
 
@@ -89,8 +91,9 @@ Before sending an idle wake to an `agy` pane, Namedrop inspects the pane screen 
 
 ### Explicit `namedrop_reply` vs. automatic final-reply settlement
 
+- For mail that arrives during an active Pi or agy task, use `namedrop_reply` explicitly. Namedrop does not forward the task’s final answer to that sender.
 - When an agent calls `namedrop_reply` (with `body`, or `no_reply: true` and optional `reason`), the delivery is settled immediately and the turn-end hook skips auto-settlement cleanly.
-- Otherwise, when a turn ends cleanly (`agent_before_settle` in `pi`; `Stop` with `fullyIdle: true` reading the latest `PLANNER_RESPONSE` in `agy`), Namedrop auto-settles an armed or single unambiguous outstanding delivery from the assistant's final response.
+- Only the delivery that started the task can receive the final answer automatically. Pi checks `agent_before_settle` for a completed run. At `Stop` with `fullyIdle: true`, agy reads the latest `PLANNER_RESPONSE`.
 - If context was compacted or a delivery went unsettled, the owning agent can recover every owed envelope with `namedrop_inbox` (or `namedrop delivery inbox`).
 
 ### Recovering held or unanswered deliveries

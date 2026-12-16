@@ -401,7 +401,7 @@ pub fn try_dispatch_to_pi(state: &Path, endpoint_key: &str, req: &PiDeliveryRequ
     }
     let result = &response["result"];
     if result["delivered"] == true {
-        let mode = result["mode"].as_str().unwrap_or("followUp").to_owned();
+        let mode = result["mode"].as_str().unwrap_or("steer").to_owned();
         return PiDispatch::Delivered(mode);
     }
     match result["reason"].as_str().unwrap_or("not_delivered") {
@@ -1422,7 +1422,7 @@ fn handle_dispatch_to_pi(ctx: &ServerContext, request: Value) -> Result<Value, S
         (ack_rx, writer)
     };
 
-    let mode = if req.urgent { "steer" } else { "followUp" };
+    let mode = "steer";
     let push = json!({
         "event": "push_delivery",
         "attempt_id": req.attempt_id,

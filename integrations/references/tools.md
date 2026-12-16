@@ -31,7 +31,7 @@ Sends a message to one or more `@alias`, `#session @alias`, `#all @alias`, `@gro
 | :--- | :--- | :--- | :--- |
 | `recipients` | `string[]` | Yes (`minItems: 1`) | Leading `@` optional (`"reviewer"`, `"@reviewer"`, `"#backend @api"`, `"#all @reviewer"`, `"@team"`, `"@build"`). |
 | `body` | `string` | Yes (non-empty) | Message body to deliver. Markdown lists, code, and emphasis are supported. |
-| `urgent` | `boolean` | No (`false`) | Steer an active peer mid-turn (`pi`: `deliverAs: "steer"`; `agy`: appends `<state>/urgent/<session>.jsonl` for next `PreInvocation` step). Reserve for time-sensitive interrupts. |
+| `urgent` | `boolean` | No (`false`) | Mark this message as urgent. Active Pi and agy agents also receive normal messages during work. |
 | `context_refs` | `string[]` | No | Optional `@alias` references (`Context references: @...`). `pi` IPC also accepts worktree-relative file paths (pinned as `diff` evidence) and pending `context-grant-*` IDs. |
 | `handoff` | `boolean` (`boolean \| string` on `pi`) | No (`false`) | When `true`, starts a tracked coordination (`handoff.begin`) and attaches its `coordination_id` to the send; on `pi`, may also pass an existing `coordination_id` string. |
 

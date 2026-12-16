@@ -157,7 +157,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
       urgent: Type.Optional(
         Type.Boolean({
           description:
-            "If true, deliver immediately as a steering interrupt (pi: steer; agy: mid-turn urgent queue) instead of a follow-up.",
+            "Mark this message as urgent. Active Pi and agy agents also receive normal messages during work.",
         }),
       ),
       context_refs: Type.Optional(

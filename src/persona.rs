@@ -443,7 +443,7 @@ fn readiness(address: &PaneAddressRecord, registered: bool, paused: bool) -> &'s
             {
                 "available now"
             } else {
-                "busy; work queues until its session settles"
+                "busy; can receive messages during work"
             }
         }
         PaneAddressLifecycle::Empty => "no session in its pane; work queues",

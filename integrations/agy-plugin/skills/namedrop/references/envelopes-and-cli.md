@@ -43,9 +43,9 @@ Installed at `~/.pi/agent/extensions/namedrop/` (`PI_CODING_AGENT_DIR` / `PI_AGE
 | `before_agent_start` | `before_turn` | Pins static `policy` once in `event.systemPromptOptions.sections.namedrop_policy` and emits diff-only `roster_delta` as an append-only `customType: "namedrop-roster"` tail custom message (`display: false`). Never returns `{ systemPrompt }`. |
 | `agent_start` / `turn_end` / `agent_end` | `state_update` | Reports live `state` (`"working"` \| `"idle"`), `model`, and `context_tokens` from `ctx.getContextUsage()?.tokens`. |
 | `input` (interactive) | `prompt_intercept` | Fast-path tests column-0 `@mention` / `#session @mention`; routes directly and returns `{ action: "handled" }` without an LLM turn. Confirmed misses and provable pre-send transport failures return `undefined`; ambiguous post-submission outcomes fail closed (`{ action: "handled" }` with an actionable warning) so neither another handler nor the model re-routes the prompt. |
-| Bridge push (`push_delivery`) | `delivery_ack` | Renders sender alias, attempt/thread metadata, trusted envelope, and escaped `<untrusted_body>` text directly into `pi.sendMessage({ customType: "namedrop", content, display: true, details }, { triggerTurn: true, deliverAs })`, where `deliverAs` is `"steer"` (`urgent || mode === "steer"`) or `"followUp"`. Replies `delivery_ack` within the 2s ack window. Zero PTY pasting. |
+| Bridge push (`push_delivery`) | `delivery_ack` | Active Pi sessions receive all messages through `deliverAs: "steer"` after the current response and tool calls. The client acknowledges the push after `pi.sendMessage`. |
 | Bridge push (`alias_changed`) | *(none)* | Updates footer badge via `ctx.ui.setStatus("namedrop", ...)`. |
-| `agent_before_settle` | `auto_settle` | Skips settlement when `event.outcome !== "completed"` or when `namedrop_reply` already settled the attempt. Otherwise sends `auto_settle` with the bound `attempt_id` and final assistant text. |
+| `agent_before_settle` | `auto_settle` | On a completed run, Pi sends the final answer only for the delivery that started the run and still needs a reply. Use `namedrop_reply` for messages that arrive during a run. |
 | `session_shutdown` | *(close)* | Clears footer badge and disposes socket. |
 
 If `<state>/ipc-<endpoint>.sock` is absent or refuses connection, `NamedropIpcClient` spawns `namedrop rex ensure` detached (with cooldown) and retries with exponential backoff (150 ms → 5 s).
@@ -58,7 +58,7 @@ Installed at `~/.gemini/config/plugins/namedrop/` (`AGY_CONFIG_DIR` / `GEMINI_CO
 | :--- | :--- | :--- | :--- |
 | `SessionStart` | `namedrop hook agy session-start` (10s) | `{}` or `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}` | Binds `conversationId` + `$REX_BLOCK`, clears shown-roster memory, injects policy and owed deliveries notice. |
 | `PreInvocation` (`invocationNum == 0`) | `namedrop hook agy pre-invocation` (10s) | `{}` or `injectSteps`, or `{"terminationBehavior":"terminate","injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"Sent to @..."}}}]}` | Intercepts column-0 `@mentions` and terminates the local turn with a confirmation; otherwise injects trusted delivery context, unseen roster delta, and any queued urgent steers. |
-| `PreInvocation` (`invocationNum > 0`) | `namedrop hook agy pre-invocation` (10s) | `{}` or `injectSteps` | Skips mention interception; atomically drains `<state>/urgent/<session>.jsonl` and injects mid-turn urgent steers. |
+| `PreInvocation` (`invocationNum > 0`) | `namedrop hook agy pre-invocation` (10s) | `{}` or `injectSteps` | Active `agy` sessions receive ready messages on the next `PreInvocation` step. Use `namedrop_reply` explicitly for mid-turn messages. |
 | `Stop` | `NAMEDROP_REX_TIMEOUT_MS=250 namedrop hook agy stop` (2s) | `{}` or `{"decision":"continue","reason":"<trusted envelope>"}` | Exits `{}` unless `fullyIdle == true`. Scans the `agy` transcript backwards (up to 8 MiB, `O_NOFOLLOW`, stopping at `USER_INPUT`) for the latest `PLANNER_RESPONSE` to auto-settle any armed delivery not already settled by `namedrop_reply`; then leases/acknowledges ready queued mail natively (zero PTY). |
 
 - **Strict protojson rule:** `agy` drops the entire hook output if any unrecognized key or stray stdout appears. Only verified camelCase fields (plus `metadata.user_markdown`) are emitted.
@@ -82,7 +82,7 @@ When running a bound CLI operation from `control.tool` or a hook line:
 - **Long or formatted JSON (`--input-json-file`):** For multi-line replies or context snapshots, write and verify a JSON file in a separate tool call, then pass `--input-json-file <absolute-path>` instead of `--input-json` (the two flags conflict). Keep every bound ID intact and replace only authored placeholders (`<reply body>`, snapshot text, `<new-assignment-key>`).
 - **Output format flags:** `--json` prints the full `collab/v1` JSON response; `--human` forces readable text even when piped.
 - **Discovery outside deliveries:** Run `namedrop describe` or `namedrop describe <operation-token>` (dot-separated, e.g. `handoff.results`).
-- **CLI parity shortcuts:** `namedrop roster` aliases `namedrop address list`. Pass `--urgent` on `namedrop send` (or `"urgent": true` in `--input-json`) to queue an immediate mid-turn interrupt for active recipients.
+- **CLI parity shortcuts:** `namedrop roster` aliases `namedrop address list`. Use `namedrop send --urgent` only for time-sensitive messages.
 - **State directory resolution order:** `--plugin-state` → `$NAMEDROP_STATE_DIR` → `~/.config/namedrop/state-directory` → `$XDG_STATE_HOME/namedrop` → `~/.local/state/namedrop`.
 - **Registration & schema:** `register` requires the complete 20-operation capability profile (legacy 17/16/14 remain accepted; 14 supports ordinary messaging). Writable commands upgrade SQLite state live to schema 8.
 

@@ -4674,6 +4674,20 @@ impl StateTransaction<'_> {
         Ok(audit_order)
     }
 
+    pub(crate) fn message_still_queued(
+        &self,
+        session: &str,
+        message_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mailbox_deliveries d
+             JOIN integration_registrations r USING(session_socket_id,worktree_id,address_id)
+             WHERE r.agent_session_id = ?1 AND r.active = 1 AND d.message_id = ?2 AND d.state = 'queued')",
+            [session, message_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn queued_mailbox_addresses(
         &self,
         namespace: &StateNamespace,

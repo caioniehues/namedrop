@@ -483,7 +483,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "urgent": {
                         "type": "boolean",
-                        "description": "When true, queue an immediate mid-turn urgent interrupt for active recipients. Reserve for genuinely time-sensitive interrupts."
+                        "description": "Mark this message as urgent. Active Pi and agy agents also receive normal messages during work."
                     },
                     "context_refs": {
                         "type": "array",

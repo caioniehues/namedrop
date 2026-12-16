@@ -268,9 +268,8 @@ fn starts_at_column_zero(source: &str) -> bool {
     source.starts_with('@') || source.starts_with('#')
 }
 
-/// What sending will do for one recipient. "Send" is not "deliver": a delivery
-/// waits until the recipient's Agent Session is observed settled, so the wait
-/// equals however long that session stays busy.
+/// What sending will do for one recipient. A busy agent can read ready mail
+/// before the end of its task, but a send receipt does not prove delivery.
 ///
 /// This is presentation over the live address projection. It changes no delivery
 /// state transition, no dispatch ordering, no settled-observation rule, and no
@@ -390,12 +389,14 @@ fn recipient_outlook(address: &PaneAddressRecord) -> RecipientOutlook {
     } else {
         match address.lifecycle {
             PaneAddressLifecycle::Occupied => {
-                // Dispatch waits for a Settled Observation. Every other status
-                // keeps the message queued.
                 let status = address.agent_status.as_deref().unwrap_or("unknown");
                 if crate::mux::AgentState::parse(status).accepts_prompt() {
                     format!(
                         "@{alias}: Agent Session status {status} — settled, so delivery is imminent."
+                    )
+                } else if crate::mux::AgentState::parse(status) == crate::mux::AgentState::Working {
+                    format!(
+                        "@{alias}: Agent Session status {status} — ready messages arrive at the next agent step."
                     )
                 } else {
                     format!(

@@ -1882,7 +1882,7 @@ fn a_session_is_shown_the_rows_again_only_when_a_peer_changed() {
     let changed = context(&hook_as("session-1", prompt, &lead).unwrap());
     assert!(changed.starts_with(ROSTER_MARKER), "{changed}");
     assert!(
-        changed.contains("- @reviewer — Generic · busy; work queues until its session settles\n")
+        changed.contains("- @reviewer — Generic · busy; can receive messages during work\n")
             && changed.contains("- @lead (you) — Generic · busy"),
         "{changed}"
     );

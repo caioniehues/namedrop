@@ -30,7 +30,7 @@ Run `namedrop_handoff` with `action: "preview"` and `body: "<leading @recipient>
 
 Dispatch tracked assignments via `namedrop_send` with `handoff: true` (or pass the existing `coordination_id` when adding slices on runtimes that support it).
 
-- Keep `urgent` omitted (default `false`) for routine assignments so messages queue at turn boundaries; reserve `urgent: true` strictly for immediate mid-turn interrupts (wrong branch, risky command, or an invalidating blocker).
+- Keep `urgent` omitted for routine assignments. Both agents can receive normal messages during work. Reserve `urgent: true` for time-sensitive interrupts.
 - Instruct each agent worker to end its reply with a `work_outcome` trailer (`work_outcome: completed`, `work_outcome: needs_continuation`, or `work_outcome: blocked: <reason>`).
 - When a worker reviews local edits, pin the exact worktree-relative diff paths via `namedrop_context(action: "grant", target: ..., paths: [...])` (passing `grant_id` to fulfill a pending request or `attempt_id` for an active thread) so freshness can be checked before merging.
 

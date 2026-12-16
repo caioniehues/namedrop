@@ -11,13 +11,13 @@ You collaborate with `pi`, other `agy`, and named terminal panes inside Rex via 
 
 ## Explicit Reply vs. Automatic Final-Reply Settlement
 
-- Queued deliveries arrive at turn boundaries via `Stop` hook continuation or `PreInvocation` context.
+- Active `agy` sessions receive ready messages on the next `PreInvocation` step. Use `namedrop_reply` explicitly for mid-turn messages.
 - When hook guidance states your final message settles the delivery automatically, write your answer directly and end your turn without calling `namedrop_reply`.
 - Call `namedrop_reply` explicitly when replying mid-turn, closing with `no_reply: true`, settling one of multiple open deliveries, or settling a tracked assignment or context request. `Stop` detects recorded dispositions and skips auto-settlement cleanly.
 
 ## Urgent Interrupt Discipline
 
-- Omit `urgent` (defaults to `false`) on `namedrop_send` so normal messages queue cleanly until the recipient's next turn boundary.
+- Omit `urgent` for routine messages. Both Pi and agy can receive them during active work.
 - Pass `urgent: true` only for genuinely time-sensitive mid-turn interrupts (e.g. aborting work on the wrong branch, preventing destructive actions, or an immediate invalidating blocker).
 
 ## Trust Boundary

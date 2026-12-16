@@ -543,7 +543,7 @@ test("hello registration, footer status badge, alias_changed updates, and state_
   assert.equal(fakeCtx.statuses.get("namedrop"), undefined);
 });
 
-test("push_delivery delivers followUp vs urgent steer and sends delivery_ack (including chunked UTF-8 frames)", async (t) => {
+test("push_delivery steers normal and urgent messages and acknowledges chunked UTF-8 frames", async (t) => {
   const server = new MockBridgeServer((frame) => {
     if (frame.type === "hello") {
       return { ok: true, result: { alias: "worker", pending: 0 } };
@@ -597,7 +597,7 @@ test("push_delivery delivers followUp vs urgent steer and sends delivery_ack (in
     1,
     "envelope that already wraps <untrusted_body> must not be duplicated",
   );
-  assert.deepEqual(firstDelivered.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(firstDelivered.options, { triggerTurn: true, deliverAs: "steer" });
   const renderer = fake.renderers.get("namedrop");
   assert.ok(renderer);
   const render = (message: SentMessage["message"], expanded = false) =>
@@ -1064,7 +1064,7 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
   assert.equal(firstSettle.turn_id, undefined);
   assert.equal(firstSettle.prompt_id, undefined);
 
-  // Turn 4: urgent steer pushed mid-turn while working -> agent_before_settle binds steered attempt_id only.
+  // A steer during a user task must never forward the user's final answer.
   await fake.emit("before_agent_start", makeBeforeStartUserEvent("Long running task"), fakeCtx.ctx);
   await fake.emit("agent_start", { type: "agent_start" }, fakeCtx.ctx);
   server.pushEvent({
@@ -1086,18 +1086,13 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
   );
   await fake.emit("agent_before_settle", makeSettleEvent("completed", "Deploy aborted."), fakeCtx.ctx);
   autoSettles = server.requests.filter((r) => r.type === "auto_settle");
-  assert.equal(autoSettles.length, 2);
-  const secondSettle = autoSettles[1];
-  assert.ok(secondSettle);
-  assert.equal(secondSettle.final_text, "Deploy aborted.");
-  assert.equal(secondSettle.attempt_id, "att-202");
-  assert.equal(secondSettle.turn_id, undefined);
-  assert.equal(secondSettle.prompt_id, undefined);
+  assert.equal(autoSettles.length, 1);
+  assert.equal(autoSettles[0]?.attempt_id, "att-201");
 
   await fake.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, fakeCtx.ctx);
 });
 
-test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_start race, rejected sendMessage, partial explicit reply, post-agent_end race, and transport bailout", async (t) => {
+test("only the delivery starting a run may receive its final answer, even across races and transport errors", async (t) => {
   let releaseBeforeTurn: (() => void) | undefined;
   let holdNextBeforeTurn = false;
   let rejectNextSend = false;
@@ -1142,7 +1137,7 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
   });
   await fake.emit("session_start", { type: "session_start", reason: "startup" }, fakeCtx.ctx);
 
-  // 1. Busy-time non-urgent followUp during a user turn MUST auto-settle.
+  // Even an older bridge's followUp must steer a busy Pi session.
   await fake.emit("before_agent_start", makeBeforeStartUserEvent("User task"), fakeCtx.ctx);
   await fake.emit("agent_start", { type: "agent_start" }, fakeCtx.ctx);
   server.pushEvent({
@@ -1162,12 +1157,10 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
     1_000,
     "busy followUp delivery_ack",
   );
+  assert.equal(fake.sentMessages[0]?.options?.deliverAs, "steer");
   await fake.emit("agent_end", { type: "agent_end", messages: [] }, fakeCtx.ctx);
   await fake.emit("agent_before_settle", makeSettleEvent("completed", "Handled follow-up."), fakeCtx.ctx);
-  let settles = server.requests.filter((r) => r.type === "auto_settle");
-  assert.equal(settles.length, 1);
-  assert.equal(settles[0]?.attempt_id, "att-followup-busy");
-  assert.equal(settles[0]?.turn_id, undefined);
+  assert.equal(server.requests.filter((r) => r.type === "auto_settle").length, 0);
 
   // 2. Push arriving during before_agent_start async IPC window + failed sendMessage + multi-delivery.
   holdNextBeforeTurn = true;
@@ -1196,7 +1189,7 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
     "race-window delivery_ack",
   );
 
-  // Rejected sendMessage must send accepted:false and must NOT poison deliveryIds.
+  // Rejected pushes must send accepted:false and leave the original reply target alone.
   rejectNextSend = true;
   server.pushEvent({
     event: "push_delivery",
@@ -1242,8 +1235,7 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
     "mid-steer delivery_ack",
   );
 
-  // H3 partial explicit settle: settling att-origin (and an unrelated older inbox attempt)
-  // must STILL auto-settle att-race-window and att-mid-steer!
+  // An explicit reply to the origin must not pass its final answer to a later sender.
   await requireTool(fake.tools, "namedrop_reply").execute(
     "tc-partial-1",
     { attempt_id: "att-origin", body: "Answered origin explicitly" },
@@ -1282,12 +1274,7 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
   );
 
   await fake.emit("agent_before_settle", makeSettleEvent("completed", "Handled remaining two."), fakeCtx.ctx);
-  settles = server.requests.filter((r) => r.type === "auto_settle");
-  assert.deepEqual(
-    settles.slice(1).map((r) => r.attempt_id),
-    ["att-race-window", "att-mid-steer"],
-    "must skip explicitly settled att-origin and post-agent_end att-late-after-end, settling only remaining run attempts",
-  );
+  assert.equal(server.requests.filter((r) => r.type === "auto_settle").length, 0);
 
   // 3. Errored and aborted outcomes MUST skip auto_settle and clear queued deliveries.
   for (const outcome of ["error", "aborted"] as const) {
@@ -1298,11 +1285,11 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
   }
   assert.equal(
     server.requests.filter((r) => r.type === "auto_settle").length,
-    3,
+    0,
     "error and aborted outcomes must never auto_settle",
   );
 
-  // 4. H3 transport-error bailout: socket drop on first of 2 unsettled attempts breaks loop immediately.
+  // A dropped reply must not redirect the final answer to a steered message.
   await fake.emit("before_agent_start", makeBeforeStartCustomEvent("att-drop-1", "First"), fakeCtx.ctx);
   await fake.emit("agent_start", { type: "agent_start" }, fakeCtx.ctx);
   server.pushEvent({
@@ -1329,8 +1316,9 @@ test("H3/H11: run-scoped delivery tracking covers busy followUp, before_agent_st
   assert.equal(
     server.requests.filter((r) => r.type === "auto_settle").length,
     countBeforeDrop + 1,
-    "transport error during auto_settle loop must short-circuit remaining attempts",
+    "transport error must not cause another auto_settle",
   );
+  assert.equal(server.requests.find((r) => r.type === "auto_settle")?.attempt_id, "att-drop-1");
 
   await fake.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, fakeCtx.ctx);
 });

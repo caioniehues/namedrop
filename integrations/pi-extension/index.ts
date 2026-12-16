@@ -29,7 +29,6 @@ import {
   type HelloPayload,
   type HelloResult,
   type NamedropIpcClientOptions,
-  type NamedropIpcErrorCode,
   type PushDeliveryEvent,
 } from "./ipc-client.ts";
 import { formatToolResultText, registerNamedropTools } from "./tools.ts";
@@ -79,35 +78,13 @@ export type NamedropExtensionOptions = Pick<NamedropIpcClientOptions, ForwardedC
 type RunState =
   | { readonly kind: "idle" }
   | {
-      readonly kind: "preparing";
-      readonly deliveryIds: Set<string>;
-      readonly explicitlySettledIds: Set<string>;
-    }
-  | {
-      readonly kind: "active";
-      readonly deliveryIds: Set<string>;
-      readonly explicitlySettledIds: Set<string>;
+      readonly kind: "preparing" | "active" | "settling";
+      replyAttemptId: string | undefined;
       lastAssistantText: string;
-    }
-  | {
-      readonly kind: "settling";
-      readonly deliveryIds: Set<string>;
-      readonly explicitlySettledIds: Set<string>;
-      readonly lastAssistantText: string;
     };
 
 function assertNever(value: never): never {
   throw new Error(`Unhandled case: ${JSON.stringify(value)}`);
-}
-
-function isTransportErrorCode(code: NamedropIpcErrorCode): boolean {
-  return (
-    code === "unreachable" ||
-    code === "closed" ||
-    code === "disposed" ||
-    code === "timeout" ||
-    code === "aborted"
-  );
 }
 
 function modelIdOf(ctx: ExtensionContext): string | undefined {
@@ -214,23 +191,9 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     lastBridgeError = err instanceof Error ? err.message : String(err);
   }
 
-  function addRunDeliveryId(attemptId: string): void {
-    if (runState.kind !== "preparing" && runState.kind !== "active") {
-      return;
-    }
-    const trimmed = attemptId.trim();
-    if (trimmed.length > 0) {
-      runState.deliveryIds.add(trimmed);
-    }
-  }
-
   function markExplicitSettled(attemptId: string): void {
-    if (runState.kind === "idle") {
-      return;
-    }
-    const trimmed = attemptId.trim();
-    if (trimmed.length > 0) {
-      runState.explicitlySettledIds.add(trimmed);
+    if (runState.kind !== "idle" && runState.replyAttemptId === attemptId.trim()) {
+      runState.replyAttemptId = undefined;
     }
   }
 
@@ -278,7 +241,6 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
   }
 
   function handlePushDelivery(activeClient: NamedropIpcClient, event: PushDeliveryEvent): void {
-    const deliverAs = event.urgent || event.mode === "steer" ? "steer" : "followUp";
     try {
       pi.sendMessage(
         {
@@ -296,14 +258,9 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
         },
         {
           triggerTurn: true,
-          deliverAs,
+          deliverAs: "steer",
         },
       );
-      // Only bind pushed deliveries into a run that is preparing or active; deliveries arriving
-      // during settling or idle start their own run and must not auto-settle with a finished run.
-      if (runState.kind === "preparing" || runState.kind === "active") {
-        addRunDeliveryId(event.attempt_id);
-      }
       void activeClient
         .deliveryAck({
           attempt_id: event.attempt_id,
@@ -428,20 +385,11 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
 
   pi.on("agent_start", (_event, ctx: ExtensionContext) => {
     currentCtx = ctx;
-    runState =
-      runState.kind === "preparing"
-        ? {
-            kind: "active",
-            deliveryIds: runState.deliveryIds,
-            explicitlySettledIds: runState.explicitlySettledIds,
-            lastAssistantText: "",
-          }
-        : {
-            kind: "active",
-            deliveryIds: new Set<string>(),
-            explicitlySettledIds: new Set<string>(),
-            lastAssistantText: "",
-          };
+    runState = {
+      kind: "active",
+      replyAttemptId: runState.kind === "preparing" ? runState.replyAttemptId : undefined,
+      lastAssistantText: "",
+    };
     reportStateUpdate(ctx, "working");
   });
 
@@ -460,12 +408,10 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     currentCtx = ctx;
     const text = extractLastAssistantFromList(event.messages);
     if (runState.kind === "active" || runState.kind === "preparing") {
-      const fallback = runState.kind === "active" ? runState.lastAssistantText : "";
       runState = {
         kind: "settling",
-        deliveryIds: runState.deliveryIds,
-        explicitlySettledIds: runState.explicitlySettledIds,
-        lastAssistantText: text.length > 0 ? text : fallback,
+        replyAttemptId: runState.replyAttemptId,
+        lastAssistantText: text || runState.lastAssistantText,
       };
     }
     reportStateUpdate(ctx, "idle");
@@ -547,22 +493,20 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     "before_agent_start",
     async (event: BeforeAgentStartEvent, ctx: ExtensionContext): Promise<BeforeAgentStartEventResult | undefined> => {
       currentCtx = ctx;
-      const deliveryIds = new Set<string>();
+      // Only the message that started the run owns its final answer, never a mid-task steer.
+      let replyAttemptId: string | undefined;
       if (
         event.messageType === "custom" &&
         event.message.customType === CUSTOM_TYPE &&
         isRecord(event.message.details) &&
         typeof event.message.details.attempt_id === "string"
       ) {
-        const trimmed = event.message.details.attempt_id.trim();
-        if (trimmed.length > 0) {
-          deliveryIds.add(trimmed);
-        }
+        replyAttemptId = event.message.details.attempt_id.trim();
       }
       runState = {
         kind: "preparing",
-        deliveryIds,
-        explicitlySettledIds: new Set<string>(),
+        replyAttemptId,
+        lastAssistantText: "",
       };
 
       if (!isInRex()) return undefined;
@@ -610,32 +554,19 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       return undefined;
     }
 
-    const unsettledIds = [...snapshot.deliveryIds].filter((id) => !snapshot.explicitlySettledIds.has(id));
-    if (unsettledIds.length === 0) {
-      return undefined;
-    }
-
-    const fallbackText = snapshot.kind === "preparing" ? "" : snapshot.lastAssistantText;
-    const finalText = extractFinalAssistantText(event, fallbackText);
-    let totalSettled = 0;
-    for (const attemptId of unsettledIds) {
-      try {
-        const res = await client.autoSettle({
-          final_text: finalText,
-          explicit_settled: false,
-          attempt_id: attemptId,
-        });
-        totalSettled += res.settled;
-      } catch (err) {
-        recordBridgeError(err);
-        if (err instanceof NamedropIpcError && isTransportErrorCode(err.code)) {
-          break;
-        }
+    if (!snapshot.replyAttemptId) return undefined;
+    try {
+      const res = await client.autoSettle({
+        final_text: extractFinalAssistantText(event, snapshot.lastAssistantText),
+        explicit_settled: false,
+        attempt_id: snapshot.replyAttemptId,
+      });
+      if (res.settled > 0 && pendingCount > 0) {
+        pendingCount = Math.max(0, pendingCount - res.settled);
+        updateStatusBadge(ctx);
       }
-    }
-    if (totalSettled > 0 && pendingCount > 0) {
-      pendingCount = Math.max(0, pendingCount - totalSettled);
-      updateStatusBadge(ctx);
+    } catch (err) {
+      recordBridgeError(err);
     }
     return undefined;
   });

@@ -59,8 +59,8 @@ Make sure `~/.local/bin` is on your `PATH`, then open new `pi` / `agy` sessions 
 Because `@coder` starts at column 0:
 - In **`pi`**, the extension intercepts it in the `input` handler and routes it over IPC without spending a local LLM turn.
 - In **`agy`**, `PreInvocation` (`invocationNum == 0`) intercepts it and terminates the local turn with a confirmation note.
-- Delivery to **`pi`** arrives directly over IPC via `pi.sendMessage({ triggerTurn: true, deliverAs: "followUp" | "steer" })` (never pasting into the terminal).
-- Delivery to **`agy`** arrives natively at turn boundaries via `Stop` (`decision: "continue"`) or via a draft-safe idle wake over Rex rev 41 `com.superlogical.terminal.input`.
+- Active Pi sessions receive all messages through `deliverAs: "steer"` after the current response and tool calls.
+- Active `agy` sessions receive ready messages on the next `PreInvocation` step. Use `namedrop_reply` explicitly for mid-turn messages. `Stop` and draft-safe idle wakes remain available.
 
 ## Rex Rune Key Mode and Modals
 

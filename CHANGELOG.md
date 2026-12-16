@@ -4,6 +4,8 @@ Each release is a section here, newest first. The GitHub release for a version u
 
 ## Unreleased
 
+- Active Pi and agy agents receive ready messages at the next model step, without waiting for the task to finish. Normal messages keep their normal priority.
+
 - Pi now shows the sender and message for incoming Namedrop deliveries. Urgent messages have an **URGENT** label. Press **Ctrl+O** (default) to show or hide the full delivery details.
 
 ## [1.14.0] - 2026-12-09

@@ -42,8 +42,8 @@ Default Rex Unix socket resolution:
 
 | Runtime | Package Location | Delivery Transport | Turn-Boundary & Context Mechanism |
 | :--- | :--- | :--- | :--- |
-| **`pi`** | `~/.pi/agent/extensions/namedrop/` | Local Unix-socket NDJSON IPC (`<state>/ipc-<endpoint>.sock`) | `pi.sendMessage({ triggerTurn: true, deliverAs: "followUp" \| "steer" })`; zero PTY pasting; live `contextTokens` via `ctx.getContextUsage()?.tokens`; auto-settle on `agent_before_settle`; col-0 intercept on `input` |
-| **`agy` (Antigravity CLI)** | `~/.gemini/config/plugins/namedrop/` | Built-in stdio MCP server (`namedrop mcp`) + strict camelCase hooks (`SessionStart`, `PreInvocation`, `Stop`) | Turn-boundary pickup via `Stop` (`decision: "continue"`); urgent mid-turn steer via `PreInvocation` (`invocationNum > 0`) reading `<state>/urgent/<session>.jsonl`; draft-safe idle wake via Rex rev 41 `com.superlogical.terminal.input`; `context_tokens` from `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl` |
+| **`pi`** | `~/.pi/agent/extensions/namedrop/` | Local Unix-socket NDJSON IPC (`<state>/ipc-<endpoint>.sock`) | `pi.sendMessage({ triggerTurn: true, deliverAs: "steer" })`; zero PTY pasting; live `contextTokens` via `ctx.getContextUsage()?.tokens`; auto-settle on `agent_before_settle`; col-0 intercept on `input` |
+| **`agy` (Antigravity CLI)** | `~/.gemini/config/plugins/namedrop/` | Built-in stdio MCP server (`namedrop mcp`) + strict camelCase hooks (`SessionStart`, `PreInvocation`, `Stop`) | Turn-boundary pickup via `Stop` (`decision: "continue"`); mid-turn delivery via `PreInvocation` (`invocationNum > 0`); draft-safe idle wake via Rex rev 41 `com.superlogical.terminal.input`; `context_tokens` from `~/.gemini/antigravity-cli/brain/<session>/.system_generated/logs/transcript.jsonl` |
 | **Named `@terminal`** | Built-in | Rex shell execution (`/bin/sh -c`) | Runs only when the pane's shell is foreground and idle; returns bounded redacted stdout/stderr (32 KiB each) + exit code; local-session only unless `namedrop address allow-remote` is granted |
 
 Recognized runtime identifiers in Rex `program_status` and `NAMEDROP_HOOK_RUNTIME`:

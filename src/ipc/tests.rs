@@ -548,10 +548,7 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
     }));
     assert_eq!(pi.recv_json()["ok"], true);
 
-    for (attempt_id, urgent, expected_mode) in [
-        ("attempt-followup", false, "followUp"),
-        ("attempt-steer", true, "steer"),
-    ] {
+    for (attempt_id, urgent) in [("attempt-normal", false), ("attempt-urgent", true)] {
         let state_dir = state.0.clone();
         let req = sample_delivery("block:pi-3", "sess-3", attempt_id, urgent);
         let dispatcher =
@@ -566,7 +563,7 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
         assert_eq!(push["sender"], "alice");
         assert_eq!(push["body"], "please review");
         assert_eq!(push["urgent"], urgent);
-        assert_eq!(push["mode"], expected_mode);
+        assert_eq!(push["mode"], "steer");
 
         pi.send_json(&json!({
             "id": "ack-1",
@@ -577,7 +574,7 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
         assert_eq!(pi.recv_json()["ok"], true);
         assert_eq!(
             dispatcher.join().unwrap(),
-            PiDispatch::Delivered(expected_mode.to_owned())
+            PiDispatch::Delivered("steer".to_owned())
         );
     }
 
@@ -643,6 +640,7 @@ fn lost_bridge_reply_after_dispatch_is_ambiguous() {
 #[test]
 fn unacknowledged_push_stays_held_across_drains_without_pasting() {
     let mut fx = ToolsFixture::new();
+    fx.mux.set_state("pane-pi", crate::mux::AgentState::Working);
     let sent = call_tool(
         &mut fx.peer,
         &mut fx.pushed_attempts,
@@ -667,6 +665,8 @@ fn unacknowledged_push_stays_held_across_drains_without_pasting() {
     assert_eq!(report.held.len(), 1, "{report:?}");
     let attempt = &report.held[0];
     let push = fx.pi.recv_json();
+    assert_eq!(push["mode"], "steer");
+    assert_eq!(push["urgent"], false);
     assert_eq!(push["attempt_id"], attempt.as_str(), "{push}");
     let again = crate::drain_mailboxes(&runtime).unwrap();
     assert!(again.held.is_empty() && again.submitted.is_empty() && again.requeued.is_empty());

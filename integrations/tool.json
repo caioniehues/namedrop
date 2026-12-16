@@ -158,7 +158,7 @@
           "urgent": {
             "type": "boolean",
             "default": false,
-            "description": "When true, queue an immediate mid-turn urgent interrupt for active recipients. Reserve for genuinely time-sensitive interrupts."
+            "description": "Mark this message as urgent. Active Pi and agy agents also receive normal messages during work."
           },
           "context": {
             "type": "object",

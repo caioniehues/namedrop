@@ -139,7 +139,7 @@ The native `pi` extension (`integrations/pi-extension/`) communicates with `name
 
 | `event` | Action in `pi` |
 | :--- | :--- |
-| `push_delivery` | Calls `pi.sendMessage({ customType: "namedrop", content: envelope, display: true, details }, { triggerTurn: true, deliverAs: urgent \|\| mode === "steer" ? "steer" : "followUp" })` and replies with `delivery_ack` |
+| `push_delivery` | Active Pi sessions receive all messages through `deliverAs: "steer"` after the current response and tool calls. Pi returns `delivery_ack` after accepting the push. |
 | `alias_changed` | Updates footer badge via `ctx.ui.setStatus("namedrop", ...)` (`@alias` or `@alias (N)`) |
 
 ### `pi` Slash Commands
@@ -160,7 +160,7 @@ Installed to `~/.gemini/config/plugins/namedrop/`:
   - **`SessionStart`** (`namedrop hook agy session-start`, 10s timeout) — binds session + block, clears shown-roster cache, returns `{}` or `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` with session policy and owed deliveries.
   - **`PreInvocation`** (`namedrop hook agy pre-invocation`, 10s timeout):
     - On `invocationNum == 0`: intercepts column-0 `@mentions` with `{"terminationBehavior": "terminate", "injectSteps": [{"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": "..."}}}]}`; otherwise injects trusted delivery context, unseen roster delta, and any urgent steers.
-    - On `invocationNum > 0`: never intercepts `lastUserInput`; atomically drains `<state>/urgent/<session>.jsonl` and injects mid-turn urgent steers via `injectSteps`.
+    - On `invocationNum > 0`: `PreInvocation` claims ready mail for the current pane and conversation. It injects the message through `injectSteps` without replacing the active turn’s final reply.
   - **`Stop`** (`NAMEDROP_REX_TIMEOUT_MS=250 namedrop hook agy stop`, 2s timeout) — returns `{}` unless `fullyIdle == true`; reads the latest `PLANNER_RESPONSE` from `transcriptPath` (backwards chunked scan up to 8 MiB, stopping at `USER_INPUT`, refusing symlinks via `O_NOFOLLOW`), auto-settles any armed delivery not already settled by `namedrop_reply`, then leases/acknowledges ready queued mail and returns `{"decision": "continue", "reason": "<trusted envelope>"}` (zero PTY interaction).
 - **Idle wake:** when an `agy` pane is idle outside a turn, mailbox dispatch verifies the prompt box has no unsent user draft and submits a pointer wake atomically via Rex rev 20–41 `com.superlogical.terminal.input`.
 
@@ -171,7 +171,7 @@ Identical tool names across both `pi` (via IPC) and `agy` (via `namedrop mcp`):
 | Tool | Inputs | Behavior |
 | :--- | :--- | :--- |
 | `namedrop_roster` | `all_sessions?` (`boolean`, MCP) | Lists named panes, aliases, runtimes, personas, readiness, `context_tokens`, groups, and other Rex sessions |
-| `namedrop_send` | `recipients` (`string[]`), `body` (`string`), `urgent?` (`boolean`), `context_refs?` (`string[]`), `handoff?` (`boolean` \| `string` on IPC) | Sends to `@alias`, `#session @alias`, `#all @alias`, `@group`, or `@terminal`. `urgent: true` steers live `pi` panes immediately and writes `<state>/urgent/<session>.jsonl` for active `agy` turns |
+| `namedrop_send` | `recipients` (`string[]`), `body` (`string`), `urgent?` (`boolean`), `context_refs?` (`string[]`), `handoff?` (`boolean` \| `string` on IPC) | Sends to `@alias`, `#session @alias`, `#all @alias`, `@group`, or `@terminal`. `urgent: true` marks a time-sensitive message. Both runtimes deliver ordinary messages during active work. |
 | `namedrop_reply` | `attempt_id` (`string`), `body?` (`string`), `no_reply?` (`boolean`), `reason?` (`string`) | Replies to or explicitly closes a delivery attempt (`no_reply: true`). Marks the turn settled so auto-settle skips cleanly |
 | `namedrop_inbox` | `include_settled?` (`boolean`) | Lists queued, in-flight, and held deliveries plus open attention items for the current pane/session |
 | `namedrop_name` | `alias` (`string`), `persona?` (`string`, `""` resets to Generic), `pane_id?` (`string`), `pane_type?` (`"agent"` \| `"terminal"`) | Names or renames the current (or target) Rex pane and updates persona/type |

@@ -684,7 +684,7 @@ struct DoctorArgs {
 
 #[derive(Debug, Args)]
 struct SendArgs {
-    /// Queue an immediate mid-turn urgent interrupt for active recipients.
+    /// Mark a time-sensitive message as urgent.
     #[arg(long)]
     urgent: bool,
 }

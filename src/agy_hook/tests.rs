@@ -361,6 +361,78 @@ fn pre_invocation_authenticates_delivery_wake_pointer() {
 }
 
 #[test]
+fn mid_turn_picks_up_ready_mail_once_without_arming_the_users_final_reply() {
+    for urgent in [false, true] {
+        let fx = Fixture::two_agents();
+        fx.mux
+            .set_state("pane-agy", crate::mux::AgentState::Working);
+        let rt = fx.runtime_for("pane-agy");
+        let step = json!({"conversationId":"conv-agy-1","invocationNum":2}).to_string();
+        let sent = crate::execute_message_operation(
+            "send",
+            json!({
+                "request_id":"mid-turn", "author_kind":"agent_session",
+                "source":"@lead new information", "urgent":urgent
+            }),
+            &fx.runtime_for("pane-pi"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_pre_invocation(&step, &fx.runtime_for("pane-pi")),
+            json!({})
+        );
+        let out = run_pre_invocation(&step, &rt);
+        assert_strict_protojson(&out, &["injectSteps"]);
+        let text = out
+            .pointer("/injectSteps/0/systemMessage/systemMessage")
+            .and_then(Value::as_str)
+            .expect("mid-turn mail");
+        assert_eq!(text.matches("new information").count(), 1, "{text}");
+        assert!(text.contains(sent["message_id"].as_str().unwrap()));
+        assert!(text.contains("explicitly using `namedrop_reply`"), "{text}");
+        assert_eq!(text.contains("URGENT"), urgent);
+        assert_eq!(run_pre_invocation(&step, &rt), json!({}));
+        let stop = run_stop_with_report(
+            &json!({"conversationId":"conv-agy-1","fullyIdle":true}).to_string(),
+            &rt,
+        );
+        assert!(!stop.settled_delivery);
+        assert_eq!(stop.output, json!({}));
+        assert!(fx.mux.attempts().is_empty());
+    }
+}
+
+#[test]
+fn mid_turn_keeps_a_later_urgent_message_with_its_own_attempt() {
+    let fx = Fixture::two_agents();
+    let rt = fx.runtime_for("pane-agy");
+    for (name, urgent) in [("first", false), ("second", true)] {
+        crate::execute_message_operation(
+            "send",
+            json!({
+                "request_id":name, "author_kind":"agent_session",
+                "source":format!("@lead {name} task"), "urgent":urgent
+            }),
+            &fx.runtime_for("pane-pi"),
+        )
+        .unwrap();
+    }
+    let step = json!({"conversationId":"conv-agy-1","invocationNum":2}).to_string();
+    let out = run_pre_invocation(&step, &rt);
+    let text = out
+        .pointer("/injectSteps/0/systemMessage/systemMessage")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(text.contains("first task"));
+    assert!(!text.contains("second task"));
+    assert_eq!(run_pre_invocation(&step, &rt), json!({}));
+    let remaining = take_urgent_deliveries(&fx.state, "conv-agy-1");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].body, "second task");
+}
+
+#[test]
 fn pre_invocation_mid_turn_injects_urgent_steer_only_when_queued() {
     let fx = Fixture::two_agents();
     let rt = fx.runtime_for("pane-agy");

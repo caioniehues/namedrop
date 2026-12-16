@@ -812,7 +812,6 @@ where
                                     envelope: crate::trusted_delivery_instruction(
                                         &envelope.control,
                                     ),
-                                    urgent: false,
                                 };
                                 crate::pointer::typed_prompt(&envelope, pointer.as_ref())
                                     .map(|prompt| (leased, Some((prompt, Some(pi_payload)))))
@@ -848,12 +847,11 @@ where
             let ipc_outcome =
                 if crate::integration::pane_agent_runtime(pane) == Some(crate::AgentRuntime::Pi) {
                     pi_payload.and_then(|payload| {
-                        let urgent = !crate::agy_hook::take_urgent_deliveries(
+                        let (urgent, _) = crate::agy_hook::urgent_for_delivery(
                             runtime.state_directory,
                             leased.agent_session_id.as_str(),
-                        )
-                        .is_empty()
-                            || payload.urgent;
+                            Some(&payload.message_id),
+                        );
                         let req = crate::ipc::PiDeliveryRequest {
                             pane_id: second.pane_id.clone(),
                             session_id: leased.agent_session_id.as_str().to_owned(),
@@ -1181,7 +1179,6 @@ struct PiDispatchPayload {
     sender: String,
     body: String,
     envelope: String,
-    urgent: bool,
 }
 
 /// Why an agent pane's mail waits, or `None` when a prompt may be typed now.

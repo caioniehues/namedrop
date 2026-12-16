@@ -183,7 +183,7 @@ fn every_recipient_situation_states_what_sending_will_do() {
             .map(|recipient| recipient.statement.as_str())
             .collect::<Vec<_>>(),
         [
-            "@busy: Agent Session status working — this message stays queued until that Agent Session settles.",
+            "@busy: Agent Session status working — ready messages arrive at the next agent step.",
             "@starting: Agent Session status unknown — this message stays queued until that Agent Session settles.",
             "@idle: Agent Session status idle — settled, so delivery is imminent.",
             "@finished: Agent Session status done — settled, so delivery is imminent.",

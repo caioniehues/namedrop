@@ -579,9 +579,8 @@ where
 ///   - Ordinary prompts receive any unseen roster delta (and any pending urgent
 ///     steer) via `injectSteps`, or `{}` when nothing is new.
 /// - On `invocationNum > 0` (mid-turn planner step):
-///   - Never intercepts `lastUserInput`. Checks `<state>/urgent/<session>.jsonl`
-///     for time-sensitive urgent deliveries and injects them via `injectSteps`,
-///     returning `{}` when nothing urgent waits.
+///   - Injects ready mail without intercepting `lastUserInput` or taking over
+///     the active turn's final reply.
 pub fn run_pre_invocation<M, C, I>(input: &str, runtime: &LifecycleRuntime<'_, M, C, I>) -> Value
 where
     M: crate::mux::Mux,
@@ -614,8 +613,7 @@ where
             crate::turn_phase::TurnEdge::Prompt,
             runtime.clock.now_unix_ms(),
         );
-        let urgent = take_urgent_deliveries(runtime.state_directory, cid);
-        return match format_urgent_steer(&urgent) {
+        return match pickup_queued_mail(cid, runtime, Pickup::MidTurn) {
             Some(text) => inject_system_message(&text),
             None => json!({}),
         };
@@ -635,7 +633,7 @@ where
 
     let prompt = parsed.last_user_input.as_deref().unwrap_or("");
     let urgent = conversation_id
-        .map(|cid| take_urgent_deliveries(runtime.state_directory, cid))
+        .map(|cid| urgent_for_delivery(runtime.state_directory, cid, None).1)
         .unwrap_or_default();
     let urgent_text = format_urgent_steer(&urgent);
 
@@ -909,25 +907,26 @@ where
 
     // Step 2: pick up queued mail natively via `decision: "continue"`.
     let now_ms = runtime.clock.now_unix_ms();
-    let output = if let Some(reason) = pickup_queued_mail_for_continue(conversation_id, runtime) {
-        crate::turn_phase::record(
-            runtime.state_directory,
-            runtime.session_socket_id,
-            conversation_id,
-            crate::turn_phase::TurnEdge::Prompt,
-            now_ms,
-        );
-        stop_continue(&reason)
-    } else {
-        crate::turn_phase::record(
-            runtime.state_directory,
-            runtime.session_socket_id,
-            conversation_id,
-            crate::turn_phase::TurnEdge::Stop,
-            now_ms,
-        );
-        json!({})
-    };
+    let output =
+        if let Some(reason) = pickup_queued_mail(conversation_id, runtime, Pickup::Continuation) {
+            crate::turn_phase::record(
+                runtime.state_directory,
+                runtime.session_socket_id,
+                conversation_id,
+                crate::turn_phase::TurnEdge::Prompt,
+                now_ms,
+            );
+            stop_continue(&reason)
+        } else {
+            crate::turn_phase::record(
+                runtime.state_directory,
+                runtime.session_socket_id,
+                conversation_id,
+                crate::turn_phase::TurnEdge::Stop,
+                now_ms,
+            );
+            json!({})
+        };
     StopRun {
         output,
         settled_delivery,
@@ -1085,6 +1084,42 @@ pub fn take_urgent_deliveries(state: &Path, session: &str) -> Vec<UrgentDelivery
         .collect()
 }
 
+/// A marker for a durable message is a label, not a second copy to deliver.
+/// Retain later labels and keep standalone interrupts separate.
+pub(crate) fn urgent_for_delivery(
+    state: &Path,
+    session: &str,
+    current: Option<&str>,
+) -> (bool, Vec<UrgentDelivery>) {
+    let mut urgent = false;
+    let mut standalone = Vec::new();
+    let mut pending = Vec::new();
+    for entry in take_urgent_deliveries(state, session) {
+        match entry.message_id.as_deref() {
+            Some(id) if Some(id) == current => urgent = true,
+            Some(_) if entry.attempt_id.is_none() => pending.push(entry),
+            _ => standalone.push(entry),
+        }
+    }
+    if !pending.is_empty() {
+        if let Ok(Some(mut db)) = StateStore::open_read_only(state) {
+            let _ = db.transaction(|tx| {
+                pending.retain(|entry| {
+                    entry
+                        .message_id
+                        .as_deref()
+                        .is_some_and(|id| tx.message_still_queued(session, id).unwrap_or(true))
+                });
+                Ok(())
+            });
+        }
+        for entry in pending {
+            let _ = enqueue_urgent(state, session, &entry);
+        }
+    }
+    (urgent, standalone)
+}
+
 fn urgent_file_path(state: &Path, session: &str) -> PathBuf {
     let safe = !session.is_empty()
         && session.len() <= 128
@@ -1237,25 +1272,60 @@ where
     }
 }
 
-fn pickup_queued_mail_for_continue<M, C, I>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pickup {
+    MidTurn,
+    Continuation,
+}
+
+fn pickup_queued_mail<M, C, I>(
     conversation_id: &str,
     runtime: &LifecycleRuntime<'_, M, C, I>,
+    pickup: Pickup,
 ) -> Option<String>
 where
     M: crate::mux::Mux,
     C: Clock,
     I: IdGenerator,
 {
-    // Never create a state database for an unactivated workspace.
-    StateStore::open_read_only(runtime.state_directory)
-        .ok()
-        .flatten()?;
+    // Most planner steps have no mail. Avoid Rex discovery and a writer lock.
+    if pickup == Pickup::MidTurn
+        && let Some(space) = runtime.workspace_id
+    {
+        if !urgent_file_path(runtime.state_directory, conversation_id).exists()
+            && !crate::mail_waits_for_session(
+                runtime.state_directory,
+                runtime.session_socket_id,
+                space,
+                conversation_id,
+            )
+        {
+            return None;
+        }
+    } else {
+        StateStore::open_read_only(runtime.state_directory)
+            .ok()
+            .flatten()?;
+    }
     let discovered = match runtime.workspace_id {
         Some(workspace_id) => crate::discover_worktree_for_workspace(runtime.mux, workspace_id),
         None => crate::discover_worktree(runtime.mux, runtime.cwd),
     }
     .ok()?;
     let namespace = discovered.namespace(runtime.session_socket_id);
+    let owner = match pickup {
+        Pickup::MidTurn => {
+            let pane_id = runtime.current_pane_id?;
+            let pane = discovered.panes.iter().find(|p| p.pane_id == pane_id)?;
+            if pane.agent_session_id()?.as_str() != conversation_id
+                || crate::integration::pane_agent_runtime(pane) != Some(AgentRuntime::Agy)
+            {
+                return None;
+            }
+            "agy-pre-invocation"
+        }
+        Pickup::Continuation => "agy-stop",
+    };
     let mut store = StateStore::open(runtime.state_directory).ok()?;
     let now = runtime.clock.now_unix_ms();
     let live = crate::spaces::LiveSpaces::here(discovered.clone());
@@ -1267,6 +1337,8 @@ where
             let matching = addresses.into_iter().filter(|addr| {
                 !addr.retired
                     && addr.pane_type == PaneType::Agent
+                    && (pickup == Pickup::Continuation
+                        || addr.pane_id.as_deref() == runtime.current_pane_id)
                     && addr.agent_session_id.as_ref().map(AgentSessionId::as_str)
                         == Some(conversation_id)
             });
@@ -1293,14 +1365,14 @@ where
                     continue;
                 }
                 let attribution =
-                    MutationAttribution::new(ActorKind::Plugin, "namedrop-agy-stop", now);
+                    MutationAttribution::new(ActorKind::Plugin, format!("namedrop-{owner}"), now);
                 let attempt_id = DeliveryAttemptId::new(runtime.ids.next_id("delivery-attempt"));
                 let lease = LeaseDraft {
                     attempt_id,
                     binding_id: candidate.binding_id.clone(),
                     agent_session_id: candidate.agent_session_id.clone(),
                     retry_of_attempt_id: candidate.retry_of_attempt_id.clone(),
-                    owner: format!("agy-stop:{}", runtime.session_socket_id),
+                    owner: format!("{owner}:{}", runtime.session_socket_id),
                     acquired_at_ms: now,
                     expires_at_ms: now.saturating_add(LEASE_DURATION_MS),
                 };
@@ -1339,23 +1411,42 @@ where
             Ok(None)
         })
         .ok()
-        .flatten()?;
+        .flatten();
 
-    let (leased, envelope, answers, relayed) = picked;
-    let envelope_value = serde_json::to_value(&envelope).ok()?;
-    let armed = arm_continuation_claim(
-        runtime,
-        &namespace,
-        conversation_id,
-        &leased.attempt_id,
-        &leased.agent_session_id,
-        &envelope,
-        &envelope_value,
-        answers,
-        relayed,
-        now,
-    );
-    Some(format_continue_delivery(&envelope, armed))
+    let message = picked
+        .as_ref()
+        .map(|(_, envelope, _, _)| envelope.control.message_id.as_str());
+    let (urgent, standalone) = if pickup == Pickup::MidTurn || message.is_some() {
+        urgent_for_delivery(runtime.state_directory, conversation_id, message)
+    } else {
+        (false, Vec::new())
+    };
+    let Some((leased, envelope, answers, relayed)) = picked else {
+        return format_urgent_steer(&standalone);
+    };
+    // A message arriving during a user task must not claim that task's final response.
+    let armed = pickup == Pickup::Continuation
+        && arm_continuation_claim(
+            runtime,
+            &namespace,
+            conversation_id,
+            &leased.attempt_id,
+            &leased.agent_session_id,
+            &envelope,
+            &serde_json::to_value(&envelope).ok()?,
+            answers,
+            relayed,
+            now,
+        );
+    let mut text = format_continue_delivery(&envelope, armed);
+    if urgent {
+        text.insert_str(0, "URGENT: ");
+    }
+    if let Some(extra) = format_urgent_steer(&standalone) {
+        text.push_str("\n\n");
+        text.push_str(&extra);
+    }
+    Some(text)
 }
 
 #[expect(

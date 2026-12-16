@@ -18,6 +18,8 @@ Contract guardrails: `tests/integrations.rs::pi_extension_tool_schemas_match_mcp
 
 ## 2. `agy` Hook, Binding & Subagent Isolation Seam
 
+Active Pi deliveries use `steer` in `src/ipc.rs` and the Pi extension. In `src/agy_hook.rs`, `PreInvocation` and `Stop` share `pickup_queued_mail`. Only a new continuation can arm a final reply. Both runtimes match urgent markers to the message ID, independently of delivery timing.
+
 Four entry points can bind `<state>/rex/sessions/<block-uuid>.json`; all four enforce `agy` subagent isolation:
 
 1. `src/main.rs::run_agy_hook` — runs `agy_hook::is_subagent_hook_input` before `home::context_hook`, reminder clock, or runtime setup; wakes mailboxes on mention termination, `Stop` settlement, and `Stop(fullyIdle: false)` between-turns transitions.
