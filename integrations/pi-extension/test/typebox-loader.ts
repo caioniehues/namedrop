@@ -71,14 +71,23 @@ export const Type = {
 
 const SHIM_URL = `data:text/javascript;base64,${Buffer.from(SHIM_SOURCE, "utf8").toString("base64")}`;
 
+// The standalone tests compare text, not Pi's terminal wrapping.
+const TEXT_URL = "data:text/javascript," + encodeURIComponent(`
+  export class Text {
+    constructor(text) { this.text = text; }
+    render() { return this.text.split("\\n"); }
+  }
+`);
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "typebox" || specifier === "@sinclair/typebox") {
+    const tui = specifier === "@earendil-works/pi-tui";
+    if (tui || specifier === "typebox" || specifier === "@sinclair/typebox") {
       try {
         return nextResolve(specifier, context);
       } catch {
         return {
-          url: SHIM_URL,
+          url: tui ? TEXT_URL : SHIM_URL,
           shortCircuit: true,
         };
       }

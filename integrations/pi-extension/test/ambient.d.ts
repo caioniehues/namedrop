@@ -182,6 +182,10 @@ declare module "node:net" {
   export default netDefault;
 }
 
+declare module "node:util" {
+  export function stripVTControlCharacters(text: string): string;
+}
+
 declare module "node:string_decoder" {
   export class StringDecoder {
     constructor(encoding?: string);
@@ -284,6 +288,13 @@ declare module "typebox" {
     ): TSchemaTyped<Record<string, Static<V>>>;
     Unknown(options?: Record<string, unknown>): TSchemaTyped<unknown>;
   };
+}
+
+declare module "@earendil-works/pi-tui" {
+  export class Text {
+    constructor(text: string, paddingX: number, paddingY: number);
+    render(width: number): string[];
+  }
 }
 
 declare module "@earendil-works/pi-coding-agent" {
@@ -434,6 +445,14 @@ declare module "@earendil-works/pi-coding-agent" {
     ): Promise<AgentToolResult<TDetails>>;
   }
   export interface ExtensionAPI {
+    registerMessageRenderer(
+      customType: string,
+      renderer: (
+        message: { content: unknown; details?: unknown },
+        options: { expanded: boolean; outputPad: number },
+        theme: { fg(color: string, text: string): string },
+      ) => import("@earendil-works/pi-tui").Text | undefined,
+    ): void;
     on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
     on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
     on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): () => void;

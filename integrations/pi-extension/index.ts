@@ -1,4 +1,6 @@
 import fsPromises from "node:fs/promises";
+import { stripVTControlCharacters } from "node:util";
+import { Text } from "@earendil-works/pi-tui";
 
 import type {
   AgentBeforeSettleEvent,
@@ -34,6 +36,8 @@ import { formatToolResultText, registerNamedropTools } from "./tools.ts";
 
 const STATUS_KEY = "namedrop";
 const CUSTOM_TYPE = "namedrop";
+const BODY_OPEN = "<untrusted_body>\n";
+const BODY_CLOSE = "\n</untrusted_body>";
 const ROSTER_CUSTOM_TYPE = "namedrop-roster";
 const POLICY_SECTION_KEY = "namedrop_policy";
 const COMMAND_SUBCOMMANDS = ["status", "roster", "name", "inbox", "doctor"] as const;
@@ -165,9 +169,14 @@ export function formatPushDeliveryContent(event: PushDeliveryEvent): string {
   const parts: string[] = [header];
   if (envelope.length > 0) parts.push(envelope);
   if (body.length > 0 && !envelope.includes("<untrusted_body>")) {
-    parts.push(`<untrusted_body>\n${escapeUntrustedBodyDelimiters(body)}\n</untrusted_body>`);
+    parts.push(`${BODY_OPEN}${escapeUntrustedBodyDelimiters(body)}${BODY_CLOSE}`);
   }
   return parts.join("\n\n");
+}
+
+// Pi Text interprets terminal escapes. Only the theme may supply them.
+function terminalText(text: string): string {
+  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
 export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionOptions = {}): void {
@@ -176,6 +185,20 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
   if (env.PI_REX_AGENTS_RUN_ID?.trim()) {
     return;
   }
+
+  pi.registerMessageRenderer(CUSTOM_TYPE, ({ content, details }, { expanded, outputPad }, theme) => {
+    // Slash commands share this type, but only deliveries carry attempt IDs.
+    if (typeof content !== "string" || !isRecord(details) || typeof details.attempt_id !== "string") return;
+    const start = content.indexOf(BODY_OPEN);
+    if (start < 0 || !content.endsWith(BODY_CLOSE)) return;
+    if (expanded) return new Text(terminalText(content), outputPad, 0);
+
+    const sender = typeof details.sender === "string" ? terminalText(details.sender).replace(/\s+/g, " ").trim() : "";
+    const label = theme.fg("accent", formatStatusBadge(sender, 0) ?? "Namedrop");
+    const urgent = details.urgent === true ? theme.fg("warning", " · URGENT") : "";
+    const body = content.slice(start + BODY_OPEN.length, -BODY_CLOSE.length);
+    return new Text(`${label}${urgent}\n${terminalText(body)}`, outputPad, 0);
+  });
 
   let client: NamedropIpcClient | undefined;
   let currentCtx: ExtensionContext | undefined;

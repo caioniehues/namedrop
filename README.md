@@ -52,6 +52,7 @@ Ask @reviewer to check the retry logic and @build to run cargo test.
 
 - Connects over a local Unix-socket NDJSON IPC transport at `<state>/ipc-<endpoint>.sock` (mode `0600`), hosted by `namedrop rex bridge`.
 - Pushes incoming deliveries directly via `pi.sendMessage({ triggerTurn: true, deliverAs: "followUp" | "steer" })` — **zero PTY pasting and zero prompt-box scraping**.
+- Shows the sender, urgency, and message in Pi. Use Pi’s **Expand tools** shortcut (default: **Ctrl+O**) to toggle delivery IDs and routing instructions. The agent always receives the full message.
 - Intercepts column-0 `@mention` / `#session @mention` prompts in the `input` event before the local model runs.
 - Injects once-per-session collaboration policy and unseen roster deltas via `before_agent_start`.
 - Auto-settles unambiguous deliveries on `agent_before_settle` (skipping cleanly when the agent already settled explicitly via `namedrop_reply`).

@@ -244,6 +244,7 @@ function createFakePi(
   };
   const tools = new Map<string, ToolDefinition>();
   const commands = new Map<string, FakeCommand>();
+  const renderers = new Map<string, Parameters<ExtensionAPI["registerMessageRenderer"]>[1]>();
   const sentMessages: SentMessage[] = [];
 
   function on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
@@ -275,6 +276,9 @@ function createFakePi(
 
   const pi: ExtensionAPI = {
     on,
+    registerMessageRenderer(type, render) {
+      renderers.set(type, render);
+    },
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -311,7 +315,7 @@ function createFakePi(
     return Object.values(handlers).reduce((sum, list) => sum + list.length, 0);
   }
 
-  return { pi, handlers, totalHandlers, tools, commands, sentMessages, emit };
+  return { pi, handlers, totalHandlers, tools, commands, sentMessages, emit, renderers };
 }
 
 function createFakeCtx(
@@ -594,6 +598,15 @@ test("push_delivery delivers followUp vs urgent steer and sends delivery_ack (in
     "envelope that already wraps <untrusted_body> must not be duplicated",
   );
   assert.deepEqual(firstDelivered.options, { triggerTurn: true, deliverAs: "followUp" });
+  const renderer = fake.renderers.get("namedrop");
+  assert.ok(renderer);
+  const render = (message: SentMessage["message"], expanded = false) =>
+    renderer(message, { expanded, outputPad: 0 }, { fg: (_, text) => text })
+      ?.render(200).map((line) => line.trimEnd()).join("\n").trim();
+  assert.equal(render(firstDelivered.message), "@lead\nPlease inspect café 🚀");
+  assert.equal(render(firstDelivered.message, true), firstDelivered.message.content);
+  assert.equal(render({ customType: "namedrop", display: true, content: "Namedrop: connected" }), undefined);
+  assert.equal(render({ ...firstDelivered.message, content: "incomplete" }), undefined);
 
   const ack1 = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-follow-1");
   assert.equal(ack1?.accepted, true);
@@ -624,6 +637,15 @@ test("push_delivery delivers followUp vs urgent steer and sends delivery_ack (in
   assert.match(secondDelivered.message.content, /\[Namedrop from @lead · attempt=att-urgent-2 · thread=thr-2 · URGENT\]/);
   assert.match(secondDelivered.message.content, /<untrusted_body>\nStop and rebase now\n<\/untrusted_body>/);
   assert.deepEqual(secondDelivered.options, { triggerTurn: true, deliverAs: "steer" });
+  assert.equal(render(secondDelivered.message), "@lead · URGENT\nStop and rebase now");
+  const replay = {
+    ...secondDelivered.message,
+    details: { sender: "peer", attempt_id: "att-urgent-2" },
+    content: secondDelivered.message.content.replace("Stop and rebase now", "first\n\x1b[31msecond\x1b[0m"),
+  };
+  assert.equal(render(replay), "@peer\nfirst\nsecond");
+  assert.doesNotMatch(render(replay, true) ?? "", /\x1b/);
+  assert.match(replay.content, /\x1b\[31m/);
   const ack2 = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-urgent-2");
   assert.equal(ack2?.accepted, true);
 
