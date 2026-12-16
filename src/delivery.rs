@@ -853,12 +853,16 @@ where
                             envelope: payload.envelope,
                             urgent,
                         };
-                        crate::ipc::try_dispatch_to_pi(runtime.state_directory, &req).map(|res| {
-                            match res {
-                                Ok(_mode) => InputOutcome::Delivered,
-                                Err(why) => InputOutcome::Declined(Retry::AfterDelay, why),
+                        match crate::ipc::try_dispatch_to_pi(runtime.state_directory, &req) {
+                            crate::ipc::PiDispatch::NotConnected => None,
+                            crate::ipc::PiDispatch::Delivered(_) => Some(InputOutcome::Delivered),
+                            crate::ipc::PiDispatch::Declined(why) => {
+                                Some(InputOutcome::Declined(Retry::AfterDelay, why))
                             }
-                        })
+                            crate::ipc::PiDispatch::Ambiguous(why) => {
+                                Some(InputOutcome::Ambiguous(why))
+                            }
+                        }
                     })
                 } else {
                     None

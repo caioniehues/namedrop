@@ -551,11 +551,11 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
         assert_eq!(pi.recv_json()["ok"], true);
         assert_eq!(
             dispatcher.join().unwrap(),
-            Some(Ok(expected_mode.to_owned()))
+            PiDispatch::Delivered(expected_mode.to_owned())
         );
     }
 
-    // Verify rejection propagates as Some(Err(reason)).
+    // A rejection means pi never took the message, so it can be retried.
     let state_dir = state.0.clone();
     let req = sample_delivery("block:pi-3", "sess-3", "attempt-reject", false);
     let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
@@ -571,7 +571,33 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
     assert_eq!(pi.recv_json()["ok"], true);
     assert_eq!(
         dispatcher.join().unwrap(),
-        Some(Err("session closing".to_owned()))
+        PiDispatch::Declined("session closing".to_owned())
+    );
+}
+
+#[test]
+fn a_push_without_an_ack_is_ambiguous_and_never_retried() {
+    // pi calls sendMessage before it acks, so a late ack can follow a message
+    // pi already holds. Retrying it would deliver the message twice.
+    let state = TestState::new();
+    let _server = start(&state.0, &test_endpoint()).unwrap();
+    let mut pi = TestClient::connect(&state.0);
+    pi.send_json(&json!({
+        "id": "h1",
+        "type": "hello",
+        "runtime": "pi",
+        "session_id": "sess-slow",
+        "rex_block": "block:pi-slow",
+    }));
+    assert_eq!(pi.recv_json()["ok"], true);
+
+    let state_dir = state.0.clone();
+    let req = sample_delivery("block:pi-slow", "sess-slow", "attempt-slow", false);
+    let dispatcher = thread::spawn(move || try_dispatch_to_pi(&state_dir, &req));
+    assert_eq!(pi.recv_json()["attempt_id"], "attempt-slow");
+    assert_eq!(
+        dispatcher.join().unwrap(),
+        PiDispatch::Ambiguous("ack_timeout".to_owned())
     );
 }
 
@@ -579,7 +605,7 @@ fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
 fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none() {
     let state = TestState::new();
     let req = sample_delivery("block:missing", "sess-missing", "attempt-none", false);
-    assert_eq!(try_dispatch_to_pi(&state.0, &req), None);
+    assert_eq!(try_dispatch_to_pi(&state.0, &req), PiDispatch::NotConnected);
     assert!(query_live_sessions(&state.0).is_empty());
 
     let _server = start(&state.0, &test_endpoint()).unwrap();
@@ -604,7 +630,7 @@ fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none
     assert_eq!(reply["result"]["delivered"], false);
     assert_eq!(reply["result"]["reason"], "not_connected");
 
-    assert_eq!(try_dispatch_to_pi(&state.0, &req), None);
+    assert_eq!(try_dispatch_to_pi(&state.0, &req), PiDispatch::NotConnected);
 }
 
 #[test]

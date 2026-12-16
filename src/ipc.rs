@@ -56,6 +56,9 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 const DELIVERY_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_DISPATCH_READ_TIMEOUT: Duration = Duration::from_secs(4);
+/// Dispatch reasons sent after the push was written, when `pi` may hold it.
+const ACK_TIMEOUT: &str = "ack_timeout";
+const CLIENT_DISCONNECTED: &str = "client_disconnected";
 const CLIENT_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Metadata for a live agent session connected to the bridge IPC socket.
@@ -351,13 +354,21 @@ fn start_inner(
     })
 }
 
-/// Attempts to push a delivery directly to a live `pi` session via the bridge IPC socket.
-///
-/// Returns:
-/// - `None` if the IPC socket is unavailable or the target pane/session is not connected.
-/// - `Some(Ok(mode))` if pushed and acknowledged (`"steer"` or `"followUp"`).
-/// - `Some(Err(reason))` if the client rejected the delivery or failed to acknowledge.
-pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> Option<Result<String, String>> {
+/// What happened to a delivery pushed to a live `pi` session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PiDispatch {
+    /// No bridge or no live `pi` session for the pane: nothing was sent.
+    NotConnected,
+    /// `pi` took the delivery in this mode (`"steer"` or `"followUp"`).
+    Delivered(String),
+    /// `pi` did not take the delivery, so it can be queued again.
+    Declined(String),
+    /// `pi` may hold the delivery already, so it must never be sent again.
+    Ambiguous(String),
+}
+
+/// Pushes a delivery directly to a live `pi` session via the bridge IPC socket.
+pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> PiDispatch {
     let payload = json!({
         "id": "dispatch-to-pi",
         "type": "dispatch_to_pi",
@@ -372,24 +383,30 @@ pub fn try_dispatch_to_pi(state: &Path, req: &PiDeliveryRequest) -> Option<Resul
         "envelope": req.envelope,
         "urgent": req.urgent,
     });
-    let response = client_rpc(state, &payload, CLIENT_DISPATCH_READ_TIMEOUT).ok()?;
+    let Ok(stream) = client_connect(state) else {
+        return PiDispatch::NotConnected;
+    };
+    // Once the request is written, the bridge may have pushed it to `pi`.
+    let response = match client_exchange(stream, &payload, CLIENT_DISPATCH_READ_TIMEOUT) {
+        Ok(response) => response,
+        Err(error) => return PiDispatch::Ambiguous(format!("bridge did not answer: {error}")),
+    };
     if response["ok"] != true {
         let message = response["error"]
             .as_str()
             .unwrap_or("IPC dispatch_to_pi failed")
             .to_owned();
-        return Some(Err(message));
+        return PiDispatch::Declined(message);
     }
     let result = &response["result"];
     if result["delivered"] == true {
         let mode = result["mode"].as_str().unwrap_or("followUp").to_owned();
-        return Some(Ok(mode));
+        return PiDispatch::Delivered(mode);
     }
-    let reason = result["reason"].as_str().unwrap_or("not_delivered");
-    if reason == "not_connected" {
-        None
-    } else {
-        Some(Err(reason.to_owned()))
+    match result["reason"].as_str().unwrap_or("not_delivered") {
+        "not_connected" => PiDispatch::NotConnected,
+        reason @ (ACK_TIMEOUT | CLIENT_DISCONNECTED) => PiDispatch::Ambiguous(reason.to_owned()),
+        reason => PiDispatch::Declined(reason.to_owned()),
     }
 }
 
@@ -410,8 +427,18 @@ pub fn query_live_sessions(state: &Path) -> Vec<LiveSessionInfo> {
 }
 
 fn client_rpc(state: &Path, request: &Value, read_timeout: Duration) -> io::Result<Value> {
-    let socket_path = ipc_socket_path(state);
-    let mut stream = UnixStream::connect(socket_path)?;
+    client_exchange(client_connect(state)?, request, read_timeout)
+}
+
+fn client_connect(state: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(ipc_socket_path(state))
+}
+
+fn client_exchange(
+    mut stream: UnixStream,
+    request: &Value,
+    read_timeout: Duration,
+) -> io::Result<Value> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_read_timeout(Some(read_timeout))?;
     let mut line = serde_json::to_string(request).map_err(io::Error::other)?;
@@ -1421,14 +1448,14 @@ fn handle_dispatch_to_pi(ctx: &ServerContext, request: Value) -> Result<Value, S
             lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
             Ok(json!({
                 "delivered": false,
-                "reason": "ack_timeout",
+                "reason": ACK_TIMEOUT,
             }))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
             Ok(json!({
                 "delivered": false,
-                "reason": "client_disconnected",
+                "reason": CLIENT_DISCONNECTED,
             }))
         }
     }
