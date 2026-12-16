@@ -452,6 +452,72 @@ fn terminal_command_returns_exit_output_once_and_waits_for_shell() {
     assert_eq!(namedrop::execute_terminal(id, &terminal).unwrap(), 0);
 }
 
+/// A clock past the acknowledgement grace of attempts made at `FixedClock` time.
+struct LateClock;
+
+impl Clock for LateClock {
+    fn now_unix_ms(&self) -> u64 {
+        42 + 30_000
+    }
+}
+
+#[test]
+fn an_interrupted_terminal_run_is_held_once_its_shell_is_back() {
+    let directory = TestDirectory::new();
+    setup(&directory);
+    let herdr = HandoffSpace::new(&directory);
+    let ids = SequenceIds(AtomicU64::new(1));
+    let source = runtime(&directory, &herdr, &ids, "pane-source");
+    register("address-source", &source);
+    *herdr.terminal.lock().unwrap() = true;
+    let terminal = runtime(&directory, &herdr, &ids, "pane-reviewer");
+    namedrop::execute_lifecycle_operation(
+        "name",
+        serde_json::json!({"alias":"build","pane_type":"terminal"}),
+        &terminal,
+    )
+    .unwrap();
+    *herdr.shell_ready.lock().unwrap() = false;
+    dispatch::message(
+        "send",
+        serde_json::json!({"request_id":"interrupted","source":"@build sleep 60","author_kind":"agent_session"}),
+        &source,
+    )
+    .unwrap();
+    *herdr.shell_ready.lock().unwrap() = true;
+    let drain = namedrop::drain_mailboxes(&source).unwrap();
+    let attempt = drain.submitted[0].as_str();
+    // The runner claimed the command, then died before it saved an exit code.
+    let db = rusqlite::Connection::open(directory.state.join("namedrop.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE terminal_executions SET started_at_ms=42 WHERE attempt_id=?1",
+        [attempt],
+    )
+    .unwrap();
+
+    let late = LifecycleRuntime {
+        clock: &LateClock,
+        state_directory: source.state_directory,
+        home_directory: source.home_directory,
+        agent_config: namedrop::AgentConfigDirectories::default(),
+        cwd: source.cwd,
+        workspace_id: source.workspace_id,
+        current_pane_id: source.current_pane_id,
+        session_socket_id: source.session_socket_id,
+        mux: source.mux,
+        ids: source.ids,
+    };
+    namedrop::drain_mailboxes(&late).unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM delivery_attempt_state WHERE attempt_id=?1",
+            [attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "held");
+}
+
 #[test]
 fn the_terminal_runner_refuses_a_pane_herdr_names_no_shell_for() {
     let directory = TestDirectory::new();

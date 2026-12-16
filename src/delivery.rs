@@ -526,21 +526,27 @@ where
     let now = runtime.clock.now_unix_ms();
     // An interrupted helper has no exit result. Once its shell is available
     // again, retain the ambiguity instead of treating shell idleness as success.
-    let inflight = store
-        .transaction(|tx| tx.inflight_delivery_attempts(&namespace))
+    let interrupted = store
+        .transaction(|tx| {
+            let mut interrupted = Vec::new();
+            for attempt in tx.inflight_delivery_attempts(&namespace)? {
+                if now.saturating_sub(attempt.created_at_ms) >= ACKNOWLEDGEMENT_GRACE_MS
+                    && tx
+                        .terminal_execution(&namespace, &attempt.attempt_id)?
+                        .is_some_and(|(_, started)| started.is_some())
+                    && tx
+                        .terminal_result(&namespace, &attempt.attempt_id)?
+                        .is_none()
+                {
+                    interrupted.push(attempt);
+                }
+            }
+            Ok(interrupted)
+        })
         .map_err(|e| e.to_string())?;
-    for attempt in inflight {
-        let terminal = store
-            .transaction(|tx| tx.terminal_execution(&namespace, &attempt.attempt_id))
-            .map_err(|e| e.to_string())?;
-        if terminal.is_some_and(|(_, started)| started.is_some())
-            && now.saturating_sub(attempt.created_at_ms) >= ACKNOWLEDGEMENT_GRACE_MS
-            && store
-                .transaction(|tx| tx.terminal_result(&namespace, &attempt.attempt_id))
-                .map_err(|e| e.to_string())?
-                .is_none()
-            && crate::terminal::shell_is_available(runtime.mux, &attempt.pane_id)
-        {
+    // Ask Rex outside the transaction, so no write lock waits on the server.
+    for attempt in interrupted {
+        if crate::terminal::shell_is_available(runtime.mux, &attempt.pane_id) {
             store
                 .transaction(|tx| {
                     tx.hold_delivery_attempt(
