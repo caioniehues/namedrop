@@ -139,7 +139,7 @@ impl StateTransaction<'_> {
         self.transaction.execute(
             "INSERT OR IGNORE INTO pane_roles (session_socket_id, worktree_id, role_id, name, description)
              VALUES (?1, ?2, 'role-envoy', 'envoy',
-                     'Stands in for a named agent in another Herdr workspace.')",
+                     'Stands in for a named agent in another Rex session.')",
             params,
         )?;
         let created = self.transaction.execute(
@@ -794,7 +794,7 @@ impl StateTransaction<'_> {
 
     /// Named agents bound to a live pane in this session's other activated
     /// workspaces, and how many workspaces hold them. Read from durable state
-    /// only, so a roster costs no Herdr command.
+    /// only, so a roster costs no Rex command.
     pub(crate) fn other_space_agents(
         &self,
         socket: &str,

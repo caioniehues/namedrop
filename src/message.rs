@@ -51,7 +51,7 @@ impl ParsedMessage {
 
 pub(crate) fn body_reference_aliases<E: crate::mux::MuxRead>(
     parsed: &ParsedMessage,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, E>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, E>,
 ) -> Vec<String> {
     let mut live = Vec::new();
     for label in parsed
@@ -652,7 +652,7 @@ where
     I: crate::IdGenerator,
 {
     let input = parse_operation_input(operation, input).map_err(SendError::Input)?;
-    let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
+    let workspaces = crate::spaces::RexWorkspaces::new(runtime.mux);
     if operation == "send"
         && let Some(scope) = scope_without_mention(&input.source)
     {
@@ -827,7 +827,7 @@ where
             "a prompt Mention cannot carry a context block".to_owned(),
         ));
     }
-    let workspaces = crate::spaces::HerdrWorkspaces::new(runtime.mux);
+    let workspaces = crate::spaces::RexWorkspaces::new(runtime.mux);
     if let Some(scope) = workspace_prompt_scope(&input.source) {
         return Err(workspace_prompt_refusal(scope, runtime, &workspaces));
     }
@@ -857,7 +857,7 @@ where
 fn workspace_prompt_refusal<M, C, I>(
     scope: SpaceScope,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, M>,
 ) -> SendError
 where
     M: crate::mux::Mux,
@@ -873,7 +873,7 @@ where
 fn names_in_prompt_scope<M, C, I>(
     scope: &SpaceScope,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, M>,
 ) -> Result<Vec<ScopedName>, SendError>
 where
     M: crate::mux::Mux,
@@ -904,7 +904,7 @@ where
 
 fn names_workspaces<E: crate::mux::MuxRead>(
     scope: &SpaceScope,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, E>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, E>,
 ) -> bool {
     match scope {
         SpaceScope::Named(labels) => labels
@@ -952,7 +952,7 @@ fn persist_prepared_message_operation<M, C, I>(
     input: PreparedMessageOperation,
     author_pane: &str,
     runtime: &LifecycleRuntime<'_, M, C, I>,
-    workspaces: &crate::spaces::HerdrWorkspaces<'_, M>,
+    workspaces: &crate::spaces::RexWorkspaces<'_, M>,
 ) -> Result<PersistedMessage, SendError>
 where
     M: crate::mux::Mux,

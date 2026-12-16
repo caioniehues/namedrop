@@ -33,11 +33,6 @@ impl MuxKind {
         self == other
     }
 
-    pub fn text<'a>(self, _legacy_herdr: &'a str, rex: &'a str, _legacy_hc: &'a str) -> &'a str {
-        let Self::Rex = self;
-        rex
-    }
-
     /// Translate legacy space wording to Rex session wording.
     pub fn authored_error(self, error: String) -> String {
         match error.as_str() {
@@ -101,8 +96,7 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// No limit but the adapter's own: a Herdr command still stops after
-    /// `NAMEDROP_HERDR_TIMEOUT_MS`.
+    /// No limit but the adapter's own.
     pub const ADAPTER_DEFAULT: Self = Self {
         timeout: Duration::MAX,
         max_output_bytes: usize::MAX,

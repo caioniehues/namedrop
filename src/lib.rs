@@ -90,8 +90,7 @@ pub use message::{
     recipient_outlooks, validate_message_input,
 };
 pub use output::{
-    agent_result_view, render_command_result_to_text, render_command_result_to_text_for,
-    render_command_result_to_text_within,
+    agent_result_view, render_command_result_to_text, render_command_result_to_text_within,
 };
 pub use ports::{Clock, IdGenerator};
 pub use reminder::execute_reminder_operation;

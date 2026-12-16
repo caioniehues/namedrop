@@ -435,18 +435,9 @@ where
             return Err(error);
         }
     };
-    let pane_id = runtime.current_pane_id.ok_or_else(|| {
-        runtime
-            .mux
-            .endpoint()
-            .kind
-            .text(
-                "the current Herdr pane is required for snapshot publication",
-                "the current Rex pane is required for snapshot publication",
-                "the current Herdr app pane is required for snapshot publication",
-            )
-            .to_owned()
-    })?;
+    let pane_id = runtime
+        .current_pane_id
+        .ok_or_else(|| "the current Rex pane is required for snapshot publication".to_owned())?;
     let attribution = MutationAttribution::new(
         ActorKind::AgentSession,
         "current-agent-session",
@@ -741,11 +732,9 @@ where
         .transaction(|transaction| {
             let reader = if invocation == ContextInvocation::AgentSession {
                 let pane_id = runtime.current_pane_id.ok_or_else(|| {
-                    StoreError::invalid_input(runtime.mux.endpoint().kind.text(
-                        "the current Herdr pane is required for context inspection",
+                    StoreError::invalid_input(
                         "the current Rex pane is required for context inspection",
-                        "the current Herdr app pane is required for context inspection",
-                    ))
+                    )
                 })?;
                 Some(registered_current_address(
                     transaction,
@@ -894,11 +883,9 @@ where
         .transaction(|transaction| {
             let reader = if invocation == ContextInvocation::AgentSession {
                 let pane_id = runtime.current_pane_id.ok_or_else(|| {
-                    StoreError::invalid_input(runtime.mux.endpoint().kind.text(
-                        "the current Herdr pane is required for Agent Session context reads",
+                    StoreError::invalid_input(
                         "the current Rex pane is required for Agent Session context reads",
-                        "the current Herdr app pane is required for Agent Session context reads",
-                    ))
+                    )
                 })?;
                 Some(registered_current_address(
                     transaction,

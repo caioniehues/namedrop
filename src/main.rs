@@ -20,7 +20,7 @@ use namedrop::{
         Budget, Mux,
         home::{self, Home, Inherited, Location},
     },
-    render_command_result_to_text, render_command_result_to_text_for,
+    render_command_result_to_text, render_command_result_to_text_within,
     status_queue::{self, Marker},
     validate_message_input,
 };
@@ -269,7 +269,7 @@ fn main() -> ExitCode {
     let input_file = cli.input_is_file();
     let omitted = "Input file rejected; file contents are omitted from diagnostics.";
     let kind = namedrop::mux::MuxKind::Rex;
-    let write_result = |result: &CommandResult, code| write_result_for(result, code, format, kind);
+    let write_result = |result: &CommandResult, code| write_result(result, code, format);
     let input_error = |error: String| {
         if input_file && error.starts_with("invalid operation input: ") {
             omitted.to_owned()
@@ -278,13 +278,12 @@ fn main() -> ExitCode {
         }
     };
     let finish = |operation, result: Result<serde_json::Value, String>| {
-        finish_for(
+        finish(
             operation,
             result
                 .map_err(input_error)
                 .map_err(|error| kind.authored_error(error)),
             format,
-            kind,
         )
     };
 
@@ -759,27 +758,17 @@ fn finish(
     result: Result<serde_json::Value, String>,
     format: ResultFormat,
 ) -> ExitCode {
-    finish_for(operation, result, format, namedrop::mux::MuxKind::Rex)
-}
-
-fn finish_for(
-    operation: &'static str,
-    result: Result<serde_json::Value, String>,
-    format: ResultFormat,
-    kind: namedrop::mux::MuxKind,
-) -> ExitCode {
     match result {
         Ok(data) => {
             // Workspace activation can succeed while a shared integration has
             // a conflict. Keep the complete report, but fail the command.
             let code = u8::from(operation == "activate" && !activation_complete(&data));
-            write_result_for(&CommandResult::success(operation, data), code, format, kind)
+            write_result(&CommandResult::success(operation, data), code, format)
         }
-        Err(error) => write_result_for(
+        Err(error) => write_result(
             &CommandResult::rejected(operation, "operation_failed", error),
             65,
             format,
-            kind,
         ),
     }
 }
@@ -2944,17 +2933,8 @@ fn reader_columns(output: &impl std::os::fd::AsRawFd) -> Option<usize> {
 }
 
 fn write_result(result: &CommandResult, exit_code: u8, format: ResultFormat) -> ExitCode {
-    write_result_for(result, exit_code, format, namedrop::mux::MuxKind::Rex)
-}
-
-fn write_result_for(
-    result: &CommandResult,
-    exit_code: u8,
-    format: ResultFormat,
-    kind: namedrop::mux::MuxKind,
-) -> ExitCode {
     if format == ResultFormat::Human {
-        let text = render_command_result_to_text_for(result, reader_columns(&io::stdout()), kind);
+        let text = render_command_result_to_text_within(result, reader_columns(&io::stdout()));
         let written = if exit_code == 0 {
             writeln!(io::stdout().lock(), "{text}")
         } else {
