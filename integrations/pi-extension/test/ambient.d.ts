@@ -422,6 +422,7 @@ declare module "@earendil-works/pi-coding-agent" {
     label: string;
     description: string;
     promptSnippet?: string;
+    reachesTools?: (input: Record<string, unknown>) => "all" | readonly string[];
     exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
     namespace?: {
       name: string;
@@ -477,6 +478,9 @@ declare module "@earendil-works/pi-coding-agent" {
     registerTool<TParams extends import("typebox").TSchema = import("typebox").TSchema, TDetails = unknown>(
       tool: ToolDefinition<TParams, TDetails>,
     ): void;
+    getAllTools?(): Array<{ name: string; reachesTools?: unknown; exposure?: string }>;
+    getActiveTools?(): string[];
+    setActiveTools?(toolNames: string[]): void;
     registerCommand(
       name: string,
       spec: {

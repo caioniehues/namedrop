@@ -6,7 +6,12 @@
 //! unseen roster deltas, auto-settle final replies, and dispatch the 8 unified
 //! Namedrop tools over a single zero-dependency transport.
 
+mod hardening;
 mod tools;
+
+use hardening::{
+    handle_delivery_ack, handle_dispatch_to_pi, verify_hello_identity, verify_peer_ownership,
+};
 
 use crate::{
     ActorKind, AgentConfigDirectories, AgentSessionId, Clock, DeliveryAttemptId, DeliveryReplyMode,
@@ -178,6 +183,10 @@ struct SessionEntry {
     state: String,
     context_tokens: Option<u64>,
     policy_sent: bool,
+    /// Kernel-authenticated Unix peer PID (`SO_PEERCRED`) captured with `hello`.
+    peer_pid: Option<u32>,
+    /// Whether `hello` proved the peer owns the claimed pane and Agent Session.
+    identity_verified: bool,
 }
 
 impl SessionEntry {
@@ -267,6 +276,16 @@ impl Hub {
     }
 }
 
+/// How far an IPC connection's identity proof reaches.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IdentityPolicy {
+    /// Production: prove `SO_PEERCRED` ownership through the live Rex server.
+    RexProcess,
+    /// Test seam (injected mux or `test-support`): prove ownership against the
+    /// durable Pane Address/Agent Session bindings only.
+    StoreBound,
+}
+
 struct ServerContext {
     state: PathBuf,
     endpoint: Endpoint,
@@ -274,6 +293,7 @@ struct ServerContext {
     ids: Arc<ProcessIds>,
     mux: Option<Arc<dyn Mux>>,
     home_directory: Option<PathBuf>,
+    identity: IdentityPolicy,
 }
 
 struct ConnectionCleanup {
@@ -304,7 +324,19 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Starts the Unix-socket NDJSON IPC server at `<state>/ipc-<endpoint>.sock` with mode `0o600`.
 pub fn start(state: &Path, endpoint: &Endpoint) -> io::Result<ServerHandle> {
-    start_inner(state, endpoint, None, None)
+    start_inner(state, endpoint, None, None, IdentityPolicy::RexProcess)
+}
+
+/// Test seam: starts the IPC server proving identity only against durable Pane
+/// Address/Agent Session bindings (no live Rex socket required).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn start_in_test_mode(
+    state: &Path,
+    endpoint: &Endpoint,
+    mux: Option<Arc<dyn Mux>>,
+) -> io::Result<ServerHandle> {
+    start_inner(state, endpoint, mux, None, IdentityPolicy::StoreBound)
 }
 
 fn start_inner(
@@ -312,6 +344,7 @@ fn start_inner(
     endpoint: &Endpoint,
     mux: Option<Arc<dyn Mux>>,
     home_directory: Option<PathBuf>,
+    identity: IdentityPolicy,
 ) -> io::Result<ServerHandle> {
     let socket_path = ipc_socket_path(state, &endpoint.key)?;
     if let Some(parent) = socket_path.parent() {
@@ -337,6 +370,7 @@ fn start_inner(
         ids: Arc::new(ProcessIds::default()),
         mux,
         home_directory,
+        identity,
     });
     let thread = thread::Builder::new()
         .name("namedrop-ipc".to_owned())
@@ -711,13 +745,13 @@ fn dispatch_request(
         .ok_or_else(|| "request is missing string field \"type\"".to_owned())?;
     match kind {
         "hello" => handle_hello(conn_id, peer_pid, writer, ctx, request),
-        "state_update" => handle_state_update(conn_id, ctx, request),
-        "delivery_ack" => handle_delivery_ack(ctx, request),
-        "prompt_intercept" => handle_prompt_intercept(conn_id, ctx, request),
-        "before_turn" => handle_before_turn(conn_id, ctx),
-        "auto_settle" => handle_auto_settle(conn_id, ctx, request),
-        "tool" => tools::handle_tool(conn_id, ctx, request),
-        "dispatch_to_pi" => handle_dispatch_to_pi(ctx, request),
+        "state_update" => handle_state_update(conn_id, peer_pid, ctx, request),
+        "delivery_ack" => handle_delivery_ack(conn_id, peer_pid, ctx, request),
+        "prompt_intercept" => handle_prompt_intercept(conn_id, peer_pid, ctx, request),
+        "before_turn" => handle_before_turn(conn_id, peer_pid, ctx),
+        "auto_settle" => handle_auto_settle(conn_id, peer_pid, ctx, request),
+        "tool" => tools::handle_tool(conn_id, peer_pid, ctx, request),
+        "dispatch_to_pi" => handle_dispatch_to_pi(peer_pid, ctx, request),
         "live_sessions" => handle_live_sessions(ctx),
         other => Err(format!("unknown IPC request type: {other}")),
     }
@@ -760,33 +794,18 @@ fn handle_hello(
 ) -> Result<Value, String> {
     let params: HelloParams = serde_json::from_value(request)
         .map_err(|error| format!("invalid hello params: {error}"))?;
-    if params.session_id.is_empty() && params.rex_block.is_empty() {
-        return Err("hello requires session_id or rex_block".to_owned());
+    // Fail closed on partial identity claims: every peer session must name both
+    // the pane it runs in and the Agent Session it says it is.
+    if params.session_id.trim().is_empty() || params.rex_block.trim().is_empty() {
+        return Err("hello requires non-empty session_id and rex_block".to_owned());
     }
-    let bound_space =
-        if ctx.mux.is_none() && !params.rex_block.is_empty() && !params.session_id.is_empty() {
-            if let (Ok(runtime), Some(socket), Some(pid)) = (
-                crate::AgentRuntime::parse(&params.runtime),
-                ctx.endpoint.unix_socket(),
-                peer_pid,
-            ) {
-                crate::mux::rex::bind_ipc_session(
-                    &ctx.state,
-                    socket,
-                    &params.rex_block,
-                    pid,
-                    &AgentSessionId::new(&params.session_id),
-                    runtime,
-                    SystemClock.now_unix_ms(),
-                )
-                .ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-    let space_id = bound_space
+    let runtime = crate::AgentRuntime::parse(&params.runtime)
+        .map_err(|error| format!("hello requires a known runtime: {error}"))?;
+    let peer_pid =
+        peer_pid.ok_or_else(|| "hello requires Unix peer credentials (SO_PEERCRED)".to_owned())?;
+    let (verified_space, identity_verified) =
+        verify_hello_identity(ctx, &params, runtime, peer_pid)?;
+    let space_id = verified_space
         .or_else(|| resolve_space_id(ctx, params.rex_session.as_deref(), &params.rex_block));
     let mut alias: Option<String> = None;
     let mut policy: Option<String> = None;
@@ -819,32 +838,30 @@ fn handle_hello(
                     });
                     if let Some(addr) = matched {
                         alias = Some(addr.alias.clone());
-                        if !params.session_id.is_empty() {
-                            let session = AgentSessionId::new(params.session_id.as_str());
-                            if addr.pane_id.as_deref() == Some(params.rex_block.as_str())
-                                && (addr.agent_session_id.as_ref() != Some(&session)
-                                    || addr.agent_status.as_deref() != Some(params.state.as_str()))
-                            {
-                                let obs_id = ctx.ids.next_id("ipc-obs");
-                                let _ = tx.observe_agent_session(
-                                    &namespace,
-                                    &obs_id,
-                                    &addr.id,
-                                    &session,
-                                    &params.state,
-                                    &attribution,
-                                );
-                            }
-                            let outstanding = tx
-                                .outstanding_delivery_attempts(&namespace, &addr.id, &session)
-                                .unwrap_or_default()
-                                .len() as u64;
-                            let has_queued = tx
-                                .queued_mailbox_addresses(&namespace)
-                                .unwrap_or_default()
-                                .contains(&addr.id);
-                            pending = outstanding.saturating_add(u64::from(has_queued));
+                        let session = AgentSessionId::new(params.session_id.as_str());
+                        if addr.pane_id.as_deref() == Some(params.rex_block.as_str())
+                            && (addr.agent_session_id.as_ref() != Some(&session)
+                                || addr.agent_status.as_deref() != Some(params.state.as_str()))
+                        {
+                            let obs_id = ctx.ids.next_id("ipc-obs");
+                            let _ = tx.observe_agent_session(
+                                &namespace,
+                                &obs_id,
+                                &addr.id,
+                                &session,
+                                &params.state,
+                                &attribution,
+                            );
                         }
+                        let outstanding = tx
+                            .outstanding_delivery_attempts(&namespace, &addr.id, &session)
+                            .unwrap_or_default()
+                            .len() as u64;
+                        let has_queued = tx
+                            .queued_mailbox_addresses(&namespace)
+                            .unwrap_or_default()
+                            .contains(&addr.id);
+                        pending = outstanding.saturating_add(u64::from(has_queued));
                     }
                 }
                 Ok(())
@@ -865,6 +882,8 @@ fn handle_hello(
         state: params.state,
         context_tokens: params.context_tokens,
         policy_sent: false,
+        peer_pid: Some(peer_pid),
+        identity_verified,
     };
     lock_mutex(&ctx.hub).register(entry);
 
@@ -922,9 +941,15 @@ struct StateUpdateParams {
     context_tokens: Option<u64>,
 }
 
-fn handle_state_update(conn_id: u64, ctx: &ServerContext, request: Value) -> Result<Value, String> {
+fn handle_state_update(
+    conn_id: u64,
+    peer_pid: Option<u32>,
+    ctx: &ServerContext,
+    request: Value,
+) -> Result<Value, String> {
     let params: StateUpdateParams = serde_json::from_value(request)
         .map_err(|error| format!("invalid state_update params: {error}"))?;
+    verify_peer_ownership(ctx, conn_id, peer_pid)?;
     let mut hub = lock_mutex(&ctx.hub);
     let entry = hub
         .sessions
@@ -941,36 +966,17 @@ fn handle_state_update(conn_id: u64, ctx: &ServerContext, request: Value) -> Res
 }
 
 #[derive(Deserialize)]
-struct DeliveryAckParams {
-    attempt_id: String,
-    accepted: bool,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-fn handle_delivery_ack(ctx: &ServerContext, request: Value) -> Result<Value, String> {
-    let params: DeliveryAckParams = serde_json::from_value(request)
-        .map_err(|error| format!("invalid delivery_ack params: {error}"))?;
-    let waiter = lock_mutex(&ctx.hub).pending_acks.remove(&params.attempt_id);
-    if let Some((_, tx)) = waiter {
-        let _ = tx.send(AckResult {
-            accepted: params.accepted,
-            error: params.error,
-        });
-    }
-    Ok(json!({}))
-}
-
-#[derive(Deserialize)]
 struct PromptInterceptParams {
     text: String,
 }
 
 fn handle_prompt_intercept(
     conn_id: u64,
+    peer_pid: Option<u32>,
     ctx: &ServerContext,
     request: Value,
 ) -> Result<Value, String> {
+    verify_peer_ownership(ctx, conn_id, peer_pid)?;
     let params: PromptInterceptParams = serde_json::from_value(request)
         .map_err(|error| format!("invalid prompt_intercept params: {error}"))?;
     if !carries_leading_mentions(&params.text) {
@@ -1031,11 +1037,12 @@ fn summarize_send_receipt(receipt: &Value) -> String {
     }
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "every IPC handler returns the same Result for dispatch_request"
-)]
-fn handle_before_turn(conn_id: u64, ctx: &ServerContext) -> Result<Value, String> {
+fn handle_before_turn(
+    conn_id: u64,
+    peer_pid: Option<u32>,
+    ctx: &ServerContext,
+) -> Result<Value, String> {
+    verify_peer_ownership(ctx, conn_id, peer_pid)?;
     let Some(session) = session_snapshot(ctx, conn_id) else {
         return Ok(json!({
             "policy": Value::Null,
@@ -1218,7 +1225,13 @@ fn try_settle_final_reply_claims(
     handled_by_claims.then_some(settled)
 }
 
-fn handle_auto_settle(conn_id: u64, ctx: &ServerContext, request: Value) -> Result<Value, String> {
+fn handle_auto_settle(
+    conn_id: u64,
+    peer_pid: Option<u32>,
+    ctx: &ServerContext,
+    request: Value,
+) -> Result<Value, String> {
+    verify_peer_ownership(ctx, conn_id, peer_pid)?;
     let params: AutoSettleParams = serde_json::from_value(request)
         .map_err(|error| format!("invalid auto_settle params: {error}"))?;
     if params.explicit_settled || params.final_text.trim().is_empty() {
@@ -1403,73 +1416,6 @@ fn resolve_outstanding_attempt(
         })
         .ok()
         .flatten()
-}
-
-fn handle_dispatch_to_pi(ctx: &ServerContext, request: Value) -> Result<Value, String> {
-    let req: PiDeliveryRequest = serde_json::from_value(request)
-        .map_err(|error| format!("invalid dispatch_to_pi params: {error}"))?;
-    let (ack_rx, target_writer) = {
-        let mut hub = lock_mutex(&ctx.hub);
-        let Some((target_conn_id, writer)) = hub.find_target(&req.pane_id, &req.session_id) else {
-            return Ok(json!({
-                "delivered": false,
-                "reason": "not_connected",
-            }));
-        };
-        let (ack_tx, ack_rx) = mpsc::channel();
-        hub.pending_acks
-            .insert(req.attempt_id.clone(), (target_conn_id, ack_tx));
-        (ack_rx, writer)
-    };
-
-    let mode = "steer";
-    let push = json!({
-        "event": "push_delivery",
-        "attempt_id": req.attempt_id,
-        "delivery_id": req.delivery_id,
-        "message_id": req.message_id,
-        "thread_id": req.thread_id,
-        "sender": req.sender,
-        "body": req.body,
-        "envelope": req.envelope,
-        "urgent": req.urgent,
-        "mode": mode,
-    });
-    if let Err(error) = write_json_line(&target_writer, &push) {
-        lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
-        return Ok(json!({
-            "delivered": false,
-            "reason": format!("write failed: {error}"),
-        }));
-    }
-
-    match ack_rx.recv_timeout(DELIVERY_ACK_TIMEOUT) {
-        Ok(AckResult { accepted: true, .. }) => Ok(json!({
-            "delivered": true,
-            "mode": mode,
-        })),
-        Ok(AckResult {
-            accepted: false,
-            error,
-        }) => Ok(json!({
-            "delivered": false,
-            "reason": error.unwrap_or_else(|| "rejected".to_owned()),
-        })),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
-            Ok(json!({
-                "delivered": false,
-                "reason": ACK_TIMEOUT,
-            }))
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            lock_mutex(&ctx.hub).pending_acks.remove(&req.attempt_id);
-            Ok(json!({
-                "delivered": false,
-                "reason": CLIENT_DISCONNECTED,
-            }))
-        }
-    }
 }
 
 #[expect(

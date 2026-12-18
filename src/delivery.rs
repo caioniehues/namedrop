@@ -938,18 +938,39 @@ where
                             // rolled-over session inside the same atomic boundary.
                             return Ok(Some(claimed));
                         }
-                        transaction.transition_delivery_attempt(
-                            &namespace,
-                            &leased.attempt_id,
-                            DeliveryState::Submitted,
-                            &attribution,
-                        )?;
-                        transaction.ensure_delivery_attempt_acknowledged(
-                            &namespace,
-                            &leased.attempt_id,
-                            &leased.agent_session_id,
-                            &attribution,
-                        )?;
+                        // The IPC `delivery_ack` handler persists the receipt
+                        // before replying, so the attempt may already be
+                        // `acknowledged` here; never regress it or fail the drain.
+                        match transaction.delivery_attempt_state(&namespace, &leased.attempt_id)? {
+                            DeliveryState::Dispatching => {
+                                transaction.transition_delivery_attempt(
+                                    &namespace,
+                                    &leased.attempt_id,
+                                    DeliveryState::Submitted,
+                                    &attribution,
+                                )?;
+                                transaction.ensure_delivery_attempt_acknowledged(
+                                    &namespace,
+                                    &leased.attempt_id,
+                                    &leased.agent_session_id,
+                                    &attribution,
+                                )?;
+                            }
+                            DeliveryState::Submitted => {
+                                transaction.ensure_delivery_attempt_acknowledged(
+                                    &namespace,
+                                    &leased.attempt_id,
+                                    &leased.agent_session_id,
+                                    &attribution,
+                                )?;
+                            }
+                            DeliveryState::Acknowledged | DeliveryState::Settled => {}
+                            state => {
+                                return Err(crate::StoreError::invalid_input(format!(
+                                    "delivered attempt entered unexpected state {state:?}"
+                                )));
+                            }
+                        }
                         Ok(None)
                     })
                     .map_err(|error| error.to_string())?;

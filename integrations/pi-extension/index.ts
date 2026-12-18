@@ -30,7 +30,13 @@ import {
   type NamedropIpcClientOptions,
   type PushDeliveryEvent,
 } from "./ipc-client.ts";
-import { formatToolResultText, registerNamedropTools, terminalText } from "./tools.ts";
+import {
+  NAMEDROP_TOOL_NAMES,
+  formatToolResultText,
+  registerNamedropTools,
+  terminalText,
+  type NamedropToolExposure,
+} from "./tools.ts";
 
 // Pi sorts by key before truncating the line. Keep the alias ahead of Codex diagnostics.
 const STATUS_KEY = "@namedrop";
@@ -58,6 +64,34 @@ export function formatStatusBadge(alias: string | undefined, pending: number): s
   if (!alias) return undefined;
   const normalized = alias.startsWith("@") ? alias : `@${alias}`;
   return pending > 0 ? `${normalized} (${pending})` : normalized;
+}
+
+/**
+ * Chooses how the 8 Namedrop tools are exposed. Inside a codemode-enabled Pi
+ * they stay off the direct tool list (reclaiming standing Turn-1 tokens); a Pi
+ * without an active codemode tool, or `PI_NAMEDROP_DIRECT_TOOLS=1`, falls back
+ * to direct registration.
+ */
+export function resolveNamedropToolExposure(
+  pi: ExtensionAPI,
+  env: NodeJS.ProcessEnv,
+): NamedropToolExposure {
+  if (env.PI_NAMEDROP_DIRECT_TOOLS?.trim() === "1") return "direct";
+  try {
+    if (typeof pi.getAllTools !== "function" || typeof pi.getActiveTools !== "function") {
+      return "direct";
+    }
+    const tools: readonly unknown[] = pi.getAllTools();
+    const active: readonly string[] = pi.getActiveTools();
+    const hasCodemode = tools.some(
+      (tool) => isRecord(tool) && tool.name === "codemode" && tool.reachesTools !== undefined,
+    );
+    return hasCodemode && active.includes("codemode") ? "codemode" : "direct";
+  } catch {
+    // During extension load the runner has not bound runtime actions yet.
+    // Start in codemode mode and resynchronize on session_start/before_agent_start.
+    return "codemode";
+  }
 }
 
 type ForwardedClientOptionKeys =
@@ -272,6 +306,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       void activeClient
         .deliveryAck({
           attempt_id: event.attempt_id,
+          anchor_id: event.anchor_id ?? event.attempt_id,
           accepted: true,
         })
         .catch(recordBridgeError);
@@ -280,6 +315,7 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       void activeClient
         .deliveryAck({
           attempt_id: event.attempt_id,
+          anchor_id: event.anchor_id ?? event.attempt_id,
           accepted: false,
           error,
         })
@@ -342,18 +378,43 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
   }
 
   // Register Namedrop tools only inside Rex panes (zero schema overhead outside Rex).
-  if (isInRex()) {
-    registerNamedropTools(pi, {
-      ensureReady,
-      markExplicitSettled,
-      onToolSuccess: (toolName, args, result, ctx) => {
-        if (toolName === "namedrop_name" && !args.pane_id && isRecord(result) && typeof result.alias === "string") {
-          currentAlias = result.alias;
-          updateStatusBadge(ctx);
-        }
-      },
-    });
+  const toolBridge = {
+    ensureReady,
+    markExplicitSettled,
+    onToolSuccess: (
+      toolName: (typeof NAMEDROP_TOOL_NAMES)[number],
+      args: Record<string, unknown>,
+      result: unknown,
+      ctx: ExtensionContext,
+    ) => {
+      if (toolName === "namedrop_name" && !args.pane_id && isRecord(result) && typeof result.alias === "string") {
+        currentAlias = result.alias;
+        updateStatusBadge(ctx);
+      }
+    },
+  };
+  let activeToolExposure: NamedropToolExposure | undefined;
+  function syncNamedropToolExposure(): void {
+    if (!isInRex()) return;
+    const desired = resolveNamedropToolExposure(pi, env);
+    if (desired === activeToolExposure) return;
+    registerNamedropTools(pi, toolBridge, desired);
+    if (
+      desired === "codemode" &&
+      typeof pi.getActiveTools === "function" &&
+      typeof pi.setActiveTools === "function"
+    ) {
+      try {
+        const active = pi.getActiveTools();
+        const next = active.filter((name) => !(NAMEDROP_TOOL_NAMES as readonly string[]).includes(name));
+        if (next.length !== active.length) pi.setActiveTools(next);
+      } catch {
+        // The runtime may not be bound yet during extension loading.
+      }
+    }
+    activeToolExposure = desired;
   }
+  syncNamedropToolExposure();
 
   // Lifecycle hooks: session_start covers startup, reload, and session switches (new/resume/fork).
   pi.on("session_start", async (_event: SessionStartEvent, ctx: ExtensionContext) => {
@@ -365,6 +426,8 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
     if (!isInRex()) {
       return;
     }
+
+    syncNamedropToolExposure();
 
     try {
       const active = getOrCreateClient();
@@ -518,6 +581,8 @@ export default function piNamedrop(pi: ExtensionAPI, options: NamedropExtensionO
       };
 
       if (!isInRex()) return undefined;
+
+      syncNamedropToolExposure();
 
       let rosterDelta = "";
       try {

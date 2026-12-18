@@ -40,9 +40,11 @@ struct ToolParams {
 
 pub(super) fn handle_tool(
     conn_id: u64,
+    peer_pid: Option<u32>,
     ctx: &ServerContext,
     request: Value,
 ) -> Result<Value, String> {
+    super::hardening::verify_peer_ownership(ctx, conn_id, peer_pid)?;
     let params: ToolParams =
         serde_json::from_value(request).map_err(|error| format!("invalid tool params: {error}"))?;
     let args = match params.arguments {
@@ -259,16 +261,14 @@ where
 
     let request_id =
         str_field(args, "request_id").map_or_else(|| ctx.ids.next_id("ipc-send"), str::to_owned);
-    let author_kind = args
-        .get("author_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("agent_session");
+    // Peer IPC messages are always authored by the connected Agent Session;
+    // never trust a caller-supplied `author_kind` (e.g. `human`).
     let mut map = Map::new();
     map.insert("request_id".to_owned(), Value::String(request_id));
     map.insert("source".to_owned(), Value::String(source));
     map.insert(
         "author_kind".to_owned(),
-        Value::String(author_kind.to_owned()),
+        Value::String("agent_session".to_owned()),
     );
     if urgent {
         map.insert("urgent".to_owned(), Value::Bool(true));
@@ -439,13 +439,11 @@ fn build_reply_input(
             Value::String(ctx.ids.next_id("ipc-reply")),
         );
     }
-    let author_kind = args
-        .get("author_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("agent_session");
+    // Peer IPC replies are always authored by the connected Agent Session;
+    // never trust a caller-supplied `author_kind` (e.g. `human`).
     map.insert(
         "author_kind".to_owned(),
-        Value::String(author_kind.to_owned()),
+        Value::String("agent_session".to_owned()),
     );
     for key in [
         "in_reply_to",

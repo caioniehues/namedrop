@@ -58,6 +58,9 @@ export const NAMEDROP_TOOL_NAMES = [
 
 export type NamedropToolName = (typeof NAMEDROP_TOOL_NAMES)[number];
 
+/** How Pi exposes the 8 unified tools: codemode scripts by default, or direct. */
+export type NamedropToolExposure = "codemode" | "direct";
+
 export const NAMEDROP_TOOL_NAMESPACE = {
   name: "namedrop",
   description: "Namedrop peer management, handoffs, shared context, and reminders",
@@ -148,9 +151,15 @@ async function invokeBridgeTool(
   }
 }
 
-export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBridge): void {
+export function registerNamedropTools(
+  pi: ExtensionAPI,
+  bridge: NamedropToolBridge,
+  exposure: NamedropToolExposure = "codemode",
+): void {
   // 1. namedrop_roster
   pi.registerTool({
+    exposure,
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     name: "namedrop_roster",
     label: "Namedrop Roster",
     description:
@@ -170,6 +179,8 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
 
   // 2. namedrop_send
   pi.registerTool({
+    exposure,
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     name: "namedrop_send",
     renderResult: renderReceipt,
     label: "Namedrop Send",
@@ -210,6 +221,8 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
 
   // 3. namedrop_reply
   pi.registerTool({
+    exposure,
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     name: "namedrop_reply",
     renderResult: renderReceipt,
     label: "Namedrop Reply",
@@ -245,6 +258,8 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
 
   // 4. namedrop_inbox
   pi.registerTool({
+    exposure,
+    namespace: NAMEDROP_TOOL_NAMESPACE,
     name: "namedrop_inbox",
     renderResult: renderReceipt,
     label: "Namedrop Inbox",
@@ -267,7 +282,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   pi.registerTool({
     name: "namedrop_name",
     label: "Namedrop Name",
-    exposure: "deferred",
+    exposure,
     namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "Assign or update a Namedrop alias (and optional persona or pane type) for the current Rex pane or a specified pane_id.",
@@ -300,7 +315,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   pi.registerTool({
     name: "namedrop_handoff",
     label: "Namedrop Handoff",
-    exposure: "deferred",
+    exposure,
     namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "Manage multi-step coordinated handoffs: begin, inspect status/results, adopt, preview, or resolve a handoff.",
@@ -337,7 +352,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   pi.registerTool({
     name: "namedrop_context",
     label: "Namedrop Context",
-    exposure: "deferred",
+    exposure,
     namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "List/inspect, grant/publish, request, read, or decline working-tree context across Namedrop peers in the same workspace.",
@@ -379,7 +394,7 @@ export function registerNamedropTools(pi: ExtensionAPI, bridge: NamedropToolBrid
   pi.registerTool({
     name: "namedrop_remind",
     label: "Namedrop Remind",
-    exposure: "deferred",
+    exposure,
     namespace: NAMEDROP_TOOL_NAMESPACE,
     description:
       "Schedule, list, or cancel delayed Namedrop reminders that wake this session after a delay or at a timestamp.",

@@ -175,6 +175,35 @@ pub(crate) fn claimed(socket: &Path, block: &str) -> Result<Claimed, String> {
     claimed_over(&wire, socket, block).map_err(|error| error.to_string())
 }
 
+/// Proves, without writing a binding, that `peer_pid` is the foreground child
+/// process of `block` or one of its descendants on the Rex server at `socket`.
+pub(crate) fn verify_peer_owns_block(
+    socket: &Path,
+    block: &str,
+    peer_pid: u32,
+) -> Result<(), String> {
+    let claimed = claimed(socket, block)?;
+    verify_peer_claim(&claimed, block, peer_pid, &super::processes::ThisMachine)
+}
+
+fn verify_peer_claim(
+    claimed: &Claimed,
+    block: &str,
+    peer_pid: u32,
+    local: &dyn LocalProcesses,
+) -> Result<(), String> {
+    let ancestors: Vec<u32> = std::iter::once(peer_pid)
+        .chain(super::processes::ancestors(local, peer_pid))
+        .collect();
+    if peer_pid != claimed.child && !ancestors.contains(&claimed.child) {
+        return Err(format!(
+            "{block} does not run peer process {peer_pid}: its child {} is neither the peer nor an ancestor",
+            claimed.child
+        ));
+    }
+    Ok(())
+}
+
 /// Verify that an IPC peer belongs to `block` on the Rex server at `socket`,
 /// bind `<state>/rex/sessions/<uuid>.json` for `session`/`runtime`, and return
 /// the block's Rex session (`space_id`).
@@ -214,15 +243,10 @@ fn bind_ipc_session_with(
     local: &dyn LocalProcesses,
     now_ms: u64,
 ) -> Result<String, String> {
+    verify_peer_claim(&claimed, block, peer_pid, local)?;
     let ancestors: Vec<u32> = std::iter::once(peer_pid)
         .chain(super::processes::ancestors(local, peer_pid))
         .collect();
-    if peer_pid != claimed.child && !ancestors.contains(&claimed.child) {
-        return Err(format!(
-            "{block} does not run peer process {peer_pid}: its child {} is neither the peer nor an ancestor",
-            claimed.child
-        ));
-    }
     let place = super::home::Place {
         endpoint: claimed.endpoint,
         space: Some(SpaceId::new(claimed.session.clone())),

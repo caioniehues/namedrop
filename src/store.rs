@@ -25,6 +25,16 @@ use std::{
 };
 
 pub(crate) const DATABASE_FILE_NAME: &str = "namedrop.sqlite3";
+
+/// The store-pinned recipient of a Delivery Attempt: the pane, Agent Session,
+/// and current state that an IPC push or acknowledgement must match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DeliveryAttemptRecipient {
+    pub delivery_id: String,
+    pub agent_session_id: crate::AgentSessionId,
+    pub pane_id: String,
+    pub state: DeliveryState,
+}
 /// Dispositions Namedrop records itself when a turn ends: the terminal relay's
 /// and the final-reply claim's no-reply. An explicit reply after either one
 /// still reaches the thread.
@@ -6234,6 +6244,179 @@ impl StateTransaction<'_> {
             attribution,
         )?;
         Ok(())
+    }
+
+    /// Authoritative recipient binding of a Delivery Attempt, used by the IPC
+    /// bridge to verify that a push or acknowledgement names the exact pane and
+    /// Agent Session the store pinned when it leased the attempt.
+    pub(crate) fn delivery_attempt_recipient(
+        &self,
+        namespace: &StateNamespace,
+        attempt_id: &crate::DeliveryAttemptId,
+    ) -> Result<Option<DeliveryAttemptRecipient>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT a.delivery_id, a.agent_session_id, b.pane_id, s.state
+                 FROM delivery_attempts a
+                 JOIN delivery_attempt_state s USING (
+                     session_socket_id, worktree_id, attempt_id, address_id
+                 )
+                 JOIN pane_bindings b USING (
+                     session_socket_id, worktree_id, binding_id, address_id
+                 )
+                 WHERE a.session_socket_id = ?1 AND a.worktree_id = ?2 AND a.attempt_id = ?3",
+                params![
+                    namespace.session_socket_id,
+                    namespace.space_id.as_str(),
+                    attempt_id.as_str()
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(delivery_id, agent_session_id, pane_id, state)| {
+                Ok(DeliveryAttemptRecipient {
+                    delivery_id,
+                    agent_session_id: crate::AgentSessionId::new(agent_session_id),
+                    pane_id,
+                    state: parse_delivery_state(&state)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Persists the recipient's delivery receipt durably before the IPC bridge
+    /// acknowledges the push. The attempt's exact pinned pane and Agent Session
+    /// must match. Replayed or already-settled attempts return the existing
+    /// acknowledgement anchor instead of inserting a second receipt.
+    pub(crate) fn record_pi_delivery_receipt(
+        &mut self,
+        namespace: &StateNamespace,
+        attempt_id: &crate::DeliveryAttemptId,
+        anchor_id: &str,
+        agent_session_id: &crate::AgentSessionId,
+        pane_id: &str,
+        attribution: &MutationAttribution,
+    ) -> Result<String, StoreError> {
+        let anchor = anchor_id.trim();
+        if anchor.is_empty() || anchor != attempt_id.as_str() {
+            return Err(StoreError::invalid_input(
+                "delivery receipt anchor_id must be the delivery attempt id",
+            ));
+        }
+        let Some(recipient) = self.delivery_attempt_recipient(namespace, attempt_id)? else {
+            return Err(StoreError::invalid_input(format!(
+                "delivery attempt {} does not exist",
+                attempt_id.as_str()
+            )));
+        };
+        if recipient.agent_session_id != *agent_session_id || recipient.pane_id != pane_id {
+            return Err(StoreError::invalid_input(
+                "delivery receipt must come from the attempt's exact recipient pane and Agent Session",
+            ));
+        }
+        if let Some(existing_session) = self
+            .transaction
+            .query_row(
+                "SELECT agent_session_id FROM delivery_acknowledgements
+                 WHERE session_socket_id = ?1 AND worktree_id = ?2 AND attempt_id = ?3",
+                params![
+                    namespace.session_socket_id,
+                    namespace.space_id.as_str(),
+                    attempt_id.as_str()
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            if existing_session == agent_session_id.as_str() {
+                return Ok(anchor.to_owned());
+            }
+            return Err(StoreError::invalid_input(
+                "delivery attempt already has a receipt for a different Agent Session",
+            ));
+        }
+        match recipient.state {
+            DeliveryState::Dispatching => {
+                self.transition_delivery_attempt(
+                    namespace,
+                    attempt_id,
+                    DeliveryState::Submitted,
+                    attribution,
+                )?;
+            }
+            DeliveryState::Submitted | DeliveryState::Acknowledged | DeliveryState::Settled => {}
+            state => {
+                return Err(StoreError::invalid_input(format!(
+                    "delivery receipt cannot be recorded from {}",
+                    delivery_state_name(state)
+                )));
+            }
+        }
+        self.transaction.execute(
+            "INSERT INTO delivery_acknowledgements (
+                session_socket_id, worktree_id, acknowledgement_id,
+                attempt_id, agent_session_id, acknowledged_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                namespace.session_socket_id,
+                namespace.space_id.as_str(),
+                anchor,
+                attempt_id.as_str(),
+                agent_session_id.as_str(),
+                to_i64(attribution.occurred_at_ms)?
+            ],
+        )?;
+        if recipient.state == DeliveryState::Dispatching
+            || recipient.state == DeliveryState::Submitted
+        {
+            self.transition_delivery_attempt(
+                namespace,
+                attempt_id,
+                DeliveryState::Acknowledged,
+                attribution,
+            )?;
+        }
+        Ok(anchor.to_owned())
+    }
+
+    /// Returns the durable acknowledgement anchor for a replayed or late
+    /// `delivery_ack`, or `None` when this session never received the attempt.
+    pub(crate) fn delivery_receipt_anchor(
+        &self,
+        namespace: &StateNamespace,
+        attempt_id: &crate::DeliveryAttemptId,
+        agent_session_id: &crate::AgentSessionId,
+        pane_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let Some(recipient) = self.delivery_attempt_recipient(namespace, attempt_id)? else {
+            return Ok(None);
+        };
+        if recipient.agent_session_id != *agent_session_id || recipient.pane_id != pane_id {
+            return Ok(None);
+        }
+        let existing = self
+            .transaction
+            .query_row(
+                "SELECT agent_session_id FROM delivery_acknowledgements
+                 WHERE session_socket_id = ?1 AND worktree_id = ?2 AND attempt_id = ?3",
+                params![
+                    namespace.session_socket_id,
+                    namespace.space_id.as_str(),
+                    attempt_id.as_str()
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(existing
+            .filter(|session| session == agent_session_id.as_str())
+            .map(|_| attempt_id.as_str().to_owned()))
     }
 
     pub fn acknowledge_delivery_attempt(

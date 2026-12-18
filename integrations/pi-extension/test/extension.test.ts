@@ -228,7 +228,11 @@ type EventResultMap = {
 function createFakePi(
   execHandler?: (cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>,
   sendMessageImpl?: (message: SentMessage["message"], options?: SentMessage["options"]) => void,
+  exposureOptions: { codemode?: boolean; codemodeActive?: boolean } = {},
 ) {
+  let codemodePresent = exposureOptions.codemode ?? true;
+  let codemodeActive = exposureOptions.codemodeActive ?? true;
+  let activeTools: string[] = codemodeActive ? ["codemode"] : [];
   const handlers: {
     [K in keyof EventPayloadMap]: Array<ExtensionHandler<EventPayloadMap[K], EventResultMap[K]>>;
   } = {
@@ -282,6 +286,21 @@ function createFakePi(
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
+    getAllTools() {
+      const list: Array<{ name: string; reachesTools?: unknown; exposure?: string }> = [...tools.values()].map((tool) => ({
+        name: tool.name,
+        ...(tool.exposure !== undefined ? { exposure: tool.exposure } : {}),
+        ...(tool.reachesTools !== undefined ? { reachesTools: tool.reachesTools } : {}),
+      }));
+      if (codemodePresent) list.push({ name: "codemode", reachesTools: () => [] });
+      return list;
+    },
+    getActiveTools() {
+      return [...activeTools];
+    },
+    setActiveTools(names) {
+      activeTools = [...names];
+    },
     registerCommand(name, options) {
       commands.set(name, { name, ...options });
     },
@@ -315,7 +334,21 @@ function createFakePi(
     return Object.values(handlers).reduce((sum, list) => sum + list.length, 0);
   }
 
-  return { pi, handlers, totalHandlers, tools, commands, sentMessages, emit, renderers };
+  return {
+    pi,
+    handlers,
+    totalHandlers,
+    tools,
+    commands,
+    sentMessages,
+    emit,
+    renderers,
+    setCodemode(present: boolean, active: boolean) {
+      codemodePresent = present;
+      codemodeActive = active;
+      activeTools = active ? ["codemode"] : [];
+    },
+  };
 }
 
 function createFakeCtx(
@@ -621,11 +654,13 @@ test("push_delivery steers normal and urgent messages and acknowledges chunked U
 
   const ack1 = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-follow-1");
   assert.equal(ack1?.accepted, true);
+  assert.equal(ack1?.anchor_id, "att-follow-1", "acks must echo the delivery anchor");
 
   // Urgent delivery whose envelope omits <untrusted_body> -> must use deliverAs: "steer" AND wrap body.
   server.pushEvent({
     event: "push_delivery",
     attempt_id: "att-urgent-2",
+    anchor_id: "anchor-urgent-2",
     delivery_id: "del-2",
     message_id: "msg-2",
     thread_id: "thr-2",
@@ -659,8 +694,48 @@ test("push_delivery steers normal and urgent messages and acknowledges chunked U
   assert.match(replay.content, /\x1b\[31m/);
   const ack2 = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-urgent-2");
   assert.equal(ack2?.accepted, true);
+  assert.equal(ack2?.anchor_id, "anchor-urgent-2", "acks must echo the server-pinned anchor_id");
 
   await fake.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, fakeCtx.ctx);
+});
+
+test("Namedrop tools fall back to direct exposure without active codemode or with PI_NAMEDROP_DIRECT_TOOLS=1", async () => {
+  const allTools = (fake: ReturnType<typeof createFakePi>) => [...fake.tools.values()];
+  const assertExposure = (fake: ReturnType<typeof createFakePi>, exposure: string, label: string) => {
+    const tools = allTools(fake);
+    assert.equal(tools.length, NAMEDROP_TOOL_NAMES.length, `${label}: all 8 tools registered`);
+    for (const tool of tools) assert.equal(tool.exposure, exposure, `${label}: ${tool.name}`);
+  };
+
+  // Explicit env override wins even when codemode is active.
+  const overridden = createFakePi();
+  piNamedrop(overridden.pi, {
+    autoEnsure: false,
+    env: { REX_BLOCK: "block:3001", PI_NAMEDROP_DIRECT_TOOLS: "1" },
+  });
+  assertExposure(overridden, "direct", "PI_NAMEDROP_DIRECT_TOOLS=1");
+
+  // Pi running without a codemode tool falls back to direct registration.
+  const without = createFakePi(undefined, undefined, { codemode: false, codemodeActive: false });
+  piNamedrop(without.pi, { autoEnsure: false, env: { REX_BLOCK: "block:3002" } });
+  assertExposure(without, "direct", "no codemode tool");
+
+  // An inactive codemode tool does not make scripts reachable; direct is used.
+  const inactive = createFakePi(undefined, undefined, { codemode: true, codemodeActive: false });
+  piNamedrop(inactive.pi, { autoEnsure: false, env: { REX_BLOCK: "block:3003" } });
+  assertExposure(inactive, "direct", "inactive codemode");
+
+  // Dynamically resyncs to codemode once Pi activates it on session_start.
+  inactive.setCodemode(true, true);
+  await inactive.emit("session_start", { type: "session_start", reason: "startup" }, createFakeCtx().ctx);
+  assertExposure(inactive, "codemode", "codemode activated later");
+
+  // Older Pi without the tool-discovery API also falls back to direct registration.
+  const legacy = createFakePi();
+  delete legacy.pi.getAllTools;
+  delete legacy.pi.getActiveTools;
+  piNamedrop(legacy.pi, { autoEnsure: false, env: { REX_BLOCK: "block:3004" } });
+  assertExposure(legacy, "direct", "legacy Pi without codemode discovery");
 });
 
 test("compact receipts keep errors visible and expand to the complete tool output", () => {
@@ -971,7 +1046,7 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
     env: { REX_BLOCK: "block:5555" },
   });
 
-  // Verify exact 8 unified tool registrations: 4 direct + 4 deferred secondary tools with namedrop namespace.
+  // Verify exact 8 unified tool registrations, all codemode-exposed with the namedrop namespace.
   assert.deepEqual([...fake.tools.keys()], [...NAMEDROP_TOOL_NAMES]);
   for (const tool of fake.tools.values()) {
     assert.equal(
@@ -996,12 +1071,12 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
   assert.ok(isRecord(bodySchema));
   assert.equal(bodySchema.minLength, 1);
 
-  const deferredTools = [...fake.tools.values()].filter((tool) => tool.exposure === "deferred");
-  assert.deepEqual(
-    deferredTools.map((tool) => tool.name).sort(),
-    ["namedrop_context", "namedrop_handoff", "namedrop_name", "namedrop_remind"],
-  );
-  for (const tool of deferredTools) {
+  for (const tool of fake.tools.values()) {
+    assert.equal(
+      tool.exposure,
+      "codemode",
+      `${tool.name} must be registered with codemode exposure to reclaim standing prompt tokens`,
+    );
     assert.deepEqual(
       tool.namespace,
       {
@@ -1011,11 +1086,6 @@ test("all 8 unified tools register and round-trip IPC, schemas match contract, a
       `${tool.name} must advertise the namedrop namespace for codemode discovery`,
     );
   }
-  const directTools = [...fake.tools.values()]
-    .filter((tool) => tool.exposure === undefined)
-    .map((tool) => tool.name)
-    .sort();
-  assert.deepEqual(directTools, ["namedrop_inbox", "namedrop_reply", "namedrop_roster", "namedrop_send"]);
 
   await fake.emit("session_start", { type: "session_start", reason: "startup" }, fakeCtx.ctx);
 
@@ -1258,6 +1328,7 @@ test("only the delivery starting a run may receive its final answer, even across
   );
   const rejAck = server.requests.find((r) => r.type === "delivery_ack" && r.attempt_id === "att-rejected");
   assert.equal(rejAck?.accepted, false);
+  assert.equal(rejAck?.anchor_id, "att-rejected");
 
   const release = releaseBeforeTurn;
   assert.ok(release);

@@ -60,6 +60,7 @@ export interface DeliveryAckPayload {
   attempt_id: string;
   accepted: boolean;
   error?: string;
+  anchor_id?: string;
 }
 
 export type PromptInterceptResult =
@@ -85,6 +86,7 @@ export interface AutoSettleResult {
 export interface PushDeliveryEvent {
   readonly event: "push_delivery";
   readonly attempt_id: string;
+  readonly anchor_id?: string;
   readonly delivery_id: string;
   readonly message_id: string;
   readonly thread_id: string;
@@ -380,9 +382,16 @@ function parsePushDeliveryEvent(frame: Record<string, unknown>): PushDeliveryEve
   if (typeof frame.attempt_id !== "string" || frame.attempt_id.trim().length === 0) {
     throw new NamedropIpcError("Malformed push_delivery event: expected non-empty string 'attempt_id'", "protocol");
   }
+  // The server pins `anchor_id` to the Delivery Attempt; fall back to the
+  // attempt id for older bridges so acks always carry a stable anchor.
+  const anchor_id =
+    typeof frame.anchor_id === "string" && frame.anchor_id.trim().length > 0
+      ? frame.anchor_id
+      : frame.attempt_id;
   return {
     event: "push_delivery",
     attempt_id: frame.attempt_id,
+    anchor_id,
     delivery_id: typeof frame.delivery_id === "string" ? frame.delivery_id : "",
     message_id: typeof frame.message_id === "string" ? frame.message_id : "",
     thread_id: typeof frame.thread_id === "string" ? frame.thread_id : "",

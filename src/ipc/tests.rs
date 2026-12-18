@@ -252,7 +252,14 @@ impl ToolsFixture {
             })
             .unwrap();
 
-        let server = start_inner(&state, &endpoint, Some(mux), Some(home)).unwrap();
+        let server = start_inner(
+            &state,
+            &endpoint,
+            Some(mux),
+            Some(home),
+            IdentityPolicy::StoreBound,
+        )
+        .unwrap();
         let pi = connect_hello(
             &state,
             endpoint_str,
@@ -298,6 +305,35 @@ impl ToolsFixture {
         self.lease_next_with_state(addr_id, attempt_name, ts, true)
             .expect("queued candidate")
             .0
+    }
+
+    /// Leases the next queued delivery and leaves the attempt in `Dispatching`,
+    /// the state a real bridge holds while pushing to `pi`.
+    fn lease_next_dispatching(&mut self, addr_id: &str, attempt_name: &str, ts: u64) -> String {
+        let ns = &self.ns;
+        self.store
+            .transaction(|tx| {
+                let Some(candidate) = tx.dispatch_candidate(ns, &PaneAddressId::new(addr_id))?
+                else {
+                    return Ok(None);
+                };
+                let attr = MutationAttribution::new(ActorKind::Plugin, "test", ts);
+                let lease = LeaseDraft {
+                    attempt_id: DeliveryAttemptId::new(attempt_name),
+                    binding_id: candidate.binding_id,
+                    agent_session_id: candidate.agent_session_id,
+                    retry_of_attempt_id: None,
+                    owner: "test".to_owned(),
+                    acquired_at_ms: ts,
+                    expires_at_ms: ts + 30_000,
+                };
+                let leased = tx
+                    .lease_mailbox_head(ns, &PaneAddressId::new(addr_id), &lease, &attr)?
+                    .expect("leased");
+                Ok(Some(leased.attempt_id.as_str().to_owned()))
+            })
+            .unwrap()
+            .expect("queued candidate")
     }
 
     fn lease_next_with_state(
@@ -410,6 +446,7 @@ fn recv_id(client: &mut TestClient, pushed_attempts: &mut Vec<String>, id: &str)
                 "id": format!("ack-{aid}"),
                 "type": "delivery_ack",
                 "attempt_id": aid,
+                "anchor_id": frame.get("anchor_id").and_then(Value::as_str).unwrap_or(aid),
                 "accepted": true,
             }));
             continue;
@@ -448,7 +485,7 @@ fn call_tool(
 #[test]
 fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
     let state = TestState::new();
-    let server = start(&state.0, &test_endpoint()).unwrap();
+    let server = start_in_test_mode(&state.0, &test_endpoint(), None).unwrap();
     let socket = ipc_socket_path(&state.0, &test_endpoint().key).unwrap();
     let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -505,7 +542,7 @@ fn hello_registers_live_session_sets_permissions_and_cleans_up_on_disconnect() {
 #[test]
 fn state_update_updates_hub_metadata() {
     let state = TestState::new();
-    let _server = start(&state.0, &test_endpoint()).unwrap();
+    let _server = start_in_test_mode(&state.0, &test_endpoint(), None).unwrap();
     let mut client = TestClient::connect(&state.0);
     client.send_json(&json!({
         "id": "h1",
@@ -535,68 +572,87 @@ fn state_update_updates_hub_metadata() {
 }
 
 #[test]
-fn dispatch_to_pi_roundtrips_push_delivery_and_delivery_ack() {
-    let state = TestState::new();
-    let _server = start(&state.0, &test_endpoint()).unwrap();
-    let mut pi = TestClient::connect(&state.0);
-    pi.send_json(&json!({
-        "id": "h1",
-        "type": "hello",
-        "runtime": "pi",
-        "session_id": "sess-3",
-        "rex_block": "block:pi-3",
-    }));
-    assert_eq!(pi.recv_json()["ok"], true);
+fn dispatch_to_pi_roundtrips_authenticated_push_delivery_and_delivery_ack() {
+    let mut fx = ToolsFixture::new();
+    let sent = call_tool(
+        &mut fx.peer,
+        &mut fx.pushed_attempts,
+        "s-dispatch",
+        "namedrop_send",
+        json!({"recipients": ["@lead"], "body": "please review"}),
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    let attempt_id = fx.lease_next_dispatching("addr-pi", "attempt-normal", 2_000);
 
-    for (attempt_id, urgent) in [("attempt-normal", false), ("attempt-urgent", true)] {
-        let state_dir = state.0.clone();
-        let req = sample_delivery("block:pi-3", "sess-3", attempt_id, urgent);
-        let dispatcher =
-            thread::spawn(move || try_dispatch_to_pi(&state_dir, &test_endpoint().key, &req));
-
-        let push = pi.recv_json();
-        assert_eq!(push["event"], "push_delivery");
-        assert_eq!(push["attempt_id"], attempt_id);
-        assert_eq!(push["delivery_id"], "delivery-1");
-        assert_eq!(push["message_id"], "message-1");
-        assert_eq!(push["thread_id"], "thread-1");
-        assert_eq!(push["sender"], "alice");
-        assert_eq!(push["body"], "please review");
-        assert_eq!(push["urgent"], urgent);
-        assert_eq!(push["mode"], "steer");
-
-        pi.send_json(&json!({
-            "id": "ack-1",
-            "type": "delivery_ack",
-            "attempt_id": attempt_id,
-            "accepted": true,
-        }));
-        assert_eq!(pi.recv_json()["ok"], true);
-        assert_eq!(
-            dispatcher.join().unwrap(),
-            PiDispatch::Delivered("steer".to_owned())
-        );
-    }
-
-    // A rejection means pi never took the message, so it can be retried.
-    let state_dir = state.0.clone();
-    let req = sample_delivery("block:pi-3", "sess-3", "attempt-reject", false);
+    // Caller-supplied sender/body/envelope are ignored: the bridge rebuilds the
+    // push from the signed Delivery Envelope pinned to the leased attempt.
+    let state_dir = fx.state.clone();
+    let mut req = sample_delivery("pane-pi", "pi-sess-1", &attempt_id, true);
+    req.sender = "forged-human".to_owned();
+    req.body = "forged body".to_owned();
+    req.envelope = "forged envelope".to_owned();
     let dispatcher =
-        thread::spawn(move || try_dispatch_to_pi(&state_dir, &test_endpoint().key, &req));
-    let push = pi.recv_json();
-    assert_eq!(push["attempt_id"], "attempt-reject");
-    pi.send_json(&json!({
-        "id": "ack-reject",
+        thread::spawn(move || try_dispatch_to_pi(&state_dir, &fx_endpoint_key(), &req));
+
+    let push = fx.pi.recv_json();
+    assert_eq!(push["event"], "push_delivery", "{push}");
+    assert_eq!(push["attempt_id"], attempt_id.as_str());
+    assert_eq!(push["anchor_id"], attempt_id.as_str());
+    assert_eq!(push["sender"], "reviewer");
+    assert_eq!(push["body"], "please review");
+    assert_ne!(push["sender"], "forged-human");
+    assert_ne!(push["body"], "forged body");
+    assert_eq!(push["mode"], "steer");
+
+    // A foreign pane/session cannot acknowledge another recipient's delivery.
+    fx.peer.send_json(&json!({
+        "id": "ack-foreign",
         "type": "delivery_ack",
-        "attempt_id": "attempt-reject",
-        "accepted": false,
-        "error": "session closing",
+        "attempt_id": attempt_id,
+        "anchor_id": attempt_id,
+        "accepted": true,
     }));
-    assert_eq!(pi.recv_json()["ok"], true);
+    let foreign = fx.peer.recv_json();
+    assert_eq!(foreign["ok"], false, "foreign ack must fail: {foreign}");
+
+    // The owner acks; the receipt is durable before the ack response returns.
+    fx.pi.send_json(&json!({
+        "id": "ack-1",
+        "type": "delivery_ack",
+        "attempt_id": attempt_id,
+        "anchor_id": attempt_id,
+        "accepted": true,
+    }));
+    let ack = fx.pi.recv_json();
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert_eq!(ack["result"]["anchor_id"], attempt_id.as_str());
+    assert_eq!(
+        fx.store
+            .transaction(|tx| tx
+                .delivery_attempt_state(&fx.ns, &DeliveryAttemptId::new(attempt_id.as_str())))
+            .unwrap(),
+        DeliveryState::Acknowledged
+    );
     assert_eq!(
         dispatcher.join().unwrap(),
-        PiDispatch::Declined("session closing".to_owned())
+        PiDispatch::Delivered("steer".to_owned())
     );
+
+    // A duplicate ack for the same attempt/session is idempotent and keeps the anchor.
+    fx.pi.send_json(&json!({
+        "id": "ack-2",
+        "type": "delivery_ack",
+        "attempt_id": attempt_id,
+        "anchor_id": attempt_id,
+        "accepted": true,
+    }));
+    let duplicate = fx.pi.recv_json();
+    assert_eq!(duplicate["ok"], true, "{duplicate}");
+    assert_eq!(duplicate["result"]["anchor_id"], attempt_id.as_str());
+}
+
+fn fx_endpoint_key() -> String {
+    "rex:/tmp/namedrop-ipc-tools-test.sock".to_owned()
 }
 
 #[test]
@@ -608,7 +664,7 @@ fn long_state_paths_still_reach_their_own_bridge() {
         let width = len.saturating_sub(root.0.as_os_str().len() + 1);
         let state = root.0.join(format!("{len:0width$}"));
         fs::create_dir_all(&state).unwrap();
-        let _server = start(&state, &endpoint).unwrap();
+        let _server = start_in_test_mode(&state, &endpoint, None).unwrap();
         let path = ipc_socket_path(&state, &endpoint.key).unwrap();
         assert!(paths.insert(path));
         let mut client = TestClient::connect(&state);
@@ -695,26 +751,34 @@ fn unacknowledged_push_stays_held_across_drains_without_pasting() {
 fn a_push_without_an_ack_is_ambiguous_and_never_retried() {
     // pi calls sendMessage before it acks, so a late ack can follow a message
     // pi already holds. Retrying it would deliver the message twice.
-    let state = TestState::new();
-    let _server = start(&state.0, &test_endpoint()).unwrap();
-    let mut pi = TestClient::connect(&state.0);
-    pi.send_json(&json!({
-        "id": "h1",
-        "type": "hello",
-        "runtime": "pi",
-        "session_id": "sess-slow",
-        "rex_block": "block:pi-slow",
-    }));
-    assert_eq!(pi.recv_json()["ok"], true);
+    let mut fx = ToolsFixture::new();
+    let sent = call_tool(
+        &mut fx.peer,
+        &mut fx.pushed_attempts,
+        "s-slow",
+        "namedrop_send",
+        json!({"recipients": ["@lead"], "body": "slow ack"}),
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    let attempt_id = fx.lease_next_dispatching("addr-pi", "attempt-slow", 2_000);
 
-    let state_dir = state.0.clone();
-    let req = sample_delivery("block:pi-slow", "sess-slow", "attempt-slow", false);
+    let state_dir = fx.state.clone();
+    let req = sample_delivery("pane-pi", "pi-sess-1", &attempt_id, false);
     let dispatcher =
-        thread::spawn(move || try_dispatch_to_pi(&state_dir, &test_endpoint().key, &req));
-    assert_eq!(pi.recv_json()["attempt_id"], "attempt-slow");
+        thread::spawn(move || try_dispatch_to_pi(&state_dir, &fx_endpoint_key(), &req));
+    let push = fx.pi.recv_json();
+    assert_eq!(push["attempt_id"], attempt_id.as_str());
     assert_eq!(
         dispatcher.join().unwrap(),
         PiDispatch::Ambiguous("ack_timeout".to_owned())
+    );
+    // The unacknowledged attempt stays Dispatching with no receipt persisted.
+    assert_eq!(
+        fx.store
+            .transaction(|tx| tx
+                .delivery_attempt_state(&fx.ns, &DeliveryAttemptId::new(attempt_id.as_str())))
+            .unwrap(),
+        DeliveryState::Dispatching
     );
 }
 
@@ -728,7 +792,7 @@ fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none
     );
     assert!(query_live_sessions(&state.0, &test_endpoint().key).is_empty());
 
-    let _server = start(&state.0, &test_endpoint()).unwrap();
+    let _server = start_in_test_mode(&state.0, &test_endpoint(), None).unwrap();
     let mut client = TestClient::connect(&state.0);
     client.send_json(&json!({
         "id": "d1",
@@ -759,7 +823,7 @@ fn dispatch_to_disconnected_pane_returns_delivered_false_and_client_returns_none
 #[test]
 fn invalid_json_and_unknown_type_do_not_crash_server() {
     let state = TestState::new();
-    let _server = start(&state.0, &test_endpoint()).unwrap();
+    let _server = start_in_test_mode(&state.0, &test_endpoint(), None).unwrap();
     let mut client = TestClient::connect(&state.0);
 
     client.send_raw("{not valid json\n");
@@ -786,7 +850,7 @@ fn invalid_json_and_unknown_type_do_not_crash_server() {
 #[test]
 fn before_turn_emits_policy_once_and_non_mention_prompt_is_not_intercepted() {
     let state = TestState::new();
-    let _server = start(&state.0, &test_endpoint()).unwrap();
+    let _server = start_in_test_mode(&state.0, &test_endpoint(), None).unwrap();
     let mut client = TestClient::connect(&state.0);
     client.send_json(&json!({
         "id": "h1",
@@ -1434,28 +1498,21 @@ fn prompt_intercept_distinguishes_known_miss_ambiguous_error_and_handled() {
     assert_eq!(hit["result"]["outcome"], "handled");
 
     // 3. Operational/mux discovery failure (client points at a vanished space) -> outcome: "ambiguous".
-    let mut broken = connect_hello(
-        &fx.state,
-        fx.endpoint_str,
-        &fx.repo,
-        "h-broken",
-        "pi-sess-broken",
-        "pane-broken",
-        "space-vanished",
-    );
+    // A session claiming a vanished/unbound pane is rejected at hello instead of
+    // being registered and later failing ambiguously inside a tool call.
+    let mut broken = TestClient::connect_to(&fx.state, fx.endpoint_str);
     broken.send_json(&json!({
-        "id": "pi-ambig-mux",
-        "type": "prompt_intercept",
-        "text": "@reviewer please verify",
+        "id": "h-broken",
+        "type": "hello",
+        "runtime": "pi",
+        "session_id": "pi-sess-broken",
+        "rex_block": "pane-broken",
+        "rex_session": "space-vanished",
     }));
-    let ambig = recv_id(&mut broken, &mut fx.pushed_attempts, "pi-ambig-mux");
-    assert_eq!(ambig["ok"], true, "ambiguous intercept frame: {ambig}");
-    assert_eq!(ambig["result"]["handled"], false);
-    assert_eq!(ambig["result"]["outcome"], "ambiguous");
-    assert_eq!(ambig["result"]["ambiguous"], true);
-    assert!(
-        !ambig["result"]["error"].as_str().unwrap_or("").is_empty(),
-        "ambiguous outcome must include diagnostic error: {ambig}"
+    let rejected = broken.recv_json();
+    assert_eq!(
+        rejected["ok"], false,
+        "vanished claim must be rejected: {rejected}"
     );
 }
 
@@ -1757,8 +1814,8 @@ fn two_rex_servers_sharing_a_state_directory_keep_their_own_sockets() {
     let state = TestState::new();
     let first = test_endpoint();
     let second = Endpoint::parse("rex:/tmp/namedrop-ipc-other-server.sock");
-    let _first_server = start(&state.0, &first).unwrap();
-    let _second_server = start(&state.0, &second).unwrap();
+    let _first_server = start_in_test_mode(&state.0, &first, None).unwrap();
+    let _second_server = start_in_test_mode(&state.0, &second, None).unwrap();
     assert_ne!(
         ipc_socket_path(&state.0, &first.key).unwrap(),
         ipc_socket_path(&state.0, &second.key).unwrap()
