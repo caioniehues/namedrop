@@ -91,6 +91,8 @@ pub(super) fn verify_hello_identity(
     }
 }
 
+type PaneIdentityLookup = (Option<(String, Option<AgentSessionId>)>, bool);
+
 /// Finds the activated space and pinned Agent Session currently binding `pane`.
 /// The boolean reports whether any Pane Address exists at all, so callers can
 /// distinguish an empty test/brand-new store from a spoofed unknown pane.
@@ -98,7 +100,7 @@ fn find_pane_identity(
     ctx: &ServerContext,
     pane: &str,
     explicit_space: Option<&str>,
-) -> Result<(Option<(String, Option<AgentSessionId>)>, bool), String> {
+) -> Result<PaneIdentityLookup, String> {
     let Some(mut store) = StateStore::open_read_only(&ctx.state).map_err(|e| e.to_string())? else {
         return Ok((None, false));
     };
@@ -193,7 +195,7 @@ pub(super) fn verify_peer_ownership(
                     "pane {pane_id} is no longer bound to a Pane Address"
                 ));
             };
-            if pinned_session.as_deref().map(AgentSessionId::as_str) != Some(session_id.as_str()) {
+            if pinned_session.as_ref().map(AgentSessionId::as_str) != Some(session_id.as_str()) {
                 return Err("registered Agent Session is no longer bound to its pane".to_owned());
             }
         }

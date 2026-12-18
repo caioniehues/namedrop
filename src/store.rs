@@ -6285,7 +6285,7 @@ impl StateTransaction<'_> {
                     delivery_id,
                     agent_session_id: crate::AgentSessionId::new(agent_session_id),
                     pane_id,
-                    state: parse_delivery_state(&state)?,
+                    state: parse_delivery_state(state)?,
                 })
             })
             .transpose()

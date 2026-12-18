@@ -257,23 +257,6 @@ impl Hub {
             self.by_session.remove(session_id);
         }
     }
-
-    fn find_target(
-        &self,
-        pane_id: &str,
-        session_id: &str,
-    ) -> Option<(u64, Arc<Mutex<UnixStream>>)> {
-        let conn_id = (!pane_id.is_empty())
-            .then(|| self.by_pane.get(pane_id).copied())
-            .flatten()
-            .or_else(|| {
-                (!session_id.is_empty())
-                    .then(|| self.by_session.get(session_id).copied())
-                    .flatten()
-            })?;
-        let entry = self.sessions.get(&conn_id)?;
-        Some((conn_id, Arc::clone(&entry.writer)))
-    }
 }
 
 /// How far an IPC connection's identity proof reaches.
@@ -1197,6 +1180,7 @@ fn try_settle_final_reply_claims(
                 hub: Arc::clone(&ctx.hub),
                 ids: Arc::clone(&ctx.ids),
                 mux: ctx.mux.clone(),
+                identity: ctx.identity,
                 home_directory: ctx.home_directory.clone(),
             };
             let outcome = run_bound_settle(
